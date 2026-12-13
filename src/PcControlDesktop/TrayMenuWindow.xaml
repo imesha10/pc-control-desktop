@@ -1,0 +1,157 @@
+<Window x:Class="PcControlDesktop.TrayMenuWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        Topmost="True"
+        SizeToContent="WidthAndHeight"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
+        Deactivated="OnWindowDeactivated"
+        KeyDown="OnWindowKeyDown">
+
+    <Border Margin="8"
+            Width="262"
+            CornerRadius="12"
+            Background="{DynamicResource MenuBackgroundBrush}"
+            BorderBrush="{DynamicResource MenuBorderBrush}"
+            BorderThickness="1"
+            Padding="7">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.45" Color="Black" />
+        </Border.Effect>
+
+        <StackPanel>
+            <!-- PC Status Header -->
+            <Border Padding="9,7,9,8">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="PcStatusDot" Width="8" Height="8" Fill="#94A3B8" VerticalAlignment="Center" Margin="0,0,7,0" />
+                        <TextBlock x:Name="PcTitleText"
+                                   Text="Desktop PC · Checking…"
+                                   FontSize="12.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <TextBlock x:Name="PcMetaText"
+                               Text="192.168.1.50"
+                               FontFamily="Cascadia Mono, Consolas"
+                               FontSize="10.5"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               Margin="15,2,0,0"
+                               TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </Border>
+
+            <!-- Compact Quick Power Row -->
+            <Grid Margin="4,0,4,5">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="5" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="5" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <Button x:Name="WakeBtn" Grid.Column="0" Style="{StaticResource SecondaryButton}" Padding="6,6" Click="OnWakeClick" ToolTip="Send Wake-on-LAN Magic Packet">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE945;" FontSize="11.5" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,4,0" VerticalAlignment="Center" />
+                        <TextBlock Text="Wake" FontSize="11.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="SleepBtn" Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="6,6" Click="OnSleepClick" ToolTip="Sleep (Standby S3)">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE708;" FontSize="11.5" Foreground="{DynamicResource SleepAccentBrush}" Margin="0,0,4,0" VerticalAlignment="Center" />
+                        <TextBlock Text="Sleep" FontSize="11.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="ShutdownBtn" Grid.Column="4" Style="{StaticResource SecondaryButton}" Padding="6,6" Click="OnShutdownClick" ToolTip="Shut Down (Full S5)">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7E8;" FontSize="11.5" Foreground="{DynamicResource DangerAccentBrush}" Margin="0,0,4,0" VerticalAlignment="Center" />
+                        <TextBlock Text="Off" FontSize="11.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+
+            <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,4" />
+
+            <!-- SSH Bridge Section -->
+            <StackPanel Margin="9,4,9,3">
+                <StackPanel Orientation="Horizontal">
+                    <Ellipse x:Name="BridgeDot" Width="7" Height="7" Fill="#64748B" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <TextBlock x:Name="BridgeStatusText"
+                               Text="SSH Bridge · Disconnected"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextSecondaryBrush}" />
+                </StackPanel>
+                <TextBlock x:Name="BridgeRouteText"
+                           Text="127.0.0.1:18080 → host:18080"
+                           FontFamily="Cascadia Mono, Consolas"
+                           FontSize="10"
+                           Foreground="{DynamicResource TextMutedBrush}"
+                           Margin="13,1,0,0"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnToggleBridgeClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="BridgeToggleIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE768;" FontSize="12" Foreground="#34D399" Width="20" VerticalAlignment="Center" />
+                    <TextBlock x:Name="BridgeToggleLabel" Text="Connect SSH Bridge" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnCopyApiUrlClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8C8;" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock Text="Copy Local API URL (/v1)" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnCopyOpenCodeClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE943;" FontSize="12" Foreground="{DynamicResource ChipTextBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock Text="Copy OpenCode Config" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,4" />
+
+            <!-- App Navigation -->
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnOpenAppClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7F4;" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock Text="Open PC Control Desktop" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnOpenServicesClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE9E9;" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock Text="Manage Services &amp; Apps" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnRemoteDesktopClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8AF;" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock Text="Launch Remote Desktop" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,4" />
+
+            <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnQuitClick">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7E8;" FontSize="12" Foreground="{DynamicResource DangerAccentBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock Text="Quit PC Control Desktop" Foreground="{DynamicResource DangerAccentBrush}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+        </StackPanel>
+    </Border>
+</Window>

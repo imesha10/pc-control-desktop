@@ -1,0 +1,297 @@
+name: Build & Release Windows 11
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional version tag (e.g. v1.1.0). Leave blank to auto-derive from .csproj Version.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test, Package & Release (Windows 11 x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore & Run Unit Tests
+        shell: pwsh
+        run: |
+          dotnet test PcControlDesktop.sln -c Release --verbosity normal
+
+      - name: Determine release version tag & changelog
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [xml]$csproj = Get-Content "src/PcControlDesktop/PcControlDesktop.csproj"
+          $version = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          if (-not $version) { $version = "1.0.0" }
+
+          $ref = "${{ github.ref }}"
+          $manualTag = "${{ github.event.inputs.release_tag }}".Trim()
+
+          if ($ref.StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            $title = "PC Control Desktop $tag"
+          } elseif (-not [string]::IsNullOrWhiteSpace($manualTag)) {
+            $tag = $manualTag
+            $title = "PC Control Desktop $tag"
+          } else {
+            $baseTag = "v$version"
+            $ErrorActionPreference = "SilentlyContinue"
+            gh release view $baseTag *> $null
+            $exists = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = "Stop"
+
+            if ($exists) {
+              $tag = "v$version-b${{ github.run_number }}"
+              $title = "PC Control Desktop v$version (Build #${{ github.run_number }})"
+            } else {
+              $tag = $baseTag
+              $title = "PC Control Desktop $baseTag"
+            }
+          }
+
+          $cleanVersion = ($tag -replace '^v', '') -replace '-.*$', ''
+          if ($cleanVersion -notmatch '^\d+\.\d+\.\d+$') { $cleanVersion = $version }
+
+          "version=$cleanVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag"              | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "title=$title"          | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release Tag: $tag  |  Version: $cleanVersion"
+
+      - name: Publish Lightweight Portable Bundle (win-x64, .NET 9)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $portableStage = Join-Path $env:RUNNER_TEMP "stage-portable"
+          $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          New-Item -ItemType Directory -Force -Path $portableStage, $outDir | Out-Null
+
+          dotnet publish src/PcControlDesktop/PcControlDesktop.csproj `
+            -c Release `
+            -p:Version=$ver `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $portableStage
+
+          Copy-Item config.example.json $portableStage
+          Copy-Item Manage-Shortcuts.ps1 $portableStage
+          Copy-Item Manage-Shortcuts.bat $portableStage
+
+          $zipName = "PC-Control-Desktop-$tag-win-x64-portable.zip"
+          Compress-Archive -Path "$portableStage\*" -DestinationPath (Join-Path $outDir $zipName) -CompressionLevel Optimal
+          "portable_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        id: portable
+
+      - name: Publish Standalone Single-File Executable (win-x64, Self-Contained)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $standaloneStage = Join-Path $env:RUNNER_TEMP "stage-standalone"
+          $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          New-Item -ItemType Directory -Force -Path $standaloneStage, $outDir | Out-Null
+
+          dotnet publish src/PcControlDesktop/PcControlDesktop.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:Version=$ver `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $standaloneStage
+
+          $exeName = "PC-Control-Desktop-$tag-win-x64-standalone.exe"
+          Copy-Item (Join-Path $standaloneStage "PcControlDesktop.exe") (Join-Path $outDir $exeName)
+          "standalone_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        id: standalone
+
+      - name: Build Windows 11 Installer (.exe via Inno Setup)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $installerStage = Join-Path $env:RUNNER_TEMP "stage-installer"
+          $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          New-Item -ItemType Directory -Force -Path $installerStage, $outDir | Out-Null
+
+          # Self-contained unpacked app directory for ultra-fast installer startup & clean uninstall
+          dotnet publish src/PcControlDesktop/PcControlDesktop.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:Version=$ver `
+            -p:PublishSingleFile=false `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $installerStage
+
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup compiler (ISCC.exe) not found." }
+
+          $setupBase = "PC-Control-Desktop-$tag-win-x64-setup"
+          & $iscc `
+            "/DAppVersion=$ver" `
+            "/DSourceDir=$installerStage" `
+            "/DOutputDir=$outDir" `
+            "/DOutputBaseName=$setupBase" `
+            "installer\PcControlDesktop.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "setup_name=$setupBase.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        id: installer
+
+      - name: Generate SHA-256 Checksums & Release Notes
+        id: notes
+        shell: pwsh
+        run: |
+          $tag        = "${{ steps.meta.outputs.tag }}"
+          $ver        = "${{ steps.meta.outputs.version }}"
+          $setupName  = "${{ steps.installer.outputs.setup_name }}"
+          $singleName = "${{ steps.standalone.outputs.standalone_name }}"
+          $zipName    = "${{ steps.portable.outputs.portable_name }}"
+          $outDir     = Join-Path $env:RUNNER_TEMP "release-assets"
+
+          function Format-Size([long]$bytes) {
+            if ($bytes -ge 1MB) { return "{0:N1} MB" -f ($bytes / 1MB) }
+            return "{0:N0} KB" -f ($bytes / 1KB)
+          }
+
+          $files = @($setupName, $singleName, $zipName)
+          $checksumLines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path (Join-Path $outDir $f) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          $shaName = "PC-Control-Desktop-$tag-checksums.sha256"
+          $shaPath = Join-Path $outDir $shaName
+          [System.IO.File]::WriteAllLines($shaPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+
+          $setupSize  = Format-Size (Get-Item (Join-Path $outDir $setupName)).Length
+          $singleSize = Format-Size (Get-Item (Join-Path $outDir $singleName)).Length
+          $zipSize    = Format-Size (Get-Item (Join-Path $outDir $zipName)).Length
+
+          $prevTag = (git tag --list "v*" --sort=-creatordate | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          if ($prevTag) {
+            $commits = git log "$prevTag..HEAD" --no-merges --pretty=format:'- %s (`%h`)' | Select-Object -First 20
+          } else {
+            $commits = git log -n 10 --no-merges --pretty=format:'- %s (`%h`)'
+          }
+          if (-not $commits) {
+            $commits = "- " + (git log -1 --pretty=format:'%s (`%h`)')
+          }
+          $commitBlock = ($commits -join "`n")
+          $shaBlock    = ($checksumLines -join "`n")
+          $shortSha    = "${{ github.sha }}".Substring(0, 7)
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $md = @"
+          ## ✨ What's Changed
+
+          $commitBlock
+
+          ---
+
+          ## 📦 Windows 11 Downloads (x64)
+
+          | Package | Asset | Size | Best For |
+          | :--- | :--- | :--- | :--- |
+          | 🪟 **Windows 11 Installer** | ``$setupName`` | $setupSize | Recommended — Start Menu shortcut, optional auto-start, zero prerequisites, clean in-place upgrades |
+          | ⚡ **Standalone Single-File** | ``$singleName`` | $singleSize | Portable single ``.exe`` — no install and no .NET runtime needed |
+          | 🪶 **Lightweight Portable** | ``$zipName`` | $zipSize | Ultra-small bundle for PCs with .NET 9 Desktop Runtime installed |
+
+          > **Target Platform:** Windows 11 x64 (Windows 10 2004+ compatible) · **.NET 9 WPF** · **Version:** ``$tag`` (``$ver``) · **Commit:** ``$shortSha``
+
+          ---
+
+          ## 🚀 Quick Install & Upgrade
+
+          1. Download **``$setupName``** (or the Standalone / Lightweight Portable package) from **Assets** below.
+          2. Run the installer — upgrading over a previous version preserves all your settings, services, and bridge ports in ``%LOCALAPPDATA%\PcControlDesktop\config.json``.
+          3. Pair or sync your config effortlessly with the **PC Control** Android companion app via **Settings → Copy JSON / Import JSON**.
+
+          <details>
+          <summary><strong>🔐 SHA-256 Verification Checksums</strong></summary>
+
+          ````text
+          $shaBlock
+          ````
+
+          </details>
+          "@
+
+          [System.IO.File]::WriteAllText($notesPath, $md, (New-Object System.Text.UTF8Encoding($false)))
+          "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_name=$shaName"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows 11 Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PC-Control-Desktop-${{ steps.meta.outputs.tag }}
+          path: ${{ runner.temp }}\release-assets\*
+          retention-days: 30
+
+      - name: Publish Dedicated GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag       = "${{ steps.meta.outputs.tag }}"
+          $title     = "${{ steps.meta.outputs.title }}"
+          $notesPath = "${{ steps.notes.outputs.notes_path }}"
+          $outDir    = Join-Path $env:RUNNER_TEMP "release-assets"
+          $assets    = @(
+            (Join-Path $outDir "${{ steps.installer.outputs.setup_name }}"),
+            (Join-Path $outDir "${{ steps.standalone.outputs.standalone_name }}"),
+            (Join-Path $outDir "${{ steps.portable.outputs.portable_name }}"),
+            (Join-Path $outDir "${{ steps.notes.outputs.sha_name }}")
+          )
+
+          $ErrorActionPreference = "SilentlyContinue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            gh release edit $tag --title $title --notes-file $notesPath --latest
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets `
+              --title $title `
+              --notes-file $notesPath `
+              --target "${{ github.sha }}" `
+              --latest
+          }

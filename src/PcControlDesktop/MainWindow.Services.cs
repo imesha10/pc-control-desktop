@@ -1,0 +1,1193 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using PcControlDesktop.Dialogs;
+using PcControlDesktop.Models;
+using PcControlDesktop.Services;
+
+namespace PcControlDesktop;
+
+public partial class MainWindow
+{
+    private void OnServicesSubTabClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && int.TryParse(tag, out int idx))
+            SwitchServicesSubTab(idx);
+    }
+
+    private void SwitchServicesSubTab(int index)
+    {
+        _servicesSubTab = index;
+        WinServicesSubPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ScriptServicesSubPanel.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateServicesSubTabStyles();
+    }
+
+    private void UpdateServicesSubTabStyles()
+    {
+        SubTabWinText.Text = $"Windows Services ({_config.WindowsServices.Count})";
+        SubTabAppsText.Text = $"Apps & Scripts ({_config.ScriptServices.Count})";
+
+        SubTabWinBtn.Background = _servicesSubTab == 0 ? GetBrush("NavPillActiveBgBrush") : Brushes.Transparent;
+        SubTabWinBtn.BorderBrush = _servicesSubTab == 0 ? GetBrush("NavPillActiveBorderBrush") : Brushes.Transparent;
+        SubTabWinBtn.Foreground = _servicesSubTab == 0 ? GetBrush("TextPrimaryBrush") : GetBrush("TextSecondaryBrush");
+
+        SubTabAppsBtn.Background = _servicesSubTab == 1 ? GetBrush("NavPillActiveBgBrush") : Brushes.Transparent;
+        SubTabAppsBtn.BorderBrush = _servicesSubTab == 1 ? GetBrush("NavPillActiveBorderBrush") : Brushes.Transparent;
+        SubTabAppsBtn.Foreground = _servicesSubTab == 1 ? GetBrush("TextPrimaryBrush") : GetBrush("TextSecondaryBrush");
+    }
+
+    private async void OnRefreshServicesClick(object sender, RoutedEventArgs e)
+        => await RefreshAllServicesAsync(quiet: false);
+
+    private async Task RefreshAllServicesAsync(bool quiet)
+    {
+        if (_isServicesBusy || !_config.Profile.IsSshConfigured)
+        {
+            if (!quiet && !_config.Profile.IsSshConfigured)
+                ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings first.");
+            return;
+        }
+
+        _isServicesBusy = true;
+        RefreshServicesBtn.IsEnabled = false;
+        string? firstErr = null;
+
+        try
+        {
+            if (_config.WindowsServices.Count > 0)
+            {
+                var winRes = await _servicesController.GetWindowsServicesStatusAsync(
+                    _config.Profile, _config.WindowsServices, _windowCts.Token);
+                if (winRes.Success)
+                    _winStatuses = winRes.Services.ToDictionary(s => s.RequestedName, s => s, StringComparer.OrdinalIgnoreCase);
+                else
+                    firstErr = winRes.Message;
+            }
+
+            if (_config.ScriptServices.Count > 0)
+            {
+                var scRes = await _servicesController.GetScriptServicesStatusAsync(
+                    _config.Profile, _config.ScriptServices, _windowCts.Token);
+                if (scRes.Success)
+                {
+                    _scriptStatuses = scRes.Scripts.ToDictionary(s => s.Id, s => s, StringComparer.OrdinalIgnoreCase);
+
+                    // Auto-select first discovered script if user hasn't picked one yet
+                    bool updatedSelection = false;
+                    foreach (var sc in _config.ScriptServices)
+                    {
+                        if (string.IsNullOrWhiteSpace(sc.SelectedScript) &&
+                            _scriptStatuses.TryGetValue(sc.Id, out var live) &&
+                            live.DiscoveredScripts.Count > 0)
+                        {
+                            sc.SelectedScript = live.DiscoveredScripts[0];
+                            updatedSelection = true;
+                        }
+                    }
+                    if (updatedSelection) SaveConfigSafe();
+                }
+                else
+                {
+                    firstErr ??= scRes.Message;
+                }
+            }
+
+            _servicesLoadedOnce = true;
+
+            if (!quiet)
+            {
+                if (firstErr is not null)
+                    ShowBanner(BannerKind.Error, "Service refresh failed", firstErr);
+                else
+                    ShowBanner(BannerKind.Success, $"Refreshed {_config.WindowsServices.Count + _config.ScriptServices.Count} service(s).");
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!quiet) ShowBanner(BannerKind.Error, "Error refreshing services", ex.Message);
+        }
+        finally
+        {
+            _isServicesBusy = false;
+            RefreshServicesBtn.IsEnabled = true;
+            UpdateServicesSubTabStyles();
+            RenderPinnedServicesOnHome();
+            RenderWindowsServiceCards();
+            RenderScriptServiceCards();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pinned Services Quick Glance (Rendered on Power Home Page)
+    // -------------------------------------------------------------------------
+
+    private void RenderPinnedServicesOnHome()
+    {
+        PinnedServicesListPanel.Children.Clear();
+
+        var pinnedWin = _config.WindowsServices.Where(w => w.PinnedToHome).ToList();
+        var pinnedScripts = _config.ScriptServices.Where(s => s.PinnedToHome).ToList();
+
+        if (pinnedWin.Count == 0 && pinnedScripts.Count == 0)
+        {
+            PinnedServicesSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PinnedServicesSection.Visibility = Visibility.Visible;
+        int total = pinnedWin.Count + pinnedScripts.Count;
+        int idx = 0;
+
+        foreach (var svc in pinnedWin)
+        {
+            _winStatuses.TryGetValue(svc.ServiceName, out var live);
+            bool running = live?.IsRunning == true;
+            var (pillBg, pillFg, pillText) = ResolveWinBadge(live);
+            string sub = live is not null ? $"{live.ActualName} · {live.StartType}" : svc.ServiceName;
+
+            PinnedServicesListPanel.Children.Add(BuildPinnedRow(
+                iconGlyph: "\uE9E9",
+                title: svc.EffectiveLabel,
+                subtitle: sub,
+                pillBg: pillBg,
+                pillFg: pillFg,
+                pillText: pillText,
+                isRunning: running,
+                enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured,
+                onToggle: () => _ = ToggleWindowsServiceAsync(svc, enable: !running)));
+
+            idx++;
+            if (idx < total) PinnedServicesListPanel.Children.Add(CreateRowDivider());
+        }
+
+        foreach (var sc in pinnedScripts)
+        {
+            _scriptStatuses.TryGetValue(sc.Id, out var live);
+            bool running = live?.Running == true;
+            var (pillBg, pillFg, pillText) = ResolveScriptBadge(live);
+
+            string sub;
+            if (live is not null && !string.IsNullOrWhiteSpace(live.LoadedModel))
+            {
+                string ctx = live.ContextLength > 0 ? $" · {live.ContextLength / 1024}K ctx" : string.Empty;
+                sub = $"{live.LoadedModel}{ctx}";
+            }
+            else if (!string.IsNullOrWhiteSpace(sc.SelectedScript))
+            {
+                sub = sc.SelectedScript;
+            }
+            else
+            {
+                sub = sc.ProcessName;
+            }
+
+            PinnedServicesListPanel.Children.Add(BuildPinnedRow(
+                iconGlyph: !string.IsNullOrWhiteSpace(sc.LocalPropsUrl) ? "\uE734" : "\uE756",
+                title: sc.DisplayName,
+                subtitle: sub,
+                pillBg: pillBg,
+                pillFg: pillFg,
+                pillText: pillText,
+                isRunning: running,
+                enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured,
+                onToggle: () => _ = (running ? StopScriptAsync(sc) : StartScriptAsync(sc))));
+
+            idx++;
+            if (idx < total) PinnedServicesListPanel.Children.Add(CreateRowDivider());
+        }
+    }
+
+    private Grid BuildPinnedRow(
+        string iconGlyph,
+        string title,
+        string subtitle,
+        Brush pillBg,
+        Brush pillFg,
+        string pillText,
+        bool isRunning,
+        bool enabled,
+        Action onToggle)
+    {
+        var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var iconBox = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(9),
+            Background = pillBg,
+            Margin = new Thickness(0, 0, 10, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = iconGlyph,
+                FontSize = 13.5,
+                Foreground = pillFg,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        Grid.SetColumn(iconBox, 0);
+        row.Children.Add(iconBox);
+
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("TextPrimaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        titleRow.Children.Add(CreateStatusPill(pillBg, pillFg, pillText, marginLeft: 7));
+        textStack.Children.Add(titleRow);
+
+        textStack.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 10.5,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        Grid.SetColumn(textStack, 1);
+        row.Children.Add(textStack);
+
+        var actionBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Padding = new Thickness(10, 5, 10, 5),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = enabled,
+            Background = isRunning ? GetBrush("DangerBgBrush") : GetBrush("OnlineBgBrush"),
+            BorderBrush = isRunning ? GetBrush("DangerBorderBrush") : GetBrush("OnlineBorderBrush"),
+            Foreground = isRunning ? GetBrush("DangerAccentBrush") : GetBrush("OnlineAccentBrush"),
+            Content = isRunning ? "Stop" : "Start"
+        };
+        actionBtn.Click += (_, _) => onToggle();
+        Grid.SetColumn(actionBtn, 2);
+        row.Children.Add(actionBtn);
+
+        return row;
+    }
+
+    // -------------------------------------------------------------------------
+    // Windows Services Cards & Remote Browser
+    // -------------------------------------------------------------------------
+
+    private void RenderWindowsServiceCards()
+    {
+        WinServicesCardsPanel.Children.Clear();
+        UpdateServicesSubTabStyles();
+
+        if (_config.WindowsServices.Count == 0)
+        {
+            WinServicesCardsPanel.Children.Add(CreateEmptyCard(
+                "No Windows services tracked yet.",
+                "Click Browse PC Services to search every service on your remote PC, or add one manually (e.g. SunshineService)."));
+            return;
+        }
+
+        foreach (var entry in _config.WindowsServices)
+        {
+            _winStatuses.TryGetValue(entry.ServiceName, out var live);
+            WinServicesCardsPanel.Children.Add(BuildWindowsServiceCard(entry, live));
+        }
+    }
+
+    private Border BuildWindowsServiceCard(ManagedWindowsService entry, RemoteServiceStatus? live)
+    {
+        bool knownMissing = live is not null && !live.Exists;
+        bool isRunning = live?.IsRunning == true;
+        bool isDisabled = live?.IsDisabled == true;
+        bool sshReady = !_isServicesBusy && _config.Profile.IsSshConfigured;
+
+        var (pillBg, pillFg, pillText) = ResolveWinBadge(live);
+
+        var card = new Border
+        {
+            Background = GetBrush("CardFillBrush"),
+            BorderBrush = isRunning ? GetBrush("OnlineBorderBrush") : GetBrush("CardBorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(13, 11, 13, 11),
+            Margin = new Thickness(0, 0, 0, 9)
+        };
+
+        var root = new StackPanel();
+        var top = new Grid();
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var iconTile = new Border
+        {
+            Width = 36,
+            Height = 36,
+            CornerRadius = new CornerRadius(10),
+            Background = pillBg,
+            Margin = new Thickness(0, 0, 11, 0),
+            Child = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE9E9",
+                FontSize = 15,
+                Foreground = pillFg,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        Grid.SetColumn(iconTile, 0);
+        top.Children.Add(iconTile);
+
+        var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = entry.EffectiveLabel,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("TextPrimaryBrush")
+        });
+        titleRow.Children.Add(CreateStatusPill(pillBg, pillFg, pillText, marginLeft: 8));
+        info.Children.Add(titleRow);
+
+        string meta = live is null
+            ? $"{entry.ServiceName} · Click Refresh to query"
+            : (!live.Exists ? $"{entry.ServiceName} · Not found on remote PC" : $"{live.ActualName} · Startup: {live.StartType}");
+        info.Children.Add(new TextBlock
+        {
+            Text = meta,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 10.5,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        Grid.SetColumn(info, 1);
+        top.Children.Add(info);
+
+        var pinBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            ToolTip = entry.PinnedToHome ? "Unpin from Power Home" : "Pin quick toggle to Power Home",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE718",
+                FontSize = 12,
+                Foreground = entry.PinnedToHome ? GetBrush("ChipTextBrush") : GetBrush("TextMutedBrush")
+            }
+        };
+        pinBtn.Click += (_, _) =>
+        {
+            entry.PinnedToHome = !entry.PinnedToHome;
+            SaveConfigSafe();
+            RenderPinnedServicesOnHome();
+            RenderWindowsServiceCards();
+        };
+        Grid.SetColumn(pinBtn, 2);
+        top.Children.Add(pinBtn);
+
+        var removeBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["DangerSubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            ToolTip = "Remove from managed list",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE74D",
+                FontSize = 12
+            }
+        };
+        removeBtn.Click += (_, _) =>
+        {
+            _config.WindowsServices.RemoveAll(w => w.ServiceName.Equals(entry.ServiceName, StringComparison.OrdinalIgnoreCase));
+            _winStatuses.Remove(entry.ServiceName);
+            SaveConfigSafe();
+            RenderPinnedServicesOnHome();
+            RenderWindowsServiceCards();
+        };
+        Grid.SetColumn(removeBtn, 3);
+        top.Children.Add(removeBtn);
+
+        root.Children.Add(top);
+
+        // Action pills row
+        var actions = new Grid { Margin = new Thickness(0, 11, 0, 0) };
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var enableBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Content = isRunning && !isDisabled ? "Enabled" : "Enable & Start",
+            IsEnabled = sshReady && !knownMissing && !(isRunning && !isDisabled),
+            Background = !(isRunning && !isDisabled) ? GetBrush("OnlineBgBrush") : GetBrush("SecondaryBtnFillBrush"),
+            BorderBrush = !(isRunning && !isDisabled) ? GetBrush("OnlineBorderBrush") : GetBrush("SecondaryBtnBorderBrush"),
+            Foreground = !(isRunning && !isDisabled) ? GetBrush("OnlineAccentBrush") : GetBrush("TextSecondaryBrush")
+        };
+        enableBtn.Click += (_, _) => _ = ToggleWindowsServiceAsync(entry, enable: true);
+        Grid.SetColumn(enableBtn, 0);
+        actions.Children.Add(enableBtn);
+
+        var disableBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Content = !isRunning && isDisabled ? "Disabled" : "Stop & Disable",
+            IsEnabled = sshReady && !knownMissing && !(!isRunning && isDisabled),
+            Background = GetBrush("DangerBgBrush"),
+            BorderBrush = GetBrush("DangerBorderBrush"),
+            Foreground = GetBrush("DangerAccentBrush")
+        };
+        disableBtn.Click += (_, _) => _ = ToggleWindowsServiceAsync(entry, enable: false);
+        Grid.SetColumn(disableBtn, 2);
+        actions.Children.Add(disableBtn);
+
+        var restartBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Padding = new Thickness(11, 7, 11, 7),
+            Content = "Restart",
+            IsEnabled = sshReady && !knownMissing
+        };
+        restartBtn.Click += (_, _) => _ = RestartWindowsServiceAsync(entry);
+        Grid.SetColumn(restartBtn, 4);
+        actions.Children.Add(restartBtn);
+
+        root.Children.Add(actions);
+        card.Child = root;
+        return card;
+    }
+
+    private async Task ToggleWindowsServiceAsync(ManagedWindowsService entry, bool enable)
+    {
+        if (_isServicesBusy) return;
+        _isServicesBusy = true;
+        RenderPinnedServicesOnHome();
+        RenderWindowsServiceCards();
+
+        try
+        {
+            CommandResult res = enable
+                ? await _servicesController.EnableServiceAsync(_config.Profile, entry.ServiceName, _windowCts.Token)
+                : await _servicesController.DisableServiceAsync(_config.Profile, entry.ServiceName, _windowCts.Token);
+
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Services", res.Message));
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
+        }
+        finally
+        {
+            _isServicesBusy = false;
+            await RefreshAllServicesAsync(quiet: true);
+        }
+    }
+
+    private async Task RestartWindowsServiceAsync(ManagedWindowsService entry)
+    {
+        if (_isServicesBusy) return;
+        _isServicesBusy = true;
+        RenderWindowsServiceCards();
+
+        try
+        {
+            CommandResult res = await _servicesController.RestartServiceAsync(_config.Profile, entry.ServiceName, _windowCts.Token);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Services", res.Message));
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
+        }
+        finally
+        {
+            _isServicesBusy = false;
+            await RefreshAllServicesAsync(quiet: true);
+        }
+    }
+
+    private void OnToggleManualWinAddClick(object sender, RoutedEventArgs e)
+    {
+        ManualWinAddPanel.Visibility = ManualWinAddPanel.Visibility == Visibility.Visible
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        if (ManualWinAddPanel.Visibility == Visibility.Visible) ManualSvcNameBox.Focus();
+    }
+
+    private void OnManualSvcKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter) AddManualWindowsService();
+    }
+
+    private void OnAddManualServiceClick(object sender, RoutedEventArgs e) => AddManualWindowsService();
+
+    private void AddManualWindowsService()
+    {
+        string svc = ManualSvcNameBox.Text.Trim();
+        string label = ManualSvcLabelBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(svc))
+        {
+            ShowBanner(BannerKind.Warning, "Enter a Windows service name first.");
+            return;
+        }
+        AddManagedWindowsService(svc, string.IsNullOrWhiteSpace(label) ? svc : label);
+        ManualSvcNameBox.Clear();
+        ManualSvcLabelBox.Clear();
+        ManualWinAddPanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void AddManagedWindowsService(string serviceName, string displayName)
+    {
+        if (_config.WindowsServices.Any(s => s.ServiceName.Equals(serviceName, StringComparison.OrdinalIgnoreCase)))
+        {
+            ShowBanner(BannerKind.Info, $"'{serviceName}' is already in your managed list.");
+            return;
+        }
+
+        _config.WindowsServices.Add(new ManagedWindowsService
+        {
+            ServiceName = serviceName.Trim(),
+            DisplayName = displayName.Trim(),
+            PinnedToHome = true
+        });
+        SaveConfigSafe();
+        RenderPinnedServicesOnHome();
+        RenderWindowsServiceCards();
+        RenderRemoteBrowserResults();
+        ShowBanner(BannerKind.Success, $"Added '{displayName}' to managed services.");
+        if (_pcState == PcState.Online && !_demoMode)
+            _ = RefreshAllServicesAsync(quiet: true);
+    }
+
+    private async void OnBrowseRemoteServicesClick(object sender, RoutedEventArgs e)
+    {
+        if (RemoteServicesBrowserPanel.Visibility == Visibility.Visible)
+        {
+            RemoteServicesBrowserPanel.Visibility = Visibility.Collapsed;
+            BrowseRemoteServicesBtnText.Text = "Browse PC Services";
+            return;
+        }
+
+        RemoteServicesBrowserPanel.Visibility = Visibility.Visible;
+        BrowseRemoteServicesBtnText.Text = "Hide Browser";
+
+        if (!_remoteBrowserLoaded && !_demoMode)
+            await LoadRemoteServicesBrowserAsync();
+        else
+            RenderRemoteBrowserResults();
+    }
+
+    private async void OnReloadRemoteBrowserClick(object sender, RoutedEventArgs e)
+        => await LoadRemoteServicesBrowserAsync();
+
+    private async Task LoadRemoteServicesBrowserAsync()
+    {
+        if (!_config.Profile.IsSshConfigured)
+        {
+            ShowBanner(BannerKind.Warning, "Configure SSH in Settings before browsing remote services.");
+            return;
+        }
+
+        RemoteBrowserTitleText.Text = "Querying remote PC services over SSH…";
+        var res = await _servicesController.ListAllRemoteServicesAsync(_config.Profile, _windowCts.Token);
+        if (!res.Success)
+        {
+            RemoteBrowserTitleText.Text = "Remote PC Services";
+            ShowBanner(BannerKind.Error, "Could not browse remote services", res.Message);
+            return;
+        }
+
+        _allRemoteServices = res.Services;
+        _remoteBrowserLoaded = true;
+        RemoteBrowserTitleText.Text = $"Remote PC Services ({_allRemoteServices.Count})";
+        RenderRemoteBrowserResults();
+    }
+
+    private void OnRemoteBrowserSearchChanged(object sender, TextChangedEventArgs e) => RenderRemoteBrowserResults();
+
+    private void RenderRemoteBrowserResults()
+    {
+        RemoteBrowserResultsPanel.Children.Clear();
+        if (_allRemoteServices.Count == 0) return;
+
+        string query = RemoteBrowserSearchBox.Text.Trim();
+        var matches = string.IsNullOrWhiteSpace(query)
+            ? _allRemoteServices.Take(45)
+            : _allRemoteServices.Where(s =>
+                s.ActualName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                s.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)).Take(45);
+
+        int count = 0;
+        foreach (var svc in matches)
+        {
+            count++;
+            var row = new Grid { Margin = new Thickness(2, 3, 2, 3) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Brush dotBrush = svc.IsRunning ? GetBrush("OnlineAccentBrush")
+                : (svc.IsDisabled ? GetBrush("DangerAccentBrush") : GetBrush("OfflineAccentBrush"));
+            var dot = new Ellipse { Width = 7, Height = 7, Fill = dotBrush, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(dot, 0);
+            row.Children.Add(dot);
+
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            stack.Children.Add(new TextBlock { Text = svc.DisplayName, FontSize = 12, Foreground = GetBrush("TextPrimaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+            stack.Children.Add(new TextBlock { Text = $"{svc.ActualName} · {svc.Status} ({svc.StartType})", FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 10, Foreground = GetBrush("TextSecondaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+            Grid.SetColumn(stack, 1);
+            row.Children.Add(stack);
+
+            bool added = _config.WindowsServices.Any(m => m.ServiceName.Equals(svc.ActualName, StringComparison.OrdinalIgnoreCase));
+            var addBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["SecondaryButton"],
+                Padding = new Thickness(9, 4, 9, 4),
+                Content = added ? "Added" : "+ Add",
+                IsEnabled = !added
+            };
+            addBtn.Click += (_, _) => AddManagedWindowsService(svc.ActualName, svc.DisplayName);
+            Grid.SetColumn(addBtn, 2);
+            row.Children.Add(addBtn);
+
+            RemoteBrowserResultsPanel.Children.Add(row);
+        }
+
+        if (count == 0)
+        {
+            RemoteBrowserResultsPanel.Children.Add(new TextBlock
+            {
+                Text = $"No services matching '{query}'.",
+                FontSize = 11.5,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                Margin = new Thickness(4, 6, 4, 6)
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Apps & Background Script Servers (InferZero, SillyTavern, Custom Scripts)
+    // -------------------------------------------------------------------------
+
+    private void OnAddInferZeroTemplateClick(object sender, RoutedEventArgs e)
+        => OpenScriptEditor(ConfigImportExport.InferZeroTemplate(), isEdit: false);
+
+    private void OnAddSillyTavernTemplateClick(object sender, RoutedEventArgs e)
+        => OpenScriptEditor(ConfigImportExport.SillyTavernTemplate(), isEdit: false);
+
+    private void OnAddCustomScriptTemplateClick(object sender, RoutedEventArgs e)
+        => OpenScriptEditor(ConfigImportExport.CustomScriptTemplate(), isEdit: false);
+
+    private void OpenScriptEditor(ManagedScriptService template, bool isEdit)
+    {
+        var dlg = new ScriptEditorDialog(template, isEdit) { Owner = this };
+        if (dlg.ShowDialog() == true && dlg.Result is ManagedScriptService saved)
+        {
+            int idx = _config.ScriptServices.FindIndex(s => s.Id == saved.Id);
+            if (idx >= 0) _config.ScriptServices[idx] = saved;
+            else _config.ScriptServices.Add(saved);
+
+            SaveConfigSafe();
+            RenderPinnedServicesOnHome();
+            RenderScriptServiceCards();
+            ShowBanner(BannerKind.Success, isEdit ? $"Updated '{saved.DisplayName}'." : $"Added '{saved.DisplayName}'.");
+            if (_pcState == PcState.Online && !_demoMode)
+                _ = RefreshAllServicesAsync(quiet: true);
+        }
+    }
+
+    private void RenderScriptServiceCards()
+    {
+        ScriptServicesCardsPanel.Children.Clear();
+        UpdateServicesSubTabStyles();
+
+        if (_config.ScriptServices.Count == 0)
+        {
+            ScriptServicesCardsPanel.Children.Add(CreateEmptyCard(
+                "No App / Script launchers added yet.",
+                "Pick InferZero LLM, SillyTavern, or Custom Script above. Processes and local 127.0.0.1 /health endpoints are probed over SSH — zero exposed ports."));
+            return;
+        }
+
+        foreach (var sc in _config.ScriptServices)
+        {
+            _scriptStatuses.TryGetValue(sc.Id, out var live);
+            ScriptServicesCardsPanel.Children.Add(BuildScriptServiceCard(sc, live));
+        }
+    }
+
+    private Border BuildScriptServiceCard(ManagedScriptService sc, RemoteScriptServiceStatus? live)
+    {
+        bool running = live?.Running == true;
+        bool sshReady = !_isServicesBusy && _config.Profile.IsSshConfigured;
+        var (pillBg, pillFg, pillText) = ResolveScriptBadge(live);
+
+        var card = new Border
+        {
+            Background = GetBrush("CardFillBrush"),
+            BorderBrush = running ? GetBrush("OnlineBorderBrush") : GetBrush("CardBorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(13, 11, 13, 11),
+            Margin = new Thickness(0, 0, 0, 9)
+        };
+
+        var root = new StackPanel();
+        var top = new Grid();
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var iconTile = new Border
+        {
+            Width = 36,
+            Height = 36,
+            CornerRadius = new CornerRadius(10),
+            Background = pillBg,
+            Margin = new Thickness(0, 0, 11, 0),
+            Child = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = !string.IsNullOrWhiteSpace(sc.LocalPropsUrl) ? "\uE734" : "\uE756",
+                FontSize = 15,
+                Foreground = pillFg,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        Grid.SetColumn(iconTile, 0);
+        top.Children.Add(iconTile);
+
+        var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = sc.DisplayName,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("TextPrimaryBrush")
+        });
+        titleRow.Children.Add(CreateStatusPill(pillBg, pillFg, pillText, marginLeft: 8));
+        info.Children.Add(titleRow);
+
+        string pidMeta = live is not null && live.Pids.Count > 0
+            ? $"{sc.ProcessName} · PID {string.Join(",", live.Pids)}"
+            : $"{sc.ProcessName} · {sc.WorkingDirectory}";
+        info.Children.Add(new TextBlock
+        {
+            Text = pidMeta,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 10.5,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        Grid.SetColumn(info, 1);
+        top.Children.Add(info);
+
+        var pinBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            ToolTip = sc.PinnedToHome ? "Unpin from Power Home" : "Pin quick toggle to Power Home",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE718",
+                FontSize = 12,
+                Foreground = sc.PinnedToHome ? GetBrush("ChipTextBrush") : GetBrush("TextMutedBrush")
+            }
+        };
+        pinBtn.Click += (_, _) =>
+        {
+            sc.PinnedToHome = !sc.PinnedToHome;
+            SaveConfigSafe();
+            RenderPinnedServicesOnHome();
+            RenderScriptServiceCards();
+        };
+        Grid.SetColumn(pinBtn, 2);
+        top.Children.Add(pinBtn);
+
+        var editBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            ToolTip = "Edit launcher settings",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE70F",
+                FontSize = 12
+            }
+        };
+        editBtn.Click += (_, _) => OpenScriptEditor(sc, isEdit: true);
+        Grid.SetColumn(editBtn, 3);
+        top.Children.Add(editBtn);
+
+        var delBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["DangerSubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            ToolTip = "Delete launcher",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE74D",
+                FontSize = 12
+            }
+        };
+        delBtn.Click += (_, _) =>
+        {
+            _config.ScriptServices.RemoveAll(x => x.Id == sc.Id);
+            _scriptStatuses.Remove(sc.Id);
+            SaveConfigSafe();
+            RenderPinnedServicesOnHome();
+            RenderScriptServiceCards();
+        };
+        Grid.SetColumn(delBtn, 4);
+        top.Children.Add(delBtn);
+
+        root.Children.Add(top);
+
+        // Loaded Model & Context Telemetry Pill (e.g. InferZero / llama.cpp /props)
+        if (live is not null && !string.IsNullOrWhiteSpace(live.LoadedModel))
+        {
+            var modelBanner = new Border
+            {
+                Margin = new Thickness(0, 9, 0, 0),
+                Padding = new Thickness(10, 6, 10, 6),
+                CornerRadius = new CornerRadius(8),
+                Background = GetBrush("OnlineBgBrush"),
+                BorderBrush = GetBrush("OnlineBorderBrush"),
+                BorderThickness = new Thickness(1)
+            };
+            var mg = new Grid();
+            mg.Children.Add(new TextBlock
+            {
+                Text = $"✦  {live.LoadedModel}",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetBrush("OnlineAccentBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            if (live.ContextLength > 0)
+            {
+                mg.Children.Add(new TextBlock
+                {
+                    Text = $"{live.ContextLength / 1024}K CTX",
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = GetBrush("OnlineAccentBrush"),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            modelBanner.Child = mg;
+            root.Children.Add(modelBanner);
+        }
+
+        // Model Script Variant Selector (discovered via ScriptGlob e.g. start-*.ps1)
+        if (live is { DiscoveredScripts.Count: > 0 } || !string.IsNullOrWhiteSpace(sc.SelectedScript))
+        {
+            var variants = live?.DiscoveredScripts.Count > 0
+                ? live.DiscoveredScripts
+                : [sc.SelectedScript];
+
+            string activeScript = variants.Contains(sc.SelectedScript) ? sc.SelectedScript : variants[0];
+
+            var variantContainer = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+            var selectorBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["SecondaryButton"],
+                Background = GetBrush("InputFillBrush"),
+                BorderBrush = GetBrush("InputBorderBrush"),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(10, 6, 10, 6),
+                ToolTip = "Select model startup script variant"
+            };
+
+            var btnGrid = new Grid();
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            btnGrid.Children.Add(new TextBlock
+            {
+                Text = ">_ ",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11.5,
+                Foreground = GetBrush("ChipTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var selectedLabel = new TextBlock
+            {
+                Text = activeScript,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11.5,
+                Foreground = GetBrush("TextPrimaryBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(selectedLabel, 1);
+            btnGrid.Children.Add(selectedLabel);
+
+            var chevron = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE70D",
+                FontSize = 9.5,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            Grid.SetColumn(chevron, 2);
+            btnGrid.Children.Add(chevron);
+            selectorBtn.Content = btnGrid;
+
+            var popupItems = new StackPanel();
+            var popup = new System.Windows.Controls.Primitives.Popup
+            {
+                PlacementTarget = selectorBtn,
+                Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+                StaysOpen = false,
+                AllowsTransparency = true,
+                Child = new Border
+                {
+                    Background = GetBrush("MenuBackgroundBrush"),
+                    BorderBrush = GetBrush("MenuBorderBrush"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(9),
+                    Padding = new Thickness(4),
+                    MinWidth = 240,
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Child = popupItems
+                }
+            };
+
+            foreach (string variant in variants)
+            {
+                string capturedVariant = variant;
+                var itemBtn = new Button
+                {
+                    Style = (Style)Application.Current.Resources["TrayMenuItemStyle"],
+                    Content = capturedVariant,
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    FontSize = 11.5,
+                    Padding = new Thickness(9, 6, 9, 6)
+                };
+                itemBtn.Click += (_, _) =>
+                {
+                    popup.IsOpen = false;
+                    sc.SelectedScript = capturedVariant;
+                    selectedLabel.Text = capturedVariant;
+                    SaveConfigSafe();
+                    RenderPinnedServicesOnHome();
+                };
+                popupItems.Children.Add(itemBtn);
+            }
+
+            selectorBtn.Click += (_, _) => popup.IsOpen = !popup.IsOpen;
+            variantContainer.Children.Add(selectorBtn);
+            variantContainer.Children.Add(popup);
+            root.Children.Add(variantContainer);
+        }
+
+        // Start / Stop / Restart Row
+        var actions = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var startBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Content = running ? "Running" : "Start",
+            IsEnabled = sshReady && !running,
+            Background = !running ? GetBrush("OnlineBgBrush") : GetBrush("SecondaryBtnFillBrush"),
+            BorderBrush = !running ? GetBrush("OnlineBorderBrush") : GetBrush("SecondaryBtnBorderBrush"),
+            Foreground = !running ? GetBrush("OnlineAccentBrush") : GetBrush("TextSecondaryBrush")
+        };
+        startBtn.Click += (_, _) => _ = StartScriptAsync(sc);
+        Grid.SetColumn(startBtn, 0);
+        actions.Children.Add(startBtn);
+
+        var stopBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Content = "Stop",
+            IsEnabled = sshReady && running,
+            Background = GetBrush("DangerBgBrush"),
+            BorderBrush = GetBrush("DangerBorderBrush"),
+            Foreground = GetBrush("DangerAccentBrush")
+        };
+        stopBtn.Click += (_, _) => _ = StopScriptAsync(sc);
+        Grid.SetColumn(stopBtn, 2);
+        actions.Children.Add(stopBtn);
+
+        var restartBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SecondaryButton"],
+            Padding = new Thickness(11, 7, 11, 7),
+            Content = "Restart",
+            IsEnabled = sshReady
+        };
+        restartBtn.Click += (_, _) => _ = RestartScriptAsync(sc);
+        Grid.SetColumn(restartBtn, 4);
+        actions.Children.Add(restartBtn);
+
+        root.Children.Add(actions);
+        card.Child = root;
+        return card;
+    }
+
+    private async Task StartScriptAsync(ManagedScriptService sc)
+    {
+        if (_isServicesBusy) return;
+        _isServicesBusy = true;
+        RenderPinnedServicesOnHome();
+        RenderScriptServiceCards();
+
+        try
+        {
+            CommandResult res = await _servicesController.StartScriptServiceAsync(
+                _config.Profile, sc, sc.SelectedScript, _windowCts.Token);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
+            if (res.Success) await Task.Delay(1600, _windowCts.Token);
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isServicesBusy = false;
+            await RefreshAllServicesAsync(quiet: true);
+        }
+    }
+
+    private async Task StopScriptAsync(ManagedScriptService sc)
+    {
+        if (_isServicesBusy) return;
+        _isServicesBusy = true;
+        RenderPinnedServicesOnHome();
+        RenderScriptServiceCards();
+
+        try
+        {
+            CommandResult res = await _servicesController.StopScriptServiceAsync(_config.Profile, sc, _windowCts.Token);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
+            if (res.Success) await Task.Delay(1000, _windowCts.Token);
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isServicesBusy = false;
+            await RefreshAllServicesAsync(quiet: true);
+        }
+    }
+
+    private async Task RestartScriptAsync(ManagedScriptService sc)
+    {
+        if (_isServicesBusy) return;
+        _isServicesBusy = true;
+        RenderScriptServiceCards();
+
+        try
+        {
+            await _servicesController.StopScriptServiceAsync(_config.Profile, sc, _windowCts.Token);
+            await Task.Delay(900, _windowCts.Token);
+            CommandResult res = await _servicesController.StartScriptServiceAsync(
+                _config.Profile, sc, sc.SelectedScript, _windowCts.Token);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error,
+                res.Success ? $"Restarted {sc.DisplayName}." : res.Message);
+            if (res.Success) await Task.Delay(1600, _windowCts.Token);
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isServicesBusy = false;
+            await RefreshAllServicesAsync(quiet: true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // UI Builders
+    // -------------------------------------------------------------------------
+
+    private (Brush Bg, Brush Fg, string Label) ResolveWinBadge(RemoteServiceStatus? live)
+    {
+        if (live is null) return (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), "Unknown");
+        if (!live.Exists) return (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Not Found");
+        if (live.IsRunning) return (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"), "Running");
+        if (live.IsDisabled) return (GetBrush("DangerBgBrush"), GetBrush("DangerAccentBrush"), "Disabled");
+        return (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), live.Status);
+    }
+
+    private (Brush Bg, Brush Fg, string Label) ResolveScriptBadge(RemoteScriptServiceStatus? live)
+    {
+        if (live is null) return (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), "Unknown");
+        if (live.Running && live.HealthOk == true) return (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"), "Ready");
+        if (live.Running) return (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush"), "Running");
+        return (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), "Stopped");
+    }
+
+    private static Border CreateStatusPill(Brush bg, Brush fg, string text, double marginLeft = 0)
+    {
+        var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        sp.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = fg, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+        sp.Children.Add(new TextBlock { Text = text, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = fg, VerticalAlignment = VerticalAlignment.Center });
+
+        return new Border
+        {
+            Background = bg,
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(7, 2, 7, 2),
+            Margin = new Thickness(marginLeft, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = sp
+        };
+    }
+
+    private Border CreateRowDivider() => new()
+    {
+        Height = 1,
+        Background = GetBrush("DividerBrush"),
+        Margin = new Thickness(0, 8, 0, 8)
+    };
+
+    private Border CreateEmptyCard(string title, string body) => new()
+    {
+        Background = GetBrush("CardFillBrush"),
+        BorderBrush = GetBrush("CardBorderBrush"),
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(12),
+        Padding = new Thickness(15),
+        Child = new StackPanel
+        {
+            Children =
+            {
+                new TextBlock { Text = title, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = GetBrush("TextPrimaryBrush") },
+                new TextBlock { Text = body, FontSize = 11.5, Foreground = GetBrush("TextSecondaryBrush"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) }
+            }
+        }
+    };
+}

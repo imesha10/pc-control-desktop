@@ -1,0 +1,455 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using PcControlDesktop.Models;
+
+namespace PcControlDesktop.Services;
+
+public static class ConfigImportExport
+{
+    private static readonly JsonSerializerOptions ReadOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    private static readonly JsonSerializerOptions PrettyOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private sealed class LegacyWakeSleepConfig
+    {
+        public string? DisplayName { get; set; }
+        public string? SshHost { get; set; }
+        public string? HostIp { get; set; }
+        public int? SshPort { get; set; }
+        public string? MacAddress { get; set; }
+        public string? BroadcastAddress { get; set; }
+        public int? WolPort { get; set; }
+        public int? WakeTimeoutSeconds { get; set; }
+        public bool? ConfirmShutdown { get; set; }
+        public string? RemoteDesktopCommand { get; set; }
+        public string? RemoteDesktopArgs { get; set; }
+        public List<LegacyWakeSleepService>? ManagedServices { get; set; }
+    }
+
+    private sealed class LegacyWakeSleepService
+    {
+        public string ServiceName { get; set; } = string.Empty;
+        public string DisplayName { get; set; } = string.Empty;
+    }
+
+    private sealed class LegacyLoopBridgeConfig
+    {
+        public string? SshHost { get; set; }
+        public int? LocalPort { get; set; }
+        public int? RemotePort { get; set; }
+        public bool? SyncPorts { get; set; }
+        public bool? AutoReconnect { get; set; }
+        public bool? AutoConnectOnLaunch { get; set; }
+    }
+
+    /// <summary>
+    /// Exports config in camelCase JSON compatible with BOTH PC Control Desktop and the Android PC Control app.
+    /// </summary>
+    public static string ExportUnifiedJson(AppConfig config)
+    {
+        string androidTheme = config.ThemeMode switch
+        {
+            AppThemeMode.Dark => "DARK",
+            AppThemeMode.Midnight => "AMOLED",
+            AppThemeMode.Light => "LIGHT",
+            _ => "SYSTEM"
+        };
+
+        var payload = new
+        {
+            profile = new
+            {
+                displayName = config.Profile.DisplayName,
+                sshHost = config.Profile.SshHost,
+                hostIp = config.Profile.HostIp,
+                sshUsername = string.IsNullOrWhiteSpace(config.Profile.SshUsername)
+                    ? config.Profile.SshHost
+                    : config.Profile.SshUsername,
+                sshPort = config.Profile.SshPort,
+                macAddress = config.Profile.MacAddress,
+                broadcastAddress = config.Profile.BroadcastAddress,
+                wolPort = config.Profile.WolPort,
+                wakeTimeoutSeconds = config.Profile.WakeTimeoutSeconds,
+                confirmShutdown = config.Profile.ConfirmShutdown,
+                autoRefreshOnOpen = true,
+                remoteDesktopCommand = config.Profile.RemoteDesktopCommand,
+                remoteDesktopArgs = config.Profile.RemoteDesktopArgs
+            },
+            windowsServices = config.WindowsServices.Select(w => new
+            {
+                serviceName = w.ServiceName,
+                displayName = w.DisplayName,
+                pinnedToHome = w.PinnedToHome
+            }).ToList(),
+            scriptServices = config.ScriptServices.Select(s => new
+            {
+                id = s.Id,
+                displayName = s.DisplayName,
+                workingDirectory = s.WorkingDirectory,
+                startCommand = s.StartCommand,
+                scriptGlob = s.ScriptGlob,
+                selectedScript = s.SelectedScript,
+                processName = s.ProcessName,
+                processCommandMatch = s.ProcessCommandMatch,
+                stopCommand = s.StopCommand,
+                localHealthUrl = s.LocalHealthUrl,
+                localPropsUrl = s.LocalPropsUrl,
+                pinnedToHome = s.PinnedToHome
+            }).ToList(),
+            bridge = new
+            {
+                sshHost = config.Bridge.SshHost,
+                localPort = config.Bridge.LocalPort,
+                remotePort = config.Bridge.RemotePort,
+                syncPorts = config.Bridge.SyncPorts,
+                autoReconnect = config.Bridge.AutoReconnect,
+                autoConnectOnLaunch = config.Bridge.AutoConnectOnLaunch
+            },
+            themeMode = androidTheme
+        };
+
+        return JsonSerializer.Serialize(payload, PrettyOptions);
+    }
+
+    /// <summary>
+    /// Imports JSON from PC Control Desktop, PC Control (Android), Wake and Sleep Console, or LoopBridge.
+    /// </summary>
+    public static AppConfig ImportJson(string rawJson, AppConfig current)
+    {
+        string trimmed = rawJson.Trim();
+        if (!trimmed.StartsWith('{'))
+            throw new ArgumentException("JSON must start with '{'.");
+
+        using JsonDocument doc = JsonDocument.Parse(trimmed, new JsonDocumentOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip
+        });
+        JsonElement root = doc.RootElement;
+
+        // 1. Unified PC Control Desktop or PC Control Android format
+        if (HasPropertyCI(root, "profile") || HasPropertyCI(root, "windowsServices") || HasPropertyCI(root, "scriptServices"))
+        {
+            var result = Clone(current);
+
+            if (TryGetPropertyCI(root, "profile", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.Object)
+            {
+                var p = JsonSerializer.Deserialize<PcProfile>(pEl.GetRawText(), ReadOptions);
+                if (p is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(p.DisplayName)) result.Profile.DisplayName = p.DisplayName.Trim();
+                    if (!string.IsNullOrWhiteSpace(p.SshHost)) result.Profile.SshHost = p.SshHost.Trim();
+                    if (!string.IsNullOrWhiteSpace(p.HostIp)) result.Profile.HostIp = p.HostIp.Trim();
+                    if (!string.IsNullOrWhiteSpace(p.SshUsername)) result.Profile.SshUsername = p.SshUsername.Trim();
+                    if (p.SshPort is > 0 and <= 65535) result.Profile.SshPort = p.SshPort;
+                    if (!string.IsNullOrWhiteSpace(p.MacAddress)) result.Profile.MacAddress = p.MacAddress.Trim();
+                    if (!string.IsNullOrWhiteSpace(p.BroadcastAddress)) result.Profile.BroadcastAddress = p.BroadcastAddress.Trim();
+                    if (p.WolPort is > 0 and <= 65535) result.Profile.WolPort = p.WolPort;
+                    if (p.WakeTimeoutSeconds is >= 10 and <= 300) result.Profile.WakeTimeoutSeconds = p.WakeTimeoutSeconds;
+                    result.Profile.ConfirmShutdown = p.ConfirmShutdown;
+                    if (!string.IsNullOrWhiteSpace(p.RemoteDesktopCommand)) result.Profile.RemoteDesktopCommand = p.RemoteDesktopCommand.Trim();
+                    if (!string.IsNullOrWhiteSpace(p.RemoteDesktopArgs)) result.Profile.RemoteDesktopArgs = p.RemoteDesktopArgs.Trim();
+                }
+            }
+
+            if (TryGetPropertyCI(root, "windowsServices", out JsonElement wsEl) && wsEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = JsonSerializer.Deserialize<List<ManagedWindowsService>>(wsEl.GetRawText(), ReadOptions);
+                if (list is not null)
+                {
+                    result.WindowsServices = list.Where(w => !string.IsNullOrWhiteSpace(w.ServiceName)).ToList();
+                }
+            }
+
+            if (TryGetPropertyCI(root, "scriptServices", out JsonElement ssEl) && ssEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = JsonSerializer.Deserialize<List<ManagedScriptService>>(ssEl.GetRawText(), ReadOptions);
+                if (list is not null)
+                {
+                    foreach (var s in list)
+                    {
+                        if (string.IsNullOrWhiteSpace(s.Id))
+                            s.Id = $"script-{Guid.NewGuid():N}"[..15];
+                    }
+                    result.ScriptServices = list.Where(s => !string.IsNullOrWhiteSpace(s.DisplayName)).ToList();
+                }
+            }
+
+            if (TryGetPropertyCI(root, "bridge", out JsonElement brEl) && brEl.ValueKind == JsonValueKind.Object)
+            {
+                var br = JsonSerializer.Deserialize<BridgeSettings>(brEl.GetRawText(), ReadOptions);
+                if (br is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(br.SshHost)) result.Bridge.SshHost = br.SshHost.Trim();
+                    if (br.LocalPort is >= 1024 and <= 65535) result.Bridge.LocalPort = br.LocalPort;
+                    if (br.RemotePort is >= 1 and <= 65535) result.Bridge.RemotePort = br.RemotePort;
+                    result.Bridge.SyncPorts = br.SyncPorts;
+                    result.Bridge.AutoReconnect = br.AutoReconnect;
+                    result.Bridge.AutoConnectOnLaunch = br.AutoConnectOnLaunch;
+                }
+            }
+
+            if (TryGetPropertyCI(root, "themeMode", out JsonElement tmEl) && tmEl.ValueKind == JsonValueKind.String)
+            {
+                result.ThemeMode = ParseThemeMode(tmEl.GetString(), result.ThemeMode);
+            }
+
+            if (string.IsNullOrWhiteSpace(result.Bridge.SshHost) && !string.IsNullOrWhiteSpace(result.Profile.SshHost))
+            {
+                result.Bridge.SshHost = result.Profile.SshHost;
+            }
+
+            return result;
+        }
+
+        // 2. Legacy LoopBridge settings.json format
+        if (HasPropertyCI(root, "localPort") && HasPropertyCI(root, "remotePort"))
+        {
+            var lb = JsonSerializer.Deserialize<LegacyLoopBridgeConfig>(trimmed, ReadOptions)
+                ?? throw new ArgumentException("Could not parse LoopBridge settings JSON.");
+            var result = Clone(current);
+            if (!string.IsNullOrWhiteSpace(lb.SshHost))
+            {
+                result.Bridge.SshHost = lb.SshHost.Trim();
+                if (string.IsNullOrWhiteSpace(result.Profile.SshHost))
+                    result.Profile.SshHost = lb.SshHost.Trim();
+            }
+            if (lb.LocalPort is >= 1024 and <= 65535) result.Bridge.LocalPort = lb.LocalPort.Value;
+            if (lb.RemotePort is >= 1 and <= 65535) result.Bridge.RemotePort = lb.RemotePort.Value;
+            if (lb.SyncPorts.HasValue) result.Bridge.SyncPorts = lb.SyncPorts.Value;
+            if (lb.AutoReconnect.HasValue) result.Bridge.AutoReconnect = lb.AutoReconnect.Value;
+            if (lb.AutoConnectOnLaunch.HasValue) result.Bridge.AutoConnectOnLaunch = lb.AutoConnectOnLaunch.Value;
+            return result;
+        }
+
+        // 3. Legacy Wake and Sleep Console config.json format
+        var legacy = JsonSerializer.Deserialize<LegacyWakeSleepConfig>(trimmed, ReadOptions);
+        if (legacy is null || (legacy.HostIp is null && legacy.MacAddress is null && legacy.DisplayName is null && legacy.SshHost is null))
+            throw new ArgumentException("Unrecognized JSON config format.");
+
+        var merged = Clone(current);
+        if (!string.IsNullOrWhiteSpace(legacy.DisplayName)) merged.Profile.DisplayName = legacy.DisplayName.Trim();
+        if (!string.IsNullOrWhiteSpace(legacy.SshHost))
+        {
+            merged.Profile.SshHost = legacy.SshHost.Trim();
+            if (string.IsNullOrWhiteSpace(merged.Bridge.SshHost))
+                merged.Bridge.SshHost = legacy.SshHost.Trim();
+        }
+        if (!string.IsNullOrWhiteSpace(legacy.HostIp)) merged.Profile.HostIp = legacy.HostIp.Trim();
+        if (legacy.SshPort is > 0 and <= 65535) merged.Profile.SshPort = legacy.SshPort.Value;
+        if (!string.IsNullOrWhiteSpace(legacy.MacAddress)) merged.Profile.MacAddress = legacy.MacAddress.Trim();
+        if (!string.IsNullOrWhiteSpace(legacy.BroadcastAddress)) merged.Profile.BroadcastAddress = legacy.BroadcastAddress.Trim();
+        if (legacy.WolPort is > 0 and <= 65535) merged.Profile.WolPort = legacy.WolPort.Value;
+        if (legacy.WakeTimeoutSeconds is >= 10 and <= 300) merged.Profile.WakeTimeoutSeconds = legacy.WakeTimeoutSeconds.Value;
+        if (legacy.ConfirmShutdown.HasValue) merged.Profile.ConfirmShutdown = legacy.ConfirmShutdown.Value;
+        if (!string.IsNullOrWhiteSpace(legacy.RemoteDesktopCommand)) merged.Profile.RemoteDesktopCommand = legacy.RemoteDesktopCommand.Trim();
+        if (!string.IsNullOrWhiteSpace(legacy.RemoteDesktopArgs)) merged.Profile.RemoteDesktopArgs = legacy.RemoteDesktopArgs.Trim();
+
+        if (legacy.ManagedServices is { Count: > 0 })
+        {
+            merged.WindowsServices = legacy.ManagedServices
+                .Where(s => !string.IsNullOrWhiteSpace(s.ServiceName))
+                .Select(s => new ManagedWindowsService
+                {
+                    ServiceName = s.ServiceName.Trim(),
+                    DisplayName = s.DisplayName.Trim(),
+                    PinnedToHome = true
+                })
+                .ToList();
+        }
+
+        return merged;
+    }
+
+    public static ManagedScriptService InferZeroTemplate() => new()
+    {
+        Id = $"inferzero-{Guid.NewGuid():N}"[..18],
+        DisplayName = "InferZero LLM",
+        WorkingDirectory = "~/apps/inferzero",
+        StartCommand = "pwsh -NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+        ScriptGlob = "start-*.ps1",
+        SelectedScript = "",
+        ProcessName = "serverz",
+        ProcessCommandMatch = "",
+        StopCommand = "",
+        LocalHealthUrl = "http://127.0.0.1:18080/health",
+        LocalPropsUrl = "http://127.0.0.1:18080/props",
+        PinnedToHome = true
+    };
+
+    public static ManagedScriptService SillyTavernTemplate() => new()
+    {
+        Id = $"sillytavern-{Guid.NewGuid():N}"[..20],
+        DisplayName = "SillyTavern",
+        WorkingDirectory = "~/apps/sillytavern",
+        StartCommand = "pwsh -NoProfile -ExecutionPolicy Bypass -File \"./start.ps1\"",
+        ScriptGlob = "",
+        SelectedScript = "",
+        ProcessName = "node",
+        ProcessCommandMatch = "SillyTavern",
+        StopCommand = "",
+        LocalHealthUrl = "http://127.0.0.1:8000",
+        LocalPropsUrl = "",
+        PinnedToHome = false
+    };
+
+    public static ManagedScriptService CustomScriptTemplate() => new()
+    {
+        Id = $"script-{Guid.NewGuid():N}"[..15],
+        DisplayName = "Custom App",
+        WorkingDirectory = "~",
+        StartCommand = "pwsh -NoProfile -File \"./start.ps1\"",
+        ScriptGlob = "",
+        SelectedScript = "",
+        ProcessName = "python",
+        ProcessCommandMatch = "",
+        StopCommand = "",
+        LocalHealthUrl = "",
+        LocalPropsUrl = "",
+        PinnedToHome = false
+    };
+
+    private static AppThemeMode ParseThemeMode(string? raw, AppThemeMode fallback) => raw?.Trim().ToUpperInvariant() switch
+    {
+        "DARK" => AppThemeMode.Dark,
+        "AMOLED" or "MIDNIGHT" => AppThemeMode.Midnight,
+        "LIGHT" => AppThemeMode.Light,
+        "SYSTEM" or "AUTO" => AppThemeMode.Auto,
+        _ => fallback
+    };
+
+    private static bool HasPropertyCI(JsonElement obj, string name) => TryGetPropertyCI(obj, name, out _);
+
+    private static bool TryGetPropertyCI(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private static AppConfig Clone(AppConfig source)
+    {
+        string json = JsonSerializer.Serialize(source);
+        return JsonSerializer.Deserialize<AppConfig>(json) ?? new AppConfig();
+    }
+}
+
+public sealed class ConfigService
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    public string ConfigPath { get; }
+
+    public ConfigService(string? overridePath = null)
+    {
+        ConfigPath = overridePath ?? ResolveConfigPath();
+    }
+
+    public AppConfig Load()
+    {
+        try
+        {
+            if (File.Exists(ConfigPath))
+            {
+                string raw = File.ReadAllText(ConfigPath);
+                AppConfig? parsed = JsonSerializer.Deserialize<AppConfig>(raw, JsonOptions);
+                if (parsed is not null)
+                {
+                    Normalize(parsed);
+                    return parsed;
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to fresh default config
+        }
+
+        var fresh = new AppConfig();
+        AutoSeedFromSshConfig(fresh);
+        Normalize(fresh);
+        return fresh;
+    }
+
+    public void Save(AppConfig config)
+    {
+        Normalize(config);
+        string? dir = Path.GetDirectoryName(ConfigPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+
+        string json = JsonSerializer.Serialize(config, JsonOptions);
+        string tmp = ConfigPath + ".tmp";
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, ConfigPath, overwrite: true);
+    }
+
+    private static void Normalize(AppConfig config)
+    {
+        config.Profile ??= new PcProfile();
+        config.WindowsServices ??= AppConfig.DefaultWindowsServices();
+        config.ScriptServices ??= [];
+        config.Bridge ??= new BridgeSettings();
+
+        if (config.Profile.SshPort is <= 0 or > 65535) config.Profile.SshPort = 22;
+        if (config.Profile.WolPort is <= 0 or > 65535) config.Profile.WolPort = 9;
+        if (config.Profile.WakeTimeoutSeconds is < 10 or > 300) config.Profile.WakeTimeoutSeconds = 60;
+        if (config.Bridge.LocalPort is < 1024 or > 65535) config.Bridge.LocalPort = 18080;
+        if (config.Bridge.RemotePort is < 1 or > 65535) config.Bridge.RemotePort = 18080;
+    }
+
+    private static void AutoSeedFromSshConfig(AppConfig config)
+    {
+        var hosts = SshConfigService.DiscoverHosts();
+        var first = hosts.FirstOrDefault();
+        if (first is null) return;
+
+        config.Profile.SshHost = first.Alias;
+        if (!string.IsNullOrWhiteSpace(first.HostName))
+            config.Profile.HostIp = first.HostName;
+        if (!string.IsNullOrWhiteSpace(first.User))
+            config.Profile.SshUsername = first.User;
+        if (first.Port is > 0 and <= 65535)
+            config.Profile.SshPort = first.Port.Value;
+        config.Bridge.SshHost = first.Alias;
+    }
+
+    private static string ResolveConfigPath()
+    {
+        // Portable mode: if config.json exists right next to the executable, use it
+        string portableCandidate = Path.Combine(AppContext.BaseDirectory, "config.json");
+        if (File.Exists(portableCandidate))
+            return portableCandidate;
+
+        // Default Windows 11 user data directory (works seamlessly for both portable & installed builds)
+        string appDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PcControlDesktop");
+        Directory.CreateDirectory(appDir);
+        return Path.Combine(appDir, "config.json");
+    }
+}

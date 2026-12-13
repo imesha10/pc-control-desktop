@@ -1,0 +1,232 @@
+<div align="center">
+
+<img src="docs/hero-banner.png" width="100%" alt="PC Control Desktop — Unified Windows 11 LAN Power, Services & SSH Bridge Showcase" />
+
+<br /><br />
+
+<img src="docs/app-icon.png" width="84" alt="PC Control Desktop App Icon" />
+
+# 💻 PC Control Desktop
+
+**A sleek, native Windows 11 Fluent control hub to wake, sleep, shut down, restart, manage Windows services & local AI servers, and bridge encrypted loopback SSH ports — all in one lightweight app.**
+
+<p>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2011%20Release-10B981?style=for-the-badge&logo=windows11&logoColor=white" alt="Download Windows 11 Release" /></a>
+  <img src="https://img.shields.io/badge/.NET%209-WPF%20Fluent%20Mica-512BD4?style=for-the-badge&logo=dotnet&logoColor=white" alt=".NET 9 WPF Fluent Mica" />
+  <img src="https://img.shields.io/badge/Power-Wake--on--LAN%20%2B%20SSH-38BDF8?style=for-the-badge&logo=openssh&logoColor=white" alt="Wake-on-LAN + SSH" />
+  <img src="https://img.shields.io/badge/Core-Zero%20NuGet%20Deps-0EA5E9?style=for-the-badge&logo=shield&logoColor=white" alt="Zero NuGet Dependencies" />
+</p>
+
+*Unifies **Wake and Sleep Console**, **LoopBridge**, and the latest **PC Control (Android)** capabilities into one cohesive Windows 11 desktop experience with Auto, Dark, Midnight OLED, and Light themes.*
+
+</div>
+
+---
+
+## 📸 Interface Gallery
+
+<table>
+  <tr>
+    <td width="25%" align="center" valign="top">
+      <img src="docs/screen-power.png" width="100%" alt="Power Remote Deck" /><br />
+      <strong>⚡ Power Deck</strong><br />
+      <sub>Luminous beacon orb, 3-stage WoL boot tracker, S3 Sleep, Restart, S5 Shut Down, pinned services &amp; bridge quick bar</sub>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <img src="docs/screen-services.png" width="100%" alt="Services and Local AI Launchers" /><br />
+      <strong>🎛️ Services &amp; Apps</strong><br />
+      <sub>Windows services browser + InferZero, SillyTavern &amp; custom script launchers with live model selector &amp; telemetry</sub>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <img src="docs/screen-bridge.png" width="100%" alt="Loopback SSH Port Bridge" /><br />
+      <strong>🌉 SSH Bridge</strong><br />
+      <sub>Strict <code>127.0.0.1</code> OpenSSH port forwarding, live LLM health/slots telemetry, one-click OpenCode config &amp; logs</sub>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <img src="docs/screen-settings.png" width="100%" alt="Settings, Themes and Remote Keys" /><br />
+      <strong>⚙️ Settings &amp; Keys</strong><br />
+      <sub>Live theme swatches, SSH MAC auto-detect, remote <code>authorized_keys</code> inspector/revoker &amp; Android JSON sync</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## ✨ Highlights
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>⚡ Power &amp; Wake-on-LAN (Primary)</h3>
+      <ul>
+        <li><strong>Smart Subnet-Bound WoL:</strong> Automatically binds UDP sockets to the matching local LAN NIC and sends 3-burst Magic Packets to your subnet broadcast address (ports <code>9</code> &amp; <code>7</code>) so VPNs or virtual adapters never interfere.</li>
+        <li><strong>3-Stage Live Boot Tracker:</strong> Morphs the Wake button into a real-time <em>Packet Sent → LAN Ping → SSH Ready</em> progress tracker with countdown timer and millisecond latency readout.</li>
+        <li><strong>Automatic MAC &amp; Broadcast Detection:</strong> One-click <strong>Auto-Detect</strong> queries your remote PC's physical Ethernet NIC over SSH and fills both MAC address and subnet broadcast IP automatically.</li>
+        <li><strong>True S3 Sleep &amp; Full S5 Shut Down:</strong> Spawns a detached Win32 <code>PowrProf.dll::SetSuspendState(false, false, false)</code> call for true S3 standby (keeping WoL armed), runs <code>shutdown /s /t 2</code> to bypass Fast Startup, and gracefully closes any active SSH tunnel beforehand.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎛️ Services &amp; Local AI Servers</h3>
+      <ul>
+        <li><strong>Pinned Quick Glance on Home:</strong> Pin favorite Windows services (e.g. <strong>Sunshine</strong>) and background servers (e.g. <strong>InferZero LLM</strong>) directly to the Power tab for one-click Start/Stop toggles.</li>
+        <li><strong>Windows Services Browser:</strong> One-click <strong>Enable &amp; Start</strong>, <strong>Stop &amp; Disable</strong>, and <strong>Restart</strong>, plus a searchable <strong>Browse PC Services</strong> picker for every service on the remote PC.</li>
+        <li><strong>Apps &amp; Background Script Launchers:</strong> Built-in templates for <strong>InferZero LLM</strong>, <strong>SillyTavern</strong>, and custom PowerShell/batch servers launched cleanly detached via <code>Win32_Process.Create</code>.</li>
+        <li><strong>Model Script Selector &amp; Local Telemetry:</strong> Auto-discovers remote model scripts (e.g. <code>start-*.ps1</code>) and probes local <code>127.0.0.1</code> <code>/health</code> &amp; <code>/props</code> endpoints strictly inside your PC over SSH — zero exposed ports.</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🌉 Loopback SSH Port Bridge</h3>
+      <ul>
+        <li><strong>Strict Loopback-Only Forwarding:</strong> Binds exclusively to <code>127.0.0.1:&lt;localPort&gt;</code> over encrypted OpenSSH (<code>-N -T -o BatchMode=yes</code>), keeping LLMs and web UIs completely off your LAN.</li>
+        <li><strong>Zero Orphaned Processes:</strong> Wraps <code>ssh.exe</code> inside a Windows Kernel Job Object (<code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code>) and verifies PID ownership via <code>iphlpapi.dll</code>.</li>
+        <li><strong>Built for OpenCode &amp; Local LLMs:</strong> One-click copy for <code>/v1</code> OpenAI URLs, base HTTP URLs, ready-to-paste <code>opencode.json</code> provider config, port presets (<code>18080</code>, <code>8090</code>, <code>11434</code>, <code>8000</code>), and live model/slots telemetry.</li>
+        <li><strong>Smart Auto-Reconnect:</strong> Exponential backoff reconnection, automatic <code>~/.ssh/config</code> host discovery, and unified activity log.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🪟 Windows 11 Craft &amp; Ecosystem</h3>
+      <ul>
+        <li><strong>Native Windows 11 Fluent UI:</strong> True DWM Mica backdrop, rounded window corners, Per-Monitor V2 DPI scaling, keyboard shortcuts (<code>Ctrl+1..4</code>, <code>F5</code>), and quick <strong>Remote Desktop</strong> launcher.</li>
+        <li><strong>4 Live Theme Palettes:</strong> Switch instantly between <strong>Auto (Windows 11)</strong>, <strong>Dark Mica</strong>, <strong>Midnight OLED</strong>, and <strong>Light Mica</strong>.</li>
+        <li><strong>Remote SSH Key Inspector:</strong> Test SSH login, inspect active <code>authorized_keys</code> / <code>administrators_authorized_keys</code> with SHA-256 fingerprints, verify <code>PasswordAuthentication</code>, and revoke stale device keys.</li>
+        <li><strong>Seamless Config Sync:</strong> Export/Import unified JSON compatible with the <a href="https://github.com/imesha10/pc-control"><strong>PC Control Android app</strong></a>, plus legacy <em>Wake and Sleep Console</em> and <em>LoopBridge</em> configs.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🎨 Live Taskbar Tray Icons & Fluent Flyout
+
+Clicking **Close (`✕`)** tucks **PC Control Desktop** cleanly into the Windows 11 hidden icons tray while keeping live PC status monitoring and any active SSH tunnel running quietly in the background:
+
+<div align="center">
+  <img src="docs/tray-states.png" width="840" alt="PC Control Desktop high-contrast live taskbar tray status icons" />
+</div>
+
+| State | Visual Indicator | Meaning |
+| :--- | :--- | :--- |
+| 🟢 **Online** | Electric emerald monitor + live pulse wave | Remote PC is awake and SSH is reachable. |
+| 🔵 **Online + Bridge** | Emerald monitor + glowing cyan corner bridge pip | PC is online **and** your encrypted SSH loopback tunnel is active. |
+| 🟡 **Waking / Busy** | Luminous amber monitor + lightning bolt | Sending Magic Packet, booting, or connecting SSH. |
+| 🔴 **Offline / Sleep** | Coral-crimson monitor + bright golden crescent moon | Target PC is asleep (S3) or powered off (S5). |
+| 🩵 **Checking** | Sky-cyan monitor + radar dots | Probing local network / SSH port. |
+
+- **Left-click** the tray icon (or relaunch the app — single-instance aware) to restore the window immediately.
+- **Right-click** the tray icon to open the native **Windows 11 Fluent Tray Flyout** with one-click **Wake / Sleep / Off**, **Connect / Disconnect SSH Bridge**, **Copy API URL**, **Copy OpenCode Config**, **Services**, **Remote Desktop**, and direct **Quit**.
+
+---
+
+## 🚀 Quick Start (Windows 11)
+
+### Option A — Download a Pre-Built Windows 11 Release *(Recommended)*
+Open the [**Latest Release**](../../releases/latest) and choose the package that fits your setup:
+
+| Package | File | Notes |
+| :--- | :--- | :--- |
+| 🪟 **Windows 11 Installer** | `PC-Control-Desktop-vX.Y.Z-win-x64-setup.exe` | Recommended — Start Menu shortcut, optional Desktop & auto-start, zero prerequisites, preserves config across updates |
+| ⚡ **Standalone Single-File** | `PC-Control-Desktop-vX.Y.Z-win-x64-standalone.exe` | Zero installation & no .NET runtime required |
+| 🪶 **Lightweight Portable** | `PC-Control-Desktop-vX.Y.Z-win-x64-portable.zip` | ~600 KB bundle for PCs with [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0) |
+
+### Option B — Build from Source
+Requires Windows 11, built-in Windows OpenSSH Client (`ssh.exe`), and [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0):
+
+```powershell
+# Lightweight Release build -> .\dist\PcControlDesktop.exe
+.\Build.ps1
+
+# Standalone self-contained win-x64 single-file build -> .\dist-standalone\PcControlDesktop.exe
+.\Build.ps1 -Standalone
+
+# Optional: run unit test suite
+dotnet test -c Release
+```
+
+### 💻 Optional CLI Flags & Shortcut Manager
+```powershell
+.\dist\PcControlDesktop.exe --minimized          # Launch directly into hidden icons tray
+.\dist\PcControlDesktop.exe --connect            # Auto-connect SSH bridge on launch
+.\dist\PcControlDesktop.exe --minimized --connect
+
+# Interactive Start Menu & Desktop shortcut manager (or double-click Manage-Shortcuts.bat)
+.\Manage-Shortcuts.ps1
+```
+
+---
+
+## 🤖 Local LLMs (OpenCode) & 📱 Android Companion Sync
+
+- **OpenCode & AI Clients:** Start your remote LLM server (e.g., **InferZero** on `127.0.0.1:18080`) from the **Services → Apps & Scripts** tab, toggle the **Bridge** on, and click **Copy OpenCode Config** (or copy `http://127.0.0.1:18080/v1`). Point OpenCode, Cursor, Continue, Cline, or any OpenAI/Anthropic/Ollama client strictly at `127.0.0.1`.
+- **Sync with Android ([`pc-control`](https://github.com/imesha10/pc-control)):** Open **Settings → Copy JSON** and paste directly into the **PC Control** Android app's **Import JSON** dialog — your PC profile, MAC address, Windows services, and InferZero/SillyTavern script launchers transfer instantly! You can also import existing `config.json` files from *Wake and Sleep Console* or `settings.json` from *LoopBridge*.
+
+---
+
+## 🛡️ Security Architecture
+
+| Layer | Implementation |
+| :--- | :--- |
+| **Transport** | Native Windows OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`) with `-T -o BatchMode=yes` and `ProcessStartInfo.ArgumentList` (no shell injection) |
+| **Port Forwarding** | Strictly bound to `127.0.0.1:<local> → 127.0.0.1:<remote>` — zero LAN port exposure |
+| **Process Isolation** | Windows Kernel Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) prevents orphaned `ssh.exe` processes even on crash |
+| **Port Verification** | Queries `iphlpapi.dll::GetExtendedTcpTable` to verify the spawned `ssh.exe` PID owns the loopback listener |
+| **Loopback Proxy Bypass** | `SocketsHttpHandler { UseProxy = false }` ensures VPN/corporate proxies never intercept `127.0.0.1` probes |
+| **Remote Key Auditing** | Inspects active Windows `authorized_keys` / `administrators_authorized_keys` with SHA-256 fingerprints & safe revocation |
+
+<details>
+<summary><strong>🔧 Target PC Wake-on-LAN Reliability Checklist (Windows 11 + BIOS)</strong></summary>
+
+If a Windows 11 desktop sleeps or shuts down but ignores Magic Packets, check all three layers:
+
+1. **Motherboard BIOS / UEFI**
+   - Enable **Resume By PCI-E Device** / **Wake on LAN** *(BIOS updates often reset this to Disabled)*.
+   - Set **ErP Ready** / **EuP** to **Disabled** *(ErP cuts standby power to Ethernet when powered off)*.
+2. **Ethernet Adapter (Device Manager → Properties)**
+   - **Power Management tab:** Enable *Allow the computer to turn off this device to save power*, *Allow this device to wake the computer*, and *Only allow a magic packet to wake the computer*.
+   - **Advanced tab:** Enable **Wake on Magic Packet** and **Shutdown Wake-On-Lan**; disable **Energy-Efficient Ethernet (EEE)**, **Green Ethernet**, and **Power Saving Mode**.
+3. **Windows 11 Power Settings**
+   - Disable **Fast Startup** (`HiberbootEnabled = 0`) so manual Start Menu *Shut down* enters true S5.
+   - Set **PCI Express → Link State Power Management (ASPM)** to **Off**.
+   - *(Optional)* Add a **DHCP reservation** in your router so the target PC's LAN IP never changes.
+
+</details>
+
+---
+
+## 🔧 Automated Releases & CI/CD
+
+Every push to `main` or version tag (`v*`) triggers [`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml) on `windows-latest`, creating its own dedicated **GitHub Release** with:
+- Full xUnit test verification (`dotnet test -c Release`) covering WoL Magic Packet & subnet math, unified/Android/legacy JSON import-export, `~/.ssh/config` parsing, SSH key SHA-256 fingerprinting, service name validation, and OpenCode config generation.
+- Three Windows 11 x64 release packages: **Inno Setup `.exe` Installer**, **Standalone Single-File `.exe`**, and **Lightweight Portable `.zip`**.
+- Automatic SHA-256 verification checksums (`checksums.sha256`) and per-version commit changelog.
+
+<details>
+<summary><strong>📁 Project Structure</strong></summary>
+
+```text
+pc-control-desktop/
+├── .github/workflows/release-windows.yml  # Automated tests, 3x Windows 11 packages & per-version Releases
+├── installer/PcControlDesktop.iss         # Inno Setup 6 Windows 11 per-user installer script
+├── docs/                                  # Hero banner, app icon, 4-tab screenshots & tray showcase
+├── config.example.json                    # Safe starter config template
+├── Build.ps1                              # Local Release & Standalone publisher
+├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
+├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (15 tests)
+└── src/PcControlDesktop/
+    ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
+    ├── Dialogs/                           # ScriptEditorDialog & JsonImportDialog (Mica chrome)
+    ├── Interop/                           # DWM Mica/OLED backdrop, Kernel Job Object, TCP PID verifier
+    ├── Models/                            # Unified profile, services, script launchers & bridge models
+    ├── Services/                          # PowerController, RemoteServicesController, SshTunnelService,
+    │                                      # EndpointMonitorService, ConfigService, SshConfigService,
+    │                                      # StartupService, TrayIconRenderer & TrayIconManager
+    ├── App.xaml / .cs                     # Single-instance mutex, CLI flags & live OS theme sync
+    ├── ThemeManager.cs                    # Auto, Dark Mica, Midnight OLED & Light Mica palettes
+    ├── TrayMenuWindow.xaml / .cs          # Native Windows 11 Fluent tray flyout menu
+    └── MainWindow.xaml / .cs              # 4-tab Fluent command center (Power, Services, Bridge, Settings)
+```
+
+</details>

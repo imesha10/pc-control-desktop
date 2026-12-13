@@ -1,0 +1,18 @@
+# Build & publish artifacts
+bin/
+obj/
+dist/
+out/
+*.user
+*.suo
+.vs/
+
+# Personal local config (never commit personal IPs/MACs)
+config.json
+settings.json
+*.local.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini

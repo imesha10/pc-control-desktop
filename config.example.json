@@ -1,0 +1,49 @@
+{
+  "Profile": {
+    "DisplayName": "Desktop PC",
+    "SshHost": "MY-PC",
+    "HostIp": "192.168.1.50",
+    "SshUsername": "",
+    "SshPort": 22,
+    "MacAddress": "00-11-22-33-44-55",
+    "BroadcastAddress": "192.168.1.255",
+    "WolPort": 9,
+    "WakeTimeoutSeconds": 60,
+    "ConfirmShutdown": true,
+    "RemoteDesktopCommand": "mstsc.exe",
+    "RemoteDesktopArgs": "/v:{HostIp}"
+  },
+  "ThemeMode": "Auto",
+  "StartWithWindows": false,
+  "WindowsServices": [
+    {
+      "ServiceName": "SunshineService",
+      "DisplayName": "Sunshine",
+      "PinnedToHome": true
+    }
+  ],
+  "ScriptServices": [
+    {
+      "Id": "inferzero-default",
+      "DisplayName": "InferZero LLM",
+      "WorkingDirectory": "~/apps/inferzero",
+      "StartCommand": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+      "ScriptGlob": "start-*.ps1",
+      "SelectedScript": "",
+      "ProcessName": "serverz",
+      "ProcessCommandMatch": "",
+      "StopCommand": "",
+      "LocalHealthUrl": "http://127.0.0.1:18080/health",
+      "LocalPropsUrl": "http://127.0.0.1:18080/props",
+      "PinnedToHome": true
+    }
+  ],
+  "Bridge": {
+    "SshHost": "MY-PC",
+    "LocalPort": 18080,
+    "RemotePort": 18080,
+    "SyncPorts": true,
+    "AutoReconnect": true,
+    "AutoConnectOnLaunch": false
+  }
+}
