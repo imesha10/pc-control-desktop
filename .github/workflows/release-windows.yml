@@ -59,6 +59,7 @@ jobs:
             $ErrorActionPreference = "SilentlyContinue"
             gh release view $baseTag *> $null
             $exists = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
             $ErrorActionPreference = "Stop"
 
             if ($exists) {
@@ -283,6 +284,7 @@ jobs:
           $ErrorActionPreference = "SilentlyContinue"
           gh release view $tag *> $null
           $exists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = "Stop"
 
           if ($exists) {
