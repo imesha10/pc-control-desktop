@@ -58,6 +58,8 @@ public static class ConfigImportExport
     /// </summary>
     public static string ExportUnifiedJson(AppConfig config)
     {
+        config.Bridge.EnsureMigrated();
+
         string androidTheme = config.ThemeMode switch
         {
             AppThemeMode.Dark => "DARK",
@@ -110,9 +112,14 @@ public static class ConfigImportExport
             bridge = new
             {
                 sshHost = config.Bridge.SshHost,
-                localPort = config.Bridge.LocalPort,
-                remotePort = config.Bridge.RemotePort,
-                syncPorts = config.Bridge.SyncPorts,
+                forwards = config.Bridge.Forwards.Select(f => new
+                {
+                    id = f.Id,
+                    name = f.Name,
+                    localPort = f.LocalPort,
+                    remotePort = f.RemotePort,
+                    enabled = f.Enabled
+                }).ToList(),
                 autoReconnect = config.Bridge.AutoReconnect,
                 autoConnectOnLaunch = config.Bridge.AutoConnectOnLaunch
             },
@@ -123,7 +130,7 @@ public static class ConfigImportExport
     }
 
     /// <summary>
-    /// Imports JSON from PC Control Desktop, PC Control (Android), Wake and Sleep Console, or LoopBridge.
+    /// Imports JSON from PC Control Desktop (v1.0 & v1.1+), PC Control (Android), Wake and Sleep Console, or LoopBridge.
     /// </summary>
     public static AppConfig ImportJson(string rawJson, AppConfig current)
     {
@@ -167,9 +174,7 @@ public static class ConfigImportExport
             {
                 var list = JsonSerializer.Deserialize<List<ManagedWindowsService>>(wsEl.GetRawText(), ReadOptions);
                 if (list is not null)
-                {
                     result.WindowsServices = list.Where(w => !string.IsNullOrWhiteSpace(w.ServiceName)).ToList();
-                }
             }
 
             if (TryGetPropertyCI(root, "scriptServices", out JsonElement ssEl) && ssEl.ValueKind == JsonValueKind.Array)
@@ -191,25 +196,21 @@ public static class ConfigImportExport
                 var br = JsonSerializer.Deserialize<BridgeSettings>(brEl.GetRawText(), ReadOptions);
                 if (br is not null)
                 {
+                    br.EnsureMigrated();
                     if (!string.IsNullOrWhiteSpace(br.SshHost)) result.Bridge.SshHost = br.SshHost.Trim();
-                    if (br.LocalPort is >= 1024 and <= 65535) result.Bridge.LocalPort = br.LocalPort;
-                    if (br.RemotePort is >= 1 and <= 65535) result.Bridge.RemotePort = br.RemotePort;
-                    result.Bridge.SyncPorts = br.SyncPorts;
+                    if (br.Forwards.Count > 0) result.Bridge.Forwards = br.Forwards;
                     result.Bridge.AutoReconnect = br.AutoReconnect;
                     result.Bridge.AutoConnectOnLaunch = br.AutoConnectOnLaunch;
                 }
             }
 
             if (TryGetPropertyCI(root, "themeMode", out JsonElement tmEl) && tmEl.ValueKind == JsonValueKind.String)
-            {
                 result.ThemeMode = ParseThemeMode(tmEl.GetString(), result.ThemeMode);
-            }
 
             if (string.IsNullOrWhiteSpace(result.Bridge.SshHost) && !string.IsNullOrWhiteSpace(result.Profile.SshHost))
-            {
                 result.Bridge.SshHost = result.Profile.SshHost;
-            }
 
+            result.Bridge.EnsureMigrated();
             return result;
         }
 
@@ -225,11 +226,23 @@ public static class ConfigImportExport
                 if (string.IsNullOrWhiteSpace(result.Profile.SshHost))
                     result.Profile.SshHost = lb.SshHost.Trim();
             }
-            if (lb.LocalPort is >= 1024 and <= 65535) result.Bridge.LocalPort = lb.LocalPort.Value;
-            if (lb.RemotePort is >= 1 and <= 65535) result.Bridge.RemotePort = lb.RemotePort.Value;
-            if (lb.SyncPorts.HasValue) result.Bridge.SyncPorts = lb.SyncPorts.Value;
+
+            int lp = lb.LocalPort is >= 1024 and <= 65535 ? lb.LocalPort.Value : 18080;
+            int rp = lb.RemotePort is >= 1 and <= 65535 ? lb.RemotePort.Value : lp;
+            if (!result.Bridge.Forwards.Any(f => f.LocalPort == lp && f.RemotePort == rp))
+            {
+                result.Bridge.Forwards.Add(new PortForwardRule
+                {
+                    Name = $"LoopBridge ({rp})",
+                    LocalPort = lp,
+                    RemotePort = rp,
+                    Enabled = true
+                });
+            }
+
             if (lb.AutoReconnect.HasValue) result.Bridge.AutoReconnect = lb.AutoReconnect.Value;
             if (lb.AutoConnectOnLaunch.HasValue) result.Bridge.AutoConnectOnLaunch = lb.AutoConnectOnLaunch.Value;
+            result.Bridge.EnsureMigrated();
             return result;
         }
 
@@ -269,6 +282,7 @@ public static class ConfigImportExport
                 .ToList();
         }
 
+        merged.Bridge.EnsureMigrated();
         return merged;
     }
 
@@ -414,12 +428,11 @@ public sealed class ConfigService
         config.WindowsServices ??= AppConfig.DefaultWindowsServices();
         config.ScriptServices ??= [];
         config.Bridge ??= new BridgeSettings();
+        config.Bridge.EnsureMigrated();
 
         if (config.Profile.SshPort is <= 0 or > 65535) config.Profile.SshPort = 22;
         if (config.Profile.WolPort is <= 0 or > 65535) config.Profile.WolPort = 9;
         if (config.Profile.WakeTimeoutSeconds is < 10 or > 300) config.Profile.WakeTimeoutSeconds = 60;
-        if (config.Bridge.LocalPort is < 1024 or > 65535) config.Bridge.LocalPort = 18080;
-        if (config.Bridge.RemotePort is < 1 or > 65535) config.Bridge.RemotePort = 18080;
     }
 
     private static void AutoSeedFromSshConfig(AppConfig config)
@@ -440,12 +453,10 @@ public sealed class ConfigService
 
     private static string ResolveConfigPath()
     {
-        // Portable mode: if config.json exists right next to the executable, use it
         string portableCandidate = Path.Combine(AppContext.BaseDirectory, "config.json");
         if (File.Exists(portableCandidate))
             return portableCandidate;
 
-        // Default Windows 11 user data directory (works seamlessly for both portable & installed builds)
         string appDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "PcControlDesktop");

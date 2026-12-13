@@ -77,15 +77,71 @@ public sealed class ManagedScriptService
     public bool PinnedToHome { get; set; } = true;
 }
 
+public sealed class PortForwardRule
+{
+    public string Id { get; set; } = $"fwd-{Guid.NewGuid():N}"[..12];
+    public string Name { get; set; } = "Port Forward";
+    public int LocalPort { get; set; } = 18080;
+    public int RemotePort { get; set; } = 18080;
+    public bool Enabled { get; set; } = true;
+
+    [JsonIgnore]
+    public bool IsRedirected => LocalPort != RemotePort;
+
+    [JsonIgnore]
+    public string RouteLabel => LocalPort == RemotePort
+        ? $"127.0.0.1:{LocalPort} → :{RemotePort}"
+        : $"127.0.0.1:{LocalPort} ⇢ remote:{RemotePort}";
+}
+
 public sealed class BridgeSettings
 {
     public string SshHost { get; set; } = string.Empty;
-    public int LocalPort { get; set; } = 18080;
-    public int RemotePort { get; set; } = 18080;
-    public bool SyncPorts { get; set; } = true;
+    public List<PortForwardRule> Forwards { get; set; } = [];
     public bool AutoReconnect { get; set; } = true;
     public bool AutoConnectOnLaunch { get; set; } = false;
     public bool HasShownTrayHint { get; set; } = false;
+
+    // Legacy single-port fields kept for seamless automatic migration from v1.0 / LoopBridge
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int LocalPort { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RemotePort { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool? SyncPorts { get; set; }
+
+    public void EnsureMigrated()
+    {
+        Forwards ??= [];
+        if (Forwards.Count == 0)
+        {
+            int lp = LocalPort is >= 1024 and <= 65535 ? LocalPort : 18080;
+            int rp = RemotePort is >= 1 and <= 65535 ? RemotePort : lp;
+            Forwards.Add(new PortForwardRule
+            {
+                Id = "fwd-default",
+                Name = lp == 18080 ? "Local LLM API" : $"Port {rp}",
+                LocalPort = lp,
+                RemotePort = rp,
+                Enabled = true
+            });
+        }
+
+        foreach (var f in Forwards)
+        {
+            if (string.IsNullOrWhiteSpace(f.Id))
+                f.Id = $"fwd-{Guid.NewGuid():N}"[..12];
+            if (string.IsNullOrWhiteSpace(f.Name))
+                f.Name = $"Port {f.RemotePort}";
+            if (f.LocalPort is < 1024 or > 65535) f.LocalPort = 18080;
+            if (f.RemotePort is < 1 or > 65535) f.RemotePort = f.LocalPort;
+        }
+
+        // Clear legacy single-port fields after migrating into Forwards
+        LocalPort = 0;
+        RemotePort = 0;
+        SyncPorts = null;
+    }
 }
 
 public sealed class AppConfig
@@ -160,6 +216,20 @@ public sealed class RemoteScriptServiceStatus
     public List<string> DiscoveredScripts { get; set; } = [];
 }
 
+public sealed class DiscoveredRemotePort
+{
+    public int Port { get; set; }
+    public string BindAddress { get; set; } = "127.0.0.1";
+    public bool LoopbackOnly { get; set; }
+    public int Pid { get; set; }
+    public string ProcessName { get; set; } = string.Empty;
+    public string SuggestedName { get; set; } = string.Empty;
+    public string Protocol { get; set; } = "TCP"; // "LLM API", "HTTP", "TCP"
+    public string Detail { get; set; } = string.Empty;
+    public string LoadedModel { get; set; } = string.Empty;
+    public string ExecutablePath { get; set; } = string.Empty;
+}
+
 public sealed record RemoteAuthorizedKeyEntry(
     string KeyType,
     string KeyBase64,
@@ -199,6 +269,21 @@ public sealed record EndpointStatus
     public bool HasAudio { get; init; }
     public string? ServiceName { get; init; }
     public DateTime CheckedAt { get; init; } = DateTime.Now;
+}
+
+public sealed record TunnelRuntimeState(
+    string RuleId,
+    string Host,
+    int LocalPort,
+    int RemotePort,
+    BridgeState State,
+    string Detail,
+    DateTime? ConnectedSince,
+    EndpointStatus? EndpointStatus,
+    string? LastError)
+{
+    public bool IsActive => State is BridgeState.TunnelOnly or BridgeState.Ready;
+    public bool IsBusy => State is BridgeState.Connecting or BridgeState.Reconnecting;
 }
 
 public enum LogLevel

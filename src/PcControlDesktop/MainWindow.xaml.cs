@@ -50,6 +50,9 @@ public partial class MainWindow : Window
     private Dictionary<string, RemoteServiceStatus> _winStatuses = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, RemoteScriptServiceStatus> _scriptStatuses = new(StringComparer.OrdinalIgnoreCase);
     private List<RemoteServiceStatus> _allRemoteServices = [];
+    private List<DiscoveredRemotePort> _scannedRemotePorts = [];
+    private bool _isScanningPorts;
+    private Dictionary<string, TunnelRuntimeState>? _demoTunnelStates;
     private RemoteSshdInfo? _remoteSshdInfo;
     private List<SshConfigService.SshHostEntry> _discoveredHosts = [];
 
@@ -83,7 +86,7 @@ public partial class MainWindow : Window
         _tray = new TrayIconManager(_config.Profile.DisplayName, showIcon: !demoMode);
         WireTrayEvents();
 
-        _tunnel.StateChanged += (st, detail, ep) => Dispatcher.Invoke(() => ApplyBridgeStateToUi(st, detail, ep));
+        _tunnel.StateChanged += () => Dispatcher.Invoke(RefreshBridgeUi);
         _tunnel.LogAdded += entry => Dispatcher.Invoke(() => AppendLog(entry));
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
@@ -104,7 +107,7 @@ public partial class MainWindow : Window
         SwitchTab(0);
         SwitchServicesSubTab(0);
         UpdateThemeSwatchSelection();
-        ApplyBridgeStateToUi(BridgeState.Disconnected, "Encrypted OpenSSH • Ready to connect", null);
+        RefreshBridgeUi();
 
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Info, "App",
             $"PC Control Desktop ready ({_config.Profile.DisplayName})"));
@@ -123,7 +126,7 @@ public partial class MainWindow : Window
             _pollTimer.Start();
 
             if (_config.Bridge.AutoConnectOnLaunch || forceAutoConnect)
-                _ = ToggleBridgeConnectAsync();
+                _ = ToggleBridgeMasterAsync();
         };
     }
 
@@ -144,7 +147,7 @@ public partial class MainWindow : Window
         RenderWindowsServiceCards();
         RenderScriptServiceCards();
         RenderRemoteKeysPanel();
-        ApplyBridgeStateToUi(_tunnel.State, _tunnel.StatusDetail, _tunnel.LastEndpointStatus);
+        RefreshBridgeUi();
     }
 
     private void ApplyDwmMica()
@@ -170,9 +173,9 @@ public partial class MainWindow : Window
             if (_config.Profile.ConfirmShutdown && !IsVisible) RestoreFromTray();
             await ExecuteShutdownAsync();
         });
-        _tray.ToggleBridgeRequested += () => Dispatcher.BeginInvoke(async () => await ToggleBridgeConnectAsync());
-        _tray.CopyApiUrlRequested += () => Dispatcher.BeginInvoke(() => CopyToClipboard(GetBridgeOpenAiUrl(), null));
-        _tray.CopyOpenCodeRequested += () => Dispatcher.BeginInvoke(() => CopyToClipboard(GetOpenCodeSnippet(), null));
+        _tray.ToggleBridgeRequested += () => Dispatcher.BeginInvoke(async () => await ToggleBridgeMasterAsync());
+        _tray.CopyApiUrlRequested += () => Dispatcher.BeginInvoke(() => CopyToClipboard(GetPrimaryOpenAiUrl(), null));
+        _tray.CopyOpenCodeRequested += () => Dispatcher.BeginInvoke(() => CopyToClipboard(GetPrimaryOpenCodeSnippet(), null));
         _tray.RemoteDesktopRequested += () => Dispatcher.BeginInvoke(LaunchRemoteDesktop);
         _tray.QuitRequested += () => Dispatcher.BeginInvoke(async () => await QuitApplicationAsync());
     }
@@ -183,7 +186,7 @@ public partial class MainWindow : Window
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
 
         _tunnel.SetWindowVisible(true);
-        _ = _tunnel.ProbeEndpointNowAsync();
+        _ = _tunnel.ProbeAllActiveAsync();
 
         Activate();
         Topmost = true;
@@ -229,7 +232,7 @@ public partial class MainWindow : Window
         _uptimeTimer.Stop();
         _powerActionCts?.Cancel();
         _windowCts.Cancel();
-        await _tunnel.DisconnectAsync("App shutting down.");
+        await _tunnel.DisconnectAllAsync("App shutting down.");
         _tunnel.Dispose();
         _tray.Dispose();
         _powerActionCts?.Dispose();
@@ -256,7 +259,7 @@ public partial class MainWindow : Window
             e.Handled = true;
             if (_activeTab == 0) _ = RefreshPowerStatusAsync(quiet: false, alsoRefreshServices: true);
             else if (_activeTab == 1) _ = RefreshAllServicesAsync(quiet: false);
-            else if (_activeTab == 2) _ = _tunnel.ProbeEndpointNowAsync();
+            else if (_activeTab == 2) _ = _tunnel.ProbeAllActiveAsync();
         }
     }
 
@@ -468,8 +471,8 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Sleeping…", showBootTracker: false, async ct =>
         {
-            if (_tunnel.IsActive || _tunnel.IsBusy)
-                await _tunnel.DisconnectAsync("Paused SSH tunnel before remote Sleep.");
+            if (_tunnel.AnyRunningOrBusy)
+                await _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Sleep.");
 
             PowerBusyText.Text = $"Sending true S3 Sleep command over SSH ({_config.Profile.EffectiveSshTarget})…";
             CommandResult res = await _powerController.SleepAsync(_config.Profile, ct);
@@ -519,8 +522,8 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Shutting down…", showBootTracker: false, async ct =>
         {
-            if (_tunnel.IsActive || _tunnel.IsBusy)
-                await _tunnel.DisconnectAsync("Closed SSH tunnel before remote Shut Down.");
+            if (_tunnel.AnyRunningOrBusy)
+                await _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Shut Down.");
 
             PowerBusyText.Text = $"Sending full S5 shutdown over SSH ({_config.Profile.EffectiveSshTarget})…";
             CommandResult res = await _powerController.ShutdownAsync(_config.Profile, ct);
@@ -905,9 +908,7 @@ public partial class MainWindow : Window
                 _ => "Not Configured"
             };
 
-        string? svcLabel = !string.IsNullOrWhiteSpace(_tunnel.LastEndpointStatus?.ModelName)
-            ? _tunnel.LastEndpointStatus.ModelName
-            : _tunnel.LastEndpointStatus?.ServiceName;
+        var (aggState, headline, subtitle, anyRunning) = GetBridgeSummaryForTray();
 
         _tray.UpdateSnapshot(new TraySnapshot(
             DisplayName: _config.Profile.DisplayName,
@@ -915,9 +916,10 @@ public partial class MainWindow : Window
             PcState: _pcState,
             PcStatusLabel: pcLabel,
             IsPowerBusy: _isPowerBusy,
-            BridgeState: _tunnel.State,
-            BridgeRoute: GetBridgeRouteShort(),
-            BridgeServiceLabel: svcLabel));
+            BridgeState: aggState,
+            BridgeHeadline: headline,
+            BridgeSubtitle: subtitle,
+            BridgeAnyRunning: anyRunning));
     }
 
     private void AppendLog(LogEntry entry)
@@ -1055,9 +1057,12 @@ public partial class MainWindow : Window
         Bridge = new BridgeSettings
         {
             SshHost = "WORKSTATION",
-            LocalPort = 18080,
-            RemotePort = 18080,
-            SyncPorts = true,
+            Forwards =
+            [
+                new PortForwardRule { Id = "fwd-inferzero", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080, Enabled = true },
+                new PortForwardRule { Id = "fwd-silly", Name = "SillyTavern", LocalPort = 8000, RemotePort = 8000, Enabled = true },
+                new PortForwardRule { Id = "fwd-comfy", Name = "ComfyUI", LocalPort = 3000, RemotePort = 8188, Enabled = false }
+            ],
             AutoReconnect = true,
             AutoConnectOnLaunch = false
         }
@@ -1136,17 +1141,30 @@ public partial class MainWindow : Window
             HasVision = true
         };
 
+        _demoTunnelStates = new Dictionary<string, TunnelRuntimeState>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["fwd-inferzero"] = new TunnelRuntimeState(
+                "fwd-inferzero", "WORKSTATION", 18080, 18080, BridgeState.Ready, "Qwen4-35B-A3B-Q4_K_XL",
+                DateTime.Now.AddMinutes(-84), demoEndpoint, null),
+            ["fwd-silly"] = new TunnelRuntimeState(
+                "fwd-silly", "WORKSTATION", 8000, 8000, BridgeState.Ready, "SillyTavern",
+                DateTime.Now.AddMinutes(-42),
+                new EndpointStatus { IsReachable = true, IsHealthy = true, ServiceName = "HTTP Web UI", LatencyMs = 3 }, null),
+            ["fwd-comfy"] = new TunnelRuntimeState(
+                "fwd-comfy", "WORKSTATION", 3000, 8188, BridgeState.Disconnected, "Disconnected",
+                null, null, null)
+        };
+
         ApplyProfileToUi();
         ApplyPowerStateVisuals();
         RenderPinnedServicesOnHome();
         RenderWindowsServiceCards();
         RenderScriptServiceCards();
         RenderRemoteKeysPanel();
+        RefreshBridgeUi();
 
-        ApplyBridgeStateToUi(BridgeState.Ready, "Connected • Qwen4-35B-A3B-Q4_K_XL", demoEndpoint);
-        BridgeMetaText.Text = "Encrypted via OpenSSH  •  Uptime 01:24:18  •  4 ms";
-        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "Encrypted SSH tunnel active: 127.0.0.1:18080 → WORKSTATION:127.0.0.1:18080"));
-        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "Remote service ready (Qwen4-35B-A3B-Q4_K_XL, 4 ms)"));
+        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[InferZero LLM] Active: 127.0.0.1:18080 → WORKSTATION:127.0.0.1:18080"));
+        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[SillyTavern] Active: 127.0.0.1:8000 → WORKSTATION:127.0.0.1:8000"));
 
         if (!string.IsNullOrWhiteSpace(_demoCaptureDir))
         {

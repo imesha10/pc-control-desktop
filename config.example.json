@@ -40,9 +40,22 @@
   ],
   "Bridge": {
     "SshHost": "MY-PC",
-    "LocalPort": 18080,
-    "RemotePort": 18080,
-    "SyncPorts": true,
+    "Forwards": [
+      {
+        "Id": "fwd-llm",
+        "Name": "InferZero LLM",
+        "LocalPort": 18080,
+        "RemotePort": 18080,
+        "Enabled": true
+      },
+      {
+        "Id": "fwd-webui",
+        "Name": "Web UI Redirect",
+        "LocalPort": 3000,
+        "RemotePort": 8188,
+        "Enabled": false
+      }
+    ],
     "AutoReconnect": true,
     "AutoConnectOnLaunch": false
   }

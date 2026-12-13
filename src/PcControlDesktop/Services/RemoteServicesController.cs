@@ -8,6 +8,7 @@ namespace PcControlDesktop.Services;
 public sealed record ServicesQueryResult(bool Success, string Message, List<RemoteServiceStatus> Services);
 public sealed record ScriptServicesQueryResult(bool Success, string Message, List<RemoteScriptServiceStatus> Scripts);
 public sealed record AuthorizedKeysQueryResult(bool Success, string Message, RemoteSshdInfo? Info);
+public sealed record PortScanQueryResult(bool Success, string Message, List<DiscoveredRemotePort> Ports);
 
 public sealed partial class RemoteServicesController
 {
@@ -580,5 +581,243 @@ if ($removed -le 0) {{
         {
             return "SHA256:unknown";
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Non-Hardcoded Auto-Scan for Non-System Listening Ports on Remote PC
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Discovers non-system TCP listening ports on the remote PC strictly using Windows OS/process
+    /// metadata (SystemRoot, system service accounts, IANA ephemeral range) plus live local HTTP/LLM
+    /// introspection — zero hardcoded app lists.
+    /// </summary>
+    public async Task<PortScanQueryResult> ScanRemoteListeningPortsAsync(
+        PcProfile profile,
+        bool includeHighPorts,
+        CancellationToken ct)
+    {
+        string includeHighLiteral = includeHighPorts ? "$true" : "$false";
+        string ps = $@"
+$ProgressPreference = 'SilentlyContinue'
+$includeHigh = {includeHighLiteral}
+$winRoot = [Environment]::GetFolderPath('Windows').TrimEnd('\')
+$infraPorts = @(22, 135, 139, 445, 3389, 5040, 5354, 5357, 7680)
+$genericRuntimes = @('node', 'python', 'python3', 'pythonw', 'pwsh', 'powershell', 'java', 'javaw', 'dotnet', 'bun', 'deno', 'ruby', 'uvicorn', 'gunicorn', 'php', 'cmd')
+
+$conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Sort-Object LocalPort
+$procs = @{{}}
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procs[[int]$_.ProcessId] = $_ }}
+
+$sysSvcPids = @{{}}
+Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {{
+    $_.ProcessId -gt 0 -and $_.StartName -match '^(LocalSystem|NT AUTHORITY\\(LocalService|NetworkService|SYSTEM))$'
+}} | ForEach-Object {{ $sysSvcPids[[int]$_.ProcessId] = $true }}
+
+function Infer-FriendlyName([string]$procName, [string]$exePath, [string]$cmdLine) {{
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($procName)
+    $stemLower = $stem.ToLowerInvariant()
+
+    if ($genericRuntimes -contains $stemLower -and -not [string]::IsNullOrWhiteSpace($cmdLine)) {{
+        # Extract script file path folder from command line (e.g. ...\SillyTavern\server.js -> SillyTavern)
+        $matches = [regex]::Matches($cmdLine, '""([^""]+\.(?:js|mjs|cjs|ts|py|ps1|jar|rb|php))""|([^\s""]+\.(?:js|mjs|cjs|ts|py|ps1|jar|rb|php))', 'IgnoreCase')
+        foreach ($m in $matches) {{
+            $file = if ($m.Groups[1].Success) {{ $m.Groups[1].Value }} else {{ $m.Groups[2].Value }}
+            $dir = Split-Path -Path $file -Parent
+            if ($dir) {{
+                $leaf = Split-Path -Path $dir -Leaf
+                if ($leaf -and $leaf -notmatch '^(src|app|bin|dist|build|scripts|web|server)$') {{
+                    return $leaf
+                }}
+                $grand = Split-Path -Path (Split-Path -Path $dir -Parent) -Leaf
+                if ($grand) {{ return $grand }}
+            }}
+            $fStem = [System.IO.Path]::GetFileNameWithoutExtension($file)
+            if ($fStem -and $fStem -notmatch '^(main|index|server|app|run|start)$') {{ return $fStem }}
+        }}
+        if ($cmdLine -match '(?:^|\s)-m\s+([A-Za-z0-9_.\-]+)') {{
+            return $Matches[1]
+        }}
+    }}
+
+    if (-not [string]::IsNullOrWhiteSpace($exePath) -and (Test-Path -LiteralPath $exePath)) {{
+        try {{
+            $vi = (Get-Item -LiteralPath $exePath -ErrorAction SilentlyContinue).VersionInfo
+            if ($vi.ProductName -and $vi.ProductName -notmatch 'Microsoft|Windows|Python|Node\.js|OpenJDK|Java|\.NET') {{
+                return $vi.ProductName.Trim()
+            }}
+        }} catch {{}}
+        $parent = Split-Path -Path (Split-Path -Path $exePath -Parent) -Leaf
+        if ($parent -and $parent -notmatch '^(bin|x64|Release|Debug|Windows|System32|Program Files|Program Files \(x86\)|AppData|Local|Programs)$') {{
+            if ($parent -ine $stem) {{ return ""$parent ($stem)"" }}
+        }}
+    }}
+
+    return $stem
+}}
+
+function Probe-LocalHttp([int]$port) {{
+    $proto = 'TCP'
+    $title = ''
+    $model = ''
+    $engine = ''
+    try {{
+        $req = [System.Net.HttpWebRequest]::Create(""http://127.0.0.1:$port/"")
+        $req.Proxy = $null
+        $req.Timeout = 450
+        $req.ReadWriteTimeout = 450
+        $req.AllowAutoRedirect = $true
+        $req.UserAgent = 'PcControlScanner/1.0'
+        try {{
+            $resp = $req.GetResponse()
+        }} catch [System.Net.WebException] {{
+            $resp = $_.Exception.Response
+        }}
+        if ($resp) {{
+            $proto = 'HTTP'
+            $ct = [string]$resp.ContentType
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $buf = New-Object char[] 4096
+            $read = $sr.ReadBlock($buf, 0, $buf.Length)
+            $snippet = New-Object string($buf, 0, $read)
+            $sr.Dispose()
+            $resp.Dispose()
+            if ($ct -match 'html' -or $snippet -match '<title') {{
+                if ($snippet -match '<title[^>]*>([^<]+)</title>') {{
+                    $title = [System.Net.WebUtility]::HtmlDecode($Matches[1]).Trim()
+                    if ($title.Length -gt 48) {{ $title = $title.Substring(0, 48).Trim() }}
+                }}
+            }}
+        }}
+    }} catch {{}}
+
+    if ($proto -eq 'HTTP') {{
+        try {{
+            $pr = Invoke-RestMethod -Uri ""http://127.0.0.1:$port/props"" -Method Get -TimeoutSec 1 -ErrorAction Stop
+            if ($pr -and ($pr.model -or $pr.engine -or $pr.n_ctx)) {{
+                $proto = 'LLM API'
+                if ($pr.model) {{ $model = [string]$pr.model }}
+                if ($pr.engine) {{ $engine = [string]$pr.engine }}
+            }}
+        }} catch {{}}
+
+        if ($proto -ne 'LLM API') {{
+            try {{
+                $md = Invoke-RestMethod -Uri ""http://127.0.0.1:$port/v1/models"" -Method Get -TimeoutSec 1 -ErrorAction Stop
+                if ($md -and $md.data) {{
+                    $proto = 'LLM API'
+                    $first = @($md.data)[0]
+                    if ($first.id) {{ $model = [string]$first.id }}
+                    elseif ($first.name) {{ $model = [string]$first.name }}
+                }}
+            }} catch {{}}
+        }}
+    }}
+
+    return @{{ Protocol = $proto; Title = $title; Model = $model; Engine = $engine }}
+}}
+
+$grouped = @{{}}
+foreach ($c in $conns) {{
+    $port = [int]$c.LocalPort
+    $pidVal = [int]$c.OwningProcess
+    if ($pidVal -le 4) {{ continue }}
+    if ($infraPorts -contains $port) {{ continue }}
+    if (-not $includeHigh -and $port -ge 49152) {{ continue }}
+
+    $p = $procs[$pidVal]
+    if (-not $p) {{ continue }}
+
+    $exe = [string]$p.ExecutablePath
+    $name = [string]$p.Name
+    $cmd = [string]$p.CommandLine
+
+    if ($exe -and $exe.StartsWith($winRoot, [StringComparison]::OrdinalIgnoreCase)) {{ continue }}
+    if ($exe -and $exe.IndexOf('\ProgramData\Microsoft\Windows Defender\', [StringComparison]::OrdinalIgnoreCase) -ge 0) {{ continue }}
+    if (-not $exe -and $name -match '^(svchost|lsass|services|wininit|spoolsv|System|Registry|Memory Compression|sshd|mDNSResponder)(\.exe)?$') {{ continue }}
+
+    $addr = [string]$c.LocalAddress
+    $isLoop = ($addr -eq '127.0.0.1' -or $addr -eq '::1')
+
+    if (-not $grouped.ContainsKey($port)) {{
+        $grouped[$port] = [PSCustomObject]@{{
+            Port         = $port
+            BindAddress  = $addr
+            LoopbackOnly = $isLoop
+            Pid          = $pidVal
+            ProcessName  = $name
+            Exe          = $exe
+            Cmd          = $cmd
+            IsSysService = $sysSvcPids.ContainsKey($pidVal)
+        }}
+    }} elseif (-not $isLoop) {{
+        $grouped[$port].LoopbackOnly = $false
+        if ($addr -eq '0.0.0.0' -or $addr -eq '::') {{ $grouped[$port].BindAddress = $addr }}
+    }}
+}}
+
+$results = @()
+foreach ($entry in ($grouped.Values | Sort-Object Port)) {{
+    $probe = Probe-LocalHttp $entry.Port
+    # Skip non-HTTP system services (e.g. USB daemons / Bonjour) automatically
+    if ($entry.IsSysService -and $probe.Protocol -eq 'TCP') {{ continue }}
+
+    $friendly = Infer-FriendlyName $entry.ProcessName $entry.Exe $entry.Cmd
+    if (-not [string]::IsNullOrWhiteSpace($probe.Engine)) {{
+        $friendly = $probe.Engine
+    }} elseif (-not [string]::IsNullOrWhiteSpace($probe.Title) -and $probe.Title -notmatch '^(Home|Index|Login|Error|404|Document)$') {{
+        $friendly = $probe.Title
+    }}
+
+    $detail = if ($probe.Model) {{
+        ""Model: $($probe.Model)""
+    }} elseif ($probe.Title) {{
+        $probe.Title
+    }} else {{
+        ""$($entry.ProcessName) · PID $($entry.Pid)""
+    }}
+
+    $results += [PSCustomObject]@{{
+        port           = $entry.Port
+        bindAddress    = $entry.BindAddress
+        loopbackOnly   = $entry.LoopbackOnly
+        pid            = $entry.Pid
+        processName    = $entry.ProcessName
+        suggestedName  = $friendly
+        protocol       = $probe.Protocol
+        detail         = $detail
+        loadedModel    = $probe.Model
+        executablePath = $entry.Exe
+    }}
+}}
+
+ConvertTo-Json -InputObject @($results) -Depth 3 -Compress
+";
+
+        var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 28, ct);
+        if (!ok)
+            return new PortScanQueryResult(false, err, []);
+
+        try
+        {
+            var parsed = ParseScannedPortsJson(stdOut);
+            return new PortScanQueryResult(true, $"Discovered {parsed.Count} non-system listening port(s).", parsed);
+        }
+        catch (Exception ex)
+        {
+            return new PortScanQueryResult(false, $"Could not parse port scan results: {ex.Message}", []);
+        }
+    }
+
+    public static List<DiscoveredRemotePort> ParseScannedPortsJson(string rawStdOut)
+    {
+        var list = JsonSerializer.Deserialize<List<DiscoveredRemotePort>>(
+            PowerController.ExtractJsonArray(rawStdOut), JsonOptions) ?? [];
+
+        return list
+            .Where(p => p.Port is >= 1 and <= 65535)
+            .OrderBy(p => p.Protocol switch { "LLM API" => 0, "HTTP" => 1, _ => 2 })
+            .ThenBy(p => p.Port)
+            .ToList();
     }
 }

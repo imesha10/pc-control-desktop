@@ -15,8 +15,9 @@ public sealed record TraySnapshot(
     string PcStatusLabel,
     bool IsPowerBusy,
     BridgeState BridgeState,
-    string BridgeRoute,
-    string? BridgeServiceLabel);
+    string BridgeHeadline,
+    string BridgeSubtitle,
+    bool BridgeAnyRunning);
 
 public partial class TrayMenuWindow : Window
 {
@@ -80,40 +81,31 @@ public partial class TrayMenuWindow : Window
         SleepBtn.IsEnabled = remoteOnline;
         ShutdownBtn.IsEnabled = remoteOnline;
 
-        BridgeRouteText.Text = snap.BridgeRoute;
+        BridgeRouteText.Text = snap.BridgeSubtitle;
         bool bridgeActive = snap.BridgeState is BridgeState.TunnelOnly or BridgeState.Ready;
         bool bridgeBusy = snap.BridgeState is BridgeState.Connecting or BridgeState.Reconnecting;
 
-        (string bridgeLabel, string bridgeHex) = snap.BridgeState switch
+        string bridgeHex = snap.BridgeState switch
         {
-            BridgeState.Ready => (string.IsNullOrWhiteSpace(snap.BridgeServiceLabel)
-                ? "SSH Bridge · Service Ready"
-                : $"SSH Bridge · {snap.BridgeServiceLabel}", "#34D399"),
-            BridgeState.TunnelOnly => ("SSH Bridge · Tunnel Active", "#38BDF8"),
-            BridgeState.Connecting => ("SSH Bridge · Connecting…", "#FBBF24"),
-            BridgeState.Reconnecting => ("SSH Bridge · Reconnecting…", "#FBBF24"),
-            BridgeState.Error => ("SSH Bridge · Error", "#FB7185"),
-            _ => ("SSH Bridge · Disconnected", "#64748B")
+            BridgeState.Ready => "#34D399",
+            BridgeState.TunnelOnly => "#38BDF8",
+            BridgeState.Connecting or BridgeState.Reconnecting => "#FBBF24",
+            BridgeState.Error => "#FB7185",
+            _ => "#64748B"
         };
 
-        BridgeStatusText.Text = bridgeLabel;
+        BridgeStatusText.Text = snap.BridgeHeadline;
         BridgeDot.Fill = BrushFromHex(bridgeHex);
 
-        if (bridgeActive)
+        if (snap.BridgeAnyRunning)
         {
-            BridgeToggleLabel.Text = "Disconnect SSH Bridge";
+            BridgeToggleLabel.Text = bridgeBusy && !bridgeActive ? "Cancel All Tunnels" : "Turn All Tunnels Off";
             BridgeToggleIcon.Text = "\uE71A";
             BridgeToggleIcon.Foreground = BrushFromHex("#FB7185");
         }
-        else if (bridgeBusy)
-        {
-            BridgeToggleLabel.Text = "Cancel SSH Connection";
-            BridgeToggleIcon.Text = "\uE711";
-            BridgeToggleIcon.Foreground = BrushFromHex("#FBBF24");
-        }
         else
         {
-            BridgeToggleLabel.Text = "Connect SSH Bridge";
+            BridgeToggleLabel.Text = "Connect All Enabled Tunnels";
             BridgeToggleIcon.Text = "\uE768";
             BridgeToggleIcon.Foreground = BrushFromHex("#34D399");
         }

@@ -89,11 +89,12 @@ public static class SshConfigService
 
         FlushBlock();
 
+        // Include all aliases (we override RemoteCommand=none automatically), prioritizing direct non-RemoteCommand aliases first
         return entries
-            .Where(e => !e.HasRemoteCommand)
             .GroupBy(e => e.Alias, StringComparer.OrdinalIgnoreCase)
             .Select(g => g.First())
-            .OrderBy(e => e.Alias.Contains('.') ? 1 : 0)
+            .OrderBy(e => e.HasRemoteCommand ? 1 : 0)
+            .ThenBy(e => e.Alias.Contains('.') ? 1 : 0)
             .ThenBy(e => e.Alias, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }

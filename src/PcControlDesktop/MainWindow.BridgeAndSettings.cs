@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using PcControlDesktop.Dialogs;
 using PcControlDesktop.Models;
 using PcControlDesktop.Services;
@@ -12,82 +13,152 @@ namespace PcControlDesktop;
 public partial class MainWindow
 {
     // =========================================================================
-    // BRIDGE TAB (SSH LOOPBACK PORT FORWARDING)
+    // BRIDGE TAB (MULTI-PORT SSH LOOPBACK FORWARDING + NON-HARDCODED AUTO-SCAN)
     // =========================================================================
 
     private void PopulateBridgeInputs()
     {
+        _config.Bridge.EnsureMigrated();
         string host = !string.IsNullOrWhiteSpace(_config.Bridge.SshHost)
             ? _config.Bridge.SshHost
             : _config.Profile.EffectiveSshTarget;
 
         BridgeHostBox.Text = host;
-        LocalPortBox.Text = _config.Bridge.LocalPort.ToString();
-        RemotePortBox.Text = _config.Bridge.RemotePort.ToString();
         AutoReconnectCheck.IsChecked = _config.Bridge.AutoReconnect;
         AutoConnectCheck.IsChecked = _config.Bridge.AutoConnectOnLaunch;
-        UpdateSyncPortsVisual();
-        UpdateBridgeEndpointLabels();
     }
 
-    private async void OnBridgePrimaryActionClick(object sender, RoutedEventArgs e)
-        => await ToggleBridgeConnectAsync();
+    private IReadOnlyDictionary<string, TunnelRuntimeState> GetCurrentTunnelStates()
+        => _demoTunnelStates ?? _tunnel.GetSnapshot();
 
-    private async void OnBridgeRefreshProbeClick(object sender, RoutedEventArgs e)
-        => await _tunnel.ProbeEndpointNowAsync();
+    private string GetDisplayBridgeHost()
+        => string.IsNullOrWhiteSpace(BridgeHostBox.Text) ? _config.Profile.EffectiveSshTarget : BridgeHostBox.Text.Trim();
 
-    private async Task ToggleBridgeConnectAsync()
+    private (BridgeState AggState, string Headline, string Subtitle, bool AnyRunning) GetBridgeSummaryForTray()
     {
-        if (_tunnel.IsActive || _tunnel.IsBusy)
+        var states = GetCurrentTunnelStates();
+        int total = _config.Bridge.Forwards.Count;
+        int active = states.Values.Count(s => s.IsActive);
+        int ready = states.Values.Count(s => s.State == BridgeState.Ready);
+        int busy = states.Values.Count(s => s.IsBusy);
+        int errors = states.Values.Count(s => s.State == BridgeState.Error);
+
+        BridgeState agg = ready > 0 ? BridgeState.Ready
+            : (active > 0 ? BridgeState.TunnelOnly
+            : (busy > 0 ? BridgeState.Connecting
+            : (errors > 0 ? BridgeState.Error : BridgeState.Disconnected)));
+
+        string headline = active > 0
+            ? $"SSH Bridge · {active}/{total} Active" + (ready > 0 ? $" ({ready} Ready)" : "")
+            : (busy > 0 ? $"SSH Bridge · Connecting ({busy})…"
+            : (errors > 0 ? "SSH Bridge · Error" : "SSH Bridge · Off"));
+
+        var activePorts = _config.Bridge.Forwards
+            .Where(f => states.TryGetValue(f.Id, out var st) && st.IsActive)
+            .Select(f => f.IsRedirected ? $":{f.LocalPort}⇢:{f.RemotePort}" : $":{f.LocalPort}")
+            .ToList();
+
+        string subtitle = activePorts.Count > 0
+            ? string.Join("  ·  ", activePorts)
+            : $"{total} port rule(s) configured";
+
+        return (agg, headline, subtitle, active > 0 || busy > 0);
+    }
+
+    private string GetPrimaryOpenAiUrl()
+    {
+        var primary = GetPrimaryTunnelRule();
+        int port = primary?.LocalPort ?? 18080;
+        return $"http://127.0.0.1:{port}/v1";
+    }
+
+    private string GetPrimaryOpenCodeSnippet()
+    {
+        var primary = GetPrimaryTunnelRule();
+        int port = primary?.LocalPort ?? 18080;
+        string? model = primary is not null && GetCurrentTunnelStates().TryGetValue(primary.Id, out var st)
+            ? st.EndpointStatus?.ModelName
+            : null;
+        return SshTunnelService.BuildOpenCodeSnippet(port, model);
+    }
+
+    private PortForwardRule? GetPrimaryTunnelRule()
+    {
+        var states = GetCurrentTunnelStates();
+        return _config.Bridge.Forwards
+            .OrderBy(f => states.TryGetValue(f.Id, out var st) && st.State == BridgeState.Ready && !string.IsNullOrWhiteSpace(st.EndpointStatus?.ModelName) ? 0
+                : (states.TryGetValue(f.Id, out var st2) && st2.IsActive ? 1 : (f.Enabled ? 2 : 3)))
+            .FirstOrDefault();
+    }
+
+    private async void OnBridgeMasterActionClick(object sender, RoutedEventArgs e)
+        => await ToggleBridgeMasterAsync();
+
+    private async Task ToggleBridgeMasterAsync()
+    {
+        if (_demoMode) return;
+
+        if (_tunnel.AnyRunningOrBusy)
         {
-            await _tunnel.DisconnectAsync();
+            await _tunnel.DisconnectAllAsync("Turned all SSH tunnels off.");
+            RefreshBridgeUi();
             return;
         }
 
         string host = GetDisplayBridgeHost();
-        if (!int.TryParse(LocalPortBox.Text.Trim(), out int localPort)) localPort = _config.Bridge.LocalPort;
-        if (!int.TryParse(RemotePortBox.Text.Trim(), out int remotePort)) remotePort = _config.Bridge.RemotePort;
-
-        if (!SshTunnelService.ValidateInputs(host, localPort, remotePort, out string error))
+        if (string.IsNullOrWhiteSpace(host))
         {
-            ShowBanner(BannerKind.Error, "Invalid tunnel settings", error);
-            ApplyBridgeStateToUi(BridgeState.Error, error, null);
+            ShowBanner(BannerKind.Warning, "SSH Host required", "Enter an SSH host alias from ~/.ssh/config first.");
             return;
         }
 
+        if (_config.Bridge.Forwards.Count == 0)
+        {
+            ShowBanner(BannerKind.Info, "No port rules yet", "Click Add Port or Auto-Scan to add a port forward.");
+            return;
+        }
+
+        // If every rule is toggled off, enable all rules when the user clicks Connect All
+        if (!_config.Bridge.Forwards.Any(f => f.Enabled))
+        {
+            foreach (var f in _config.Bridge.Forwards) f.Enabled = true;
+            SaveConfigSafe();
+        }
+
         PersistBridgeSettings();
-        await _tunnel.ConnectAsync(host, localPort, remotePort, _config.Bridge.AutoReconnect);
+        await _tunnel.ConnectAllEnabledAsync(host, _config.Bridge.Forwards, _config.Bridge.AutoReconnect);
+        RefreshBridgeUi();
     }
 
-    private void ApplyBridgeStateToUi(BridgeState state, string detail, EndpointStatus? status)
+    private async void OnBridgeRefreshAllProbesClick(object sender, RoutedEventArgs e)
+        => await _tunnel.ProbeAllActiveAsync();
+
+    private void RefreshBridgeUi()
     {
-        bool isActive = state is BridgeState.TunnelOnly or BridgeState.Ready;
-        bool isBusy = state is BridgeState.Connecting or BridgeState.Reconnecting;
-        bool editable = state is BridgeState.Disconnected or BridgeState.Error;
+        var states = GetCurrentTunnelStates();
+        int total = _config.Bridge.Forwards.Count;
+        int enabledCount = _config.Bridge.Forwards.Count(f => f.Enabled);
+        int active = states.Values.Count(s => s.IsActive);
+        int ready = states.Values.Count(s => s.State == BridgeState.Ready);
+        int busy = states.Values.Count(s => s.IsBusy);
+        int errors = states.Values.Count(s => s.State == BridgeState.Error);
 
-        BridgeHostBox.IsEnabled = editable;
-        BridgeHostPickerBtn.IsEnabled = editable;
-        LocalPortBox.IsEnabled = editable;
-        RemotePortBox.IsEnabled = editable;
-        SyncPortsBtn.IsEnabled = editable;
-        Preset18080Btn.IsEnabled = editable;
-        Preset8090Btn.IsEnabled = editable;
-        Preset11434Btn.IsEnabled = editable;
-        Preset8000Btn.IsEnabled = editable;
-        OpenBrowserBtn.IsEnabled = isActive;
+        BridgeState agg = ready > 0 ? BridgeState.Ready
+            : (active > 0 ? BridgeState.TunnelOnly
+            : (busy > 0 ? BridgeState.Connecting
+            : (errors > 0 ? BridgeState.Error : BridgeState.Disconnected)));
 
-        string routeShort = GetBridgeRouteShort();
-        BridgeRouteSummaryText.Text = routeShort;
-        UpdateBridgeEndpointLabels();
+        bool anyRunning = active > 0 || busy > 0;
+        string hostDisplay = string.IsNullOrWhiteSpace(GetDisplayBridgeHost()) ? "not set" : GetDisplayBridgeHost();
 
         string glowHex;
         string headline;
 
-        switch (state)
+        switch (agg)
         {
             case BridgeState.Ready:
                 glowHex = "#10B981";
-                headline = "Tunnel On · Service Ready";
+                headline = active == 1 ? "1 Tunnel Active · Ready" : $"{active} / {total} Tunnels Active";
                 BridgeEmblemBadge.Background = CreateGrad("#34D399", "#059669");
                 BridgeEmblemBadge.BorderBrush = BrushFromHex("#A7F3D0");
                 BridgeBrokenRing.Visibility = Visibility.Collapsed;
@@ -102,7 +173,7 @@ public partial class MainWindow
 
             case BridgeState.TunnelOnly:
                 glowHex = "#0EA5E9";
-                headline = "SSH Tunnel On";
+                headline = active == 1 ? "1 Tunnel Active" : $"{active} / {total} Tunnels Active";
                 BridgeEmblemBadge.Background = CreateGrad("#38BDF8", "#0284C7");
                 BridgeEmblemBadge.BorderBrush = BrushFromHex("#BAE6FD");
                 BridgeBrokenRing.Visibility = Visibility.Collapsed;
@@ -118,7 +189,7 @@ public partial class MainWindow
             case BridgeState.Connecting:
             case BridgeState.Reconnecting:
                 glowHex = "#F59E0B";
-                headline = state == BridgeState.Reconnecting ? "Reconnecting SSH…" : "Connecting SSH…";
+                headline = $"Connecting ({busy})…";
                 BridgeEmblemBadge.Background = CreateGrad("#FBBF24", "#D97706");
                 BridgeEmblemBadge.BorderBrush = BrushFromHex("#FEF08A");
                 BridgeBrokenRing.Visibility = Visibility.Visible;
@@ -134,7 +205,7 @@ public partial class MainWindow
 
             case BridgeState.Error:
                 glowHex = "#EF4444";
-                headline = "Connection Error";
+                headline = errors == 1 ? "1 Tunnel Error" : $"{errors} Tunnel Errors";
                 BridgeEmblemBadge.Background = CreateGrad("#FB7185", "#DC2626");
                 BridgeEmblemBadge.BorderBrush = BrushFromHex("#FECDD3");
                 BridgeBrokenRing.Visibility = Visibility.Collapsed;
@@ -149,7 +220,7 @@ public partial class MainWindow
 
             default:
                 glowHex = "#64748B";
-                headline = "Disconnected";
+                headline = "Bridge Off";
                 BridgeEmblemBadge.Background = BrushFromHex("#2464748B");
                 BridgeEmblemBadge.BorderBrush = BrushFromHex("#8894A3B8");
                 BridgeBrokenRing.Visibility = Visibility.Visible;
@@ -165,11 +236,16 @@ public partial class MainWindow
         }
 
         BridgeHeadlineText.Text = headline;
+        BridgeRouteSummaryText.Text = $"SSH: {hostDisplay}  •  127.0.0.1 loopback only";
+        BridgeMetaText.Text = active > 0
+            ? $"{ready} service(s) ready  •  {enabledCount} enabled of {total} rule(s)"
+            : $"Encrypted OpenSSH  •  {enabledCount} of {total} rule(s) armed";
+
         BridgeEmblemGlowStop.Color = ColorFromHex(glowHex);
-        BridgeEmblemGlow.Opacity = isActive ? 0.36 : (isBusy ? 0.30 : 0.10);
+        BridgeEmblemGlow.Opacity = active > 0 ? 0.36 : (busy > 0 ? 0.30 : 0.10);
         NavBridgeDot.Fill = BrushFromHex(glowHex);
 
-        BridgeHeroCard.BorderBrush = state switch
+        BridgeHeroCard.BorderBrush = agg switch
         {
             BridgeState.Ready => GetBrush("OnlineBorderBrush"),
             BridgeState.TunnelOnly => GetBrush("NavPillActiveBorderBrush"),
@@ -177,104 +253,615 @@ public partial class MainWindow
             _ => GetBrush("CardBorderBrush")
         };
 
-        if (isActive)
+        if (anyRunning)
         {
-            BridgePrimaryBtnText.Text = "Disconnect";
+            BridgePrimaryBtnText.Text = active > 0 ? "Turn All Off" : "Cancel All";
             BridgePrimaryBtn.Foreground = GetBrush("DangerAccentBrush");
             BridgePrimaryBtn.Background = GetBrush("DangerBgBrush");
             BridgePrimaryBtn.BorderBrush = GetBrush("DangerBorderBrush");
             BridgePrimaryBtn.BorderThickness = new Thickness(1);
         }
-        else if (isBusy)
-        {
-            BridgePrimaryBtnText.Text = "Cancel";
-            BridgePrimaryBtn.Foreground = GetBrush("BootingAccentBrush");
-            BridgePrimaryBtn.Background = GetBrush("BootingBgBrush");
-            BridgePrimaryBtn.BorderBrush = GetBrush("BootingBorderBrush");
-            BridgePrimaryBtn.BorderThickness = new Thickness(1);
-        }
         else
         {
-            BridgePrimaryBtnText.Text = "Connect";
+            BridgePrimaryBtnText.Text = "Connect All";
             BridgePrimaryBtn.Foreground = Brushes.White;
             BridgePrimaryBtn.Background = CreateGrad("#0EA5E9", "#10B981");
             BridgePrimaryBtn.BorderBrush = Brushes.Transparent;
             BridgePrimaryBtn.BorderThickness = new Thickness(0);
         }
 
-        if (isActive)
-        {
-            if (!_uptimeTimer.IsEnabled && !_demoMode) _uptimeTimer.Start();
-            if (!_demoMode) UpdateBridgeUptimeText();
-        }
-        else
-        {
-            _uptimeTimer.Stop();
-            BridgeMetaText.Text = state == BridgeState.Disconnected
-                ? "Encrypted OpenSSH • Ready to connect"
-                : detail;
-        }
+        BridgeHostBox.IsEnabled = !anyRunning;
+        BridgeHostPickerBtn.IsEnabled = !anyRunning;
 
-        if (state == BridgeState.Ready && status is not null)
-        {
-            BridgeTelemetryBanner.Visibility = Visibility.Visible;
-            BridgeReadyMetricsPanel.Visibility = Visibility.Visible;
-            BridgeBannerMessageText.Visibility = Visibility.Collapsed;
-            BridgeRefreshProbeBtn.Visibility = Visibility.Visible;
+        if (active > 0 && !_uptimeTimer.IsEnabled && !_demoMode) _uptimeTimer.Start();
+        else if (active == 0) _uptimeTimer.Stop();
 
-            BridgeModelHeadlineText.Text = !string.IsNullOrWhiteSpace(status.ModelName)
-                ? status.ModelName
-                : $"{status.ServiceName ?? "Remote Service"} Ready";
-
-            var parts = new List<string>();
-            if (!string.IsNullOrWhiteSpace(status.ModelName) && !string.IsNullOrWhiteSpace(status.ServiceName))
-                parts.Add(status.ServiceName);
-            if (status.ContextLength > 0)
-                parts.Add(status.ContextLength >= 1024 ? $"{status.ContextLength / 1024}K ctx" : $"{status.ContextLength} ctx");
-            if (status.TotalSlots > 0) parts.Add($"{status.BusySlots}/{status.TotalSlots} slots");
-            if (status.HasVision) parts.Add("Vision");
-            parts.Add($"{status.LatencyMs} ms");
-            BridgeModelSpecsText.Text = string.Join(" · ", parts);
-        }
-        else if (state == BridgeState.TunnelOnly)
-        {
-            BridgeTelemetryBanner.Visibility = Visibility.Visible;
-            BridgeReadyMetricsPanel.Visibility = Visibility.Collapsed;
-            BridgeBannerMessageText.Visibility = Visibility.Visible;
-            BridgeRefreshProbeBtn.Visibility = Visibility.Visible;
-            BridgeBannerMessageText.Foreground = GetBrush("ChipTextBrush");
-            BridgeBannerMessageText.Text = status is { IsReachable: true }
-                ? $"Tunnel on • Service warning: {status.StatusMessage}"
-                : $"Tunnel secured & listening — waiting for service on {GetDisplayBridgeHost()}:{GetDisplayRemotePort()}.";
-        }
-        else if (state == BridgeState.Error)
-        {
-            BridgeTelemetryBanner.Visibility = Visibility.Visible;
-            BridgeReadyMetricsPanel.Visibility = Visibility.Collapsed;
-            BridgeBannerMessageText.Visibility = Visibility.Visible;
-            BridgeRefreshProbeBtn.Visibility = Visibility.Collapsed;
-            BridgeBannerMessageText.Foreground = GetBrush("DangerAccentBrush");
-            BridgeBannerMessageText.Text = detail;
-        }
-        else
-        {
-            BridgeTelemetryBanner.Visibility = Visibility.Collapsed;
-        }
-
-        // Sync Home Page Bridge Quick Bar
-        SyncHomeBridgeCard(state, status, routeShort);
+        PortForwardsHeaderText.Text = $"PORT FORWARDS ({total})";
+        RenderPortForwardCards(states);
+        SyncHomeBridgeCard(agg, states, active, ready, busy, total);
         UpdateTraySnapshot();
     }
 
-    private void SyncHomeBridgeCard(BridgeState state, EndpointStatus? status, string routeShort)
+    private void RenderPortForwardCards(IReadOnlyDictionary<string, TunnelRuntimeState> states)
     {
+        PortForwardsListPanel.Children.Clear();
+
+        if (_config.Bridge.Forwards.Count == 0)
+        {
+            PortForwardsListPanel.Children.Add(CreateEmptyCard(
+                "No port forwards configured.",
+                "Click Auto-Scan to discover live services on your remote PC (InferZero, SillyTavern, ComfyUI, web UIs), or click + Add Port to map any port."));
+            return;
+        }
+
+        foreach (var rule in _config.Bridge.Forwards)
+        {
+            states.TryGetValue(rule.Id, out var runtime);
+            PortForwardsListPanel.Children.Add(BuildPortForwardCard(rule, runtime));
+        }
+    }
+
+    private Border BuildPortForwardCard(PortForwardRule rule, TunnelRuntimeState? runtime)
+    {
+        BridgeState state = runtime?.State ?? BridgeState.Disconnected;
         bool isActive = state is BridgeState.TunnelOnly or BridgeState.Ready;
         bool isBusy = state is BridgeState.Connecting or BridgeState.Reconnecting;
+        bool isSwitchOn = isActive || isBusy || (rule.Enabled && state != BridgeState.Disconnected);
+        // When master bridge is completely off, the individual toggle still reflects rule.Enabled so user can arm/disarm rules cleanly!
+        bool anyGlobalRunning = GetCurrentTunnelStates().Values.Any(s => s.IsActive || s.IsBusy);
+        bool toggleChecked = anyGlobalRunning ? (isActive || isBusy) : rule.Enabled;
 
-        var (bgKey, borderKey, fgKey, badgeText) = state switch
+        var (pillBg, pillFg, pillText) = state switch
         {
-            BridgeState.Ready => ("OnlineBgBrush", "OnlineBorderBrush", "OnlineAccentBrush", "Ready"),
-            BridgeState.TunnelOnly => ("ChipFillBrush", "NavPillActiveBorderBrush", "ChipTextBrush", "Tunnel On"),
+            BridgeState.Ready => (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"),
+                runtime?.EndpointStatus is { LatencyMs: > 0 } ep ? $"Ready · {ep.LatencyMs} ms" : "Ready"),
+            BridgeState.TunnelOnly => (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush"), "Tunnel On"),
+            BridgeState.Connecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Connecting…"),
+            BridgeState.Reconnecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Reconnecting…"),
+            BridgeState.Error => (GetBrush("DangerBgBrush"), GetBrush("DangerAccentBrush"), "Error"),
+            _ => rule.Enabled
+                ? (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), "Armed · Off")
+                : (GetBrush("OfflineBgBrush"), GetBrush("TextMutedBrush"), "Disabled")
+        };
+
+        var card = new Border
+        {
+            Background = GetBrush("CardFillBrush"),
+            BorderBrush = state switch
+            {
+                BridgeState.Ready => GetBrush("OnlineBorderBrush"),
+                BridgeState.TunnelOnly => GetBrush("NavPillActiveBorderBrush"),
+                BridgeState.Error => GetBrush("DangerBorderBrush"),
+                _ => GetBrush("CardBorderBrush")
+            },
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(13, 10, 13, 10),
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+
+        var root = new StackPanel();
+
+        // Top Row: Name + Status Pill + Individual Toggle + Edit + Delete
+        var top = new Grid();
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = rule.Name,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("TextPrimaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        titleRow.Children.Add(CreateStatusPill(pillBg, pillFg, pillText, marginLeft: 7));
+        info.Children.Add(titleRow);
+
+        var routeRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0) };
+        routeRow.Children.Add(new TextBlock
+        {
+            Text = rule.RouteLabel,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        if (rule.IsRedirected)
+        {
+            routeRow.Children.Add(new Border
+            {
+                Margin = new Thickness(6, 0, 0, 0),
+                Padding = new Thickness(5, 1, 5, 1),
+                CornerRadius = new CornerRadius(5),
+                Background = GetBrush("SleepBgBrush"),
+                Child = new TextBlock
+                {
+                    Text = "Redirect",
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = GetBrush("SleepAccentBrush")
+                }
+            });
+        }
+        info.Children.Add(routeRow);
+        Grid.SetColumn(info, 0);
+        top.Children.Add(info);
+
+        var editBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Edit port mapping & redirect",
+            Content = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Text = "\uE70F", FontSize = 11.5 }
+        };
+        editBtn.Click += async (_, _) => await EditPortForwardAsync(rule);
+        Grid.SetColumn(editBtn, 1);
+        top.Children.Add(editBtn);
+
+        var delBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["DangerSubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Remove port forward",
+            Content = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Text = "\uE74D", FontSize = 11.5 }
+        };
+        delBtn.Click += async (_, _) => await DeletePortForwardAsync(rule);
+        Grid.SetColumn(delBtn, 2);
+        top.Children.Add(delBtn);
+
+        var toggle = new CheckBox
+        {
+            Style = (Style)Application.Current.Resources["ToggleSwitchStyle"],
+            IsChecked = toggleChecked,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = toggleChecked ? "Disable & disconnect this port forward" : "Enable & connect this port forward"
+        };
+        var capturedRule = rule;
+        toggle.Click += async (_, _) =>
+        {
+            if (_demoMode) return;
+            bool wantOn = toggle.IsChecked == true;
+            await SetIndividualForwardEnabledAsync(capturedRule, wantOn);
+        };
+        Grid.SetColumn(toggle, 3);
+        top.Children.Add(toggle);
+
+        root.Children.Add(top);
+
+        // Optional Live LLM / HTTP Telemetry or Error Strip
+        if (state == BridgeState.Ready && runtime?.EndpointStatus is EndpointStatus epStatus)
+        {
+            var specs = new List<string>();
+            if (!string.IsNullOrWhiteSpace(epStatus.ModelName))
+                specs.Add($"✦ {epStatus.ModelName}");
+            else if (!string.IsNullOrWhiteSpace(epStatus.ServiceName))
+                specs.Add(epStatus.ServiceName);
+
+            if (epStatus.ContextLength > 0)
+                specs.Add(epStatus.ContextLength >= 1024 ? $"{epStatus.ContextLength / 1024}K ctx" : $"{epStatus.ContextLength} ctx");
+            if (epStatus.TotalSlots > 0)
+                specs.Add($"{epStatus.BusySlots}/{epStatus.TotalSlots} slots");
+            if (epStatus.HasVision)
+                specs.Add("Vision");
+
+            if (specs.Count > 0)
+            {
+                root.Children.Add(new Border
+                {
+                    Margin = new Thickness(0, 8, 0, 0),
+                    Padding = new Thickness(9, 5, 9, 5),
+                    CornerRadius = new CornerRadius(7),
+                    Background = GetBrush("OnlineBgBrush"),
+                    BorderBrush = GetBrush("OnlineBorderBrush"),
+                    BorderThickness = new Thickness(1),
+                    Child = new TextBlock
+                    {
+                        Text = string.Join(" · ", specs),
+                        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = GetBrush("OnlineAccentBrush"),
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    }
+                });
+            }
+        }
+        else if (state == BridgeState.Error && !string.IsNullOrWhiteSpace(runtime?.LastError))
+        {
+            root.Children.Add(new Border
+            {
+                Margin = new Thickness(0, 7, 0, 0),
+                Padding = new Thickness(9, 5, 9, 5),
+                CornerRadius = new CornerRadius(7),
+                Background = GetBrush("DangerBgBrush"),
+                Child = new TextBlock
+                {
+                    Text = runtime.LastError,
+                    FontSize = 10.5,
+                    Foreground = GetBrush("DangerAccentBrush"),
+                    TextWrapping = TextWrapping.Wrap
+                }
+            });
+        }
+
+        // Compact Endpoint Quick Actions Row (Copy URL, Copy /v1, OpenCode, Browser)
+        var actionsRow = new WrapPanel { Margin = new Thickness(0, 9, 0, 0), Orientation = Orientation.Horizontal };
+
+        string baseUrl = $"http://127.0.0.1:{rule.LocalPort}";
+        string openAiUrl = $"{baseUrl}/v1";
+        string? detectedModel = runtime?.EndpointStatus?.ModelName;
+
+        var copyUrlBtn = CreateMiniActionButton("Copy URL", "\uE8C8");
+        copyUrlBtn.Click += (_, _) => CopyToClipboard(baseUrl, copyUrlBtn);
+        actionsRow.Children.Add(copyUrlBtn);
+
+        var copyV1Btn = CreateMiniActionButton("Copy /v1", "\uE8C8");
+        copyV1Btn.Click += (_, _) => CopyToClipboard(openAiUrl, copyV1Btn);
+        actionsRow.Children.Add(copyV1Btn);
+
+        var copyOcBtn = CreateMiniActionButton("OpenCode", "\uE943");
+        copyOcBtn.Click += (_, _) => CopyToClipboard(SshTunnelService.BuildOpenCodeSnippet(rule.LocalPort, detectedModel), copyOcBtn);
+        actionsRow.Children.Add(copyOcBtn);
+
+        var openBrowserBtn = CreateMiniActionButton("Browser", "\uE8A7");
+        openBrowserBtn.IsEnabled = isActive;
+        openBrowserBtn.Click += (_, _) => OpenUrlInBrowser(baseUrl + "/");
+        actionsRow.Children.Add(openBrowserBtn);
+
+        root.Children.Add(actionsRow);
+        card.Child = root;
+        return card;
+    }
+
+    private Button CreateMiniActionButton(string label, string iconGlyph) => new()
+    {
+        Style = (Style)Application.Current.Resources["SecondaryButton"],
+        Padding = new Thickness(8, 4, 8, 4),
+        Margin = new Thickness(0, 0, 6, 2),
+        FontSize = 11,
+        Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Children =
+            {
+                new TextBlock
+                {
+                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    Text = iconGlyph,
+                    FontSize = 10.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 4, 0),
+                    Foreground = GetBrush("ChipTextBrush")
+                },
+                new TextBlock { Text = label, FontSize = 11, VerticalAlignment = VerticalAlignment.Center }
+            }
+        }
+    };
+
+    private async Task SetIndividualForwardEnabledAsync(PortForwardRule rule, bool enable)
+    {
+        rule.Enabled = enable;
+        SaveConfigSafe();
+
+        if (enable)
+        {
+            string host = GetDisplayBridgeHost();
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                ShowBanner(BannerKind.Warning, "SSH Host required", "Enter an SSH host alias before enabling tunnels.");
+                RefreshBridgeUi();
+                return;
+            }
+            PersistBridgeSettings();
+            await _tunnel.ConnectRuleAsync(host, rule, _config.Bridge.AutoReconnect);
+        }
+        else
+        {
+            await _tunnel.DisconnectRuleAsync(rule.Id, "Disabled individually.");
+        }
+
+        RefreshBridgeUi();
+    }
+
+    private async void OnAddPortForwardClick(object sender, RoutedEventArgs e)
+    {
+        int suggestedLocal = SuggestNextFreePort(18080);
+        var template = new PortForwardRule
+        {
+            Name = $"Port {suggestedLocal}",
+            LocalPort = suggestedLocal,
+            RemotePort = suggestedLocal,
+            Enabled = true
+        };
+
+        var dlg = new PortForwardDialog(template, _config.Bridge.Forwards, isEdit: false) { Owner = this };
+        if (dlg.ShowDialog() != true || dlg.Result is not PortForwardRule added) return;
+
+        _config.Bridge.Forwards.Add(added);
+        SaveConfigSafe();
+        RefreshBridgeUi();
+        RenderRemotePortScanResults();
+
+        if (added.Enabled && _tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
+            await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), added, _config.Bridge.AutoReconnect);
+
+        ShowBanner(BannerKind.Success, $"Added port forward '{added.Name}' ({added.RouteLabel}).");
+    }
+
+    private async Task EditPortForwardAsync(PortForwardRule rule)
+    {
+        var dlg = new PortForwardDialog(rule, _config.Bridge.Forwards, isEdit: true) { Owner = this };
+        if (dlg.ShowDialog() != true || dlg.Result is not PortForwardRule updated) return;
+
+        bool wasRunning = _tunnel.GetRuleState(rule.Id)?.IsActive == true || _tunnel.GetRuleState(rule.Id)?.IsBusy == true;
+        bool mappingChanged = rule.LocalPort != updated.LocalPort || rule.RemotePort != updated.RemotePort;
+
+        rule.Name = updated.Name;
+        rule.LocalPort = updated.LocalPort;
+        rule.RemotePort = updated.RemotePort;
+        rule.Enabled = updated.Enabled;
+        SaveConfigSafe();
+
+        if (wasRunning && (!rule.Enabled || mappingChanged))
+            await _tunnel.DisconnectRuleAsync(rule.Id, "Reconfiguring rule…");
+
+        if (rule.Enabled && (wasRunning || _tunnel.AnyRunningOrBusy) && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
+            await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
+
+        RefreshBridgeUi();
+        RenderRemotePortScanResults();
+    }
+
+    private async Task DeletePortForwardAsync(PortForwardRule rule)
+    {
+        await _tunnel.RemoveRuleAsync(rule.Id);
+        _config.Bridge.Forwards.RemoveAll(r => r.Id.Equals(rule.Id, StringComparison.OrdinalIgnoreCase));
+        SaveConfigSafe();
+        RefreshBridgeUi();
+        RenderRemotePortScanResults();
+    }
+
+    private int SuggestNextFreePort(int preferred)
+    {
+        int candidate = preferred;
+        var used = _config.Bridge.Forwards.Select(f => f.LocalPort).ToHashSet();
+        if (!used.Contains(candidate)) return candidate;
+        foreach (int common in new[] { 8000, 8188, 8090, 11434, 3000, 7860, 8080 })
+        {
+            if (!used.Contains(common)) return common;
+        }
+        while (used.Contains(candidate) && candidate < 65000) candidate++;
+        return candidate;
+    }
+
+    // -------------------------------------------------------------------------
+    // Non-Hardcoded Auto-Scan Remote Listening Ports Drawer
+    // -------------------------------------------------------------------------
+
+    private async void OnScanRemotePortsClick(object sender, RoutedEventArgs e)
+    {
+        if (RemotePortScanPanel.Visibility == Visibility.Visible && _scannedRemotePorts.Count > 0 && !_isScanningPorts)
+        {
+            RemotePortScanPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        RemotePortScanPanel.Visibility = Visibility.Visible;
+        await RunRemotePortScanAsync();
+    }
+
+    private async void OnRescanRemotePortsClick(object sender, RoutedEventArgs e)
+    {
+        if (RemotePortScanPanel.Visibility != Visibility.Visible) return;
+        await RunRemotePortScanAsync();
+    }
+
+    private void OnHidePortScanClick(object sender, RoutedEventArgs e)
+        => RemotePortScanPanel.Visibility = Visibility.Collapsed;
+
+    private async Task RunRemotePortScanAsync()
+    {
+        if (_isScanningPorts || _demoMode) return;
+        if (!_config.Profile.IsSshConfigured && string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
+        {
+            ShowBanner(BannerKind.Warning, "SSH Host required", "Configure your SSH host before scanning remote ports.");
+            return;
+        }
+
+        _isScanningPorts = true;
+        ScanRemotePortsBtn.IsEnabled = false;
+        RemotePortScanTitle.Text = "Scanning non-system ports over SSH…";
+        RemotePortScanResultsPanel.Children.Clear();
+        RemotePortScanResultsPanel.Children.Add(new TextBlock
+        {
+            Text = "Inspecting remote TCP listeners, process metadata & local HTTP/LLM headers…",
+            FontSize = 11,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            Margin = new Thickness(2, 4, 2, 4)
+        });
+
+        try
+        {
+            var scanProfile = new PcProfile
+            {
+                SshHost = !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()) ? GetDisplayBridgeHost() : _config.Profile.SshHost,
+                HostIp = _config.Profile.HostIp,
+                SshUsername = _config.Profile.SshUsername,
+                SshPort = _config.Profile.SshPort
+            };
+
+            bool includeHigh = IncludeHighPortsCheck.IsChecked == true;
+            var res = await _servicesController.ScanRemoteListeningPortsAsync(scanProfile, includeHigh, _windowCts.Token);
+            if (!res.Success)
+            {
+                RemotePortScanTitle.Text = "Auto-Scan Failed";
+                RemotePortScanResultsPanel.Children.Clear();
+                ShowBanner(BannerKind.Error, "Port auto-scan failed", res.Message);
+                return;
+            }
+
+            _scannedRemotePorts = res.Ports;
+            RemotePortScanTitle.Text = $"Discovered Remote Ports ({_scannedRemotePorts.Count})";
+            AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Scanner", res.Message));
+            RenderRemotePortScanResults();
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isScanningPorts = false;
+            ScanRemotePortsBtn.IsEnabled = true;
+        }
+    }
+
+    private void RenderRemotePortScanResults()
+    {
+        RemotePortScanResultsPanel.Children.Clear();
+        if (_scannedRemotePorts.Count == 0)
+        {
+            RemotePortScanResultsPanel.Children.Add(new TextBlock
+            {
+                Text = "No non-system listening ports found right now. Start your app/server on the remote PC and click Rescan (or check 49152+).",
+                FontSize = 11,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 4, 2, 2)
+            });
+            return;
+        }
+
+        foreach (var item in _scannedRemotePorts)
+        {
+            bool alreadyAdded = _config.Bridge.Forwards.Any(f => f.RemotePort == item.Port);
+            var (protoBg, protoFg) = item.Protocol switch
+            {
+                "LLM API" => (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush")),
+                "HTTP" => (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush")),
+                _ => (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"))
+            };
+
+            var rowBox = new Border
+            {
+                Background = GetBrush("SubtleSurfaceBrush"),
+                BorderBrush = GetBrush("DividerBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(10, 7, 8, 7),
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            head.Children.Add(new TextBlock
+            {
+                Text = $":{item.Port}",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = GetBrush("ChipTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            head.Children.Add(new TextBlock
+            {
+                Text = $"  {item.SuggestedName}",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetBrush("TextPrimaryBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            head.Children.Add(new Border
+            {
+                Margin = new Thickness(7, 0, 0, 0),
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                CornerRadius = new CornerRadius(6),
+                Background = protoBg,
+                Child = new TextBlock { Text = item.Protocol, FontSize = 9.5, FontWeight = FontWeights.SemiBold, Foreground = protoFg }
+            });
+            stack.Children.Add(head);
+
+            string scope = item.LoopbackOnly ? "127.0.0.1" : item.BindAddress;
+            string meta = $"{scope} · {item.Detail}";
+            stack.Children.Add(new TextBlock
+            {
+                Text = meta,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 10,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                Margin = new Thickness(0, 2, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            Grid.SetColumn(stack, 0);
+            g.Children.Add(stack);
+
+            var addBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["SecondaryButton"],
+                Padding = new Thickness(9, 4, 9, 4),
+                Content = alreadyAdded ? "Added" : "+ Add",
+                IsEnabled = !alreadyAdded,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var captured = item;
+            addBtn.Click += async (_, _) => await AddDiscoveredPortAsync(captured);
+            Grid.SetColumn(addBtn, 1);
+            g.Children.Add(addBtn);
+
+            rowBox.Child = g;
+            RemotePortScanResultsPanel.Children.Add(rowBox);
+        }
+    }
+
+    private async Task AddDiscoveredPortAsync(DiscoveredRemotePort port)
+    {
+        int localPort = port.Port >= 1024 && SshTunnelService.FindLocalPortConflict(_config.Bridge.Forwards, port.Port) is null
+            ? port.Port
+            : SuggestNextFreePort(Math.Max(1024, port.Port));
+
+        var rule = new PortForwardRule
+        {
+            Name = string.IsNullOrWhiteSpace(port.SuggestedName) ? $"Port {port.Port}" : port.SuggestedName,
+            LocalPort = localPort,
+            RemotePort = port.Port,
+            Enabled = true
+        };
+
+        _config.Bridge.Forwards.Add(rule);
+        SaveConfigSafe();
+        RefreshBridgeUi();
+        RenderRemotePortScanResults();
+
+        if (_tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
+            await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
+
+        ShowBanner(BannerKind.Success, $"Added '{rule.Name}' ({rule.RouteLabel}).");
+    }
+
+    private void SyncHomeBridgeCard(
+        BridgeState aggState,
+        IReadOnlyDictionary<string, TunnelRuntimeState> states,
+        int active,
+        int ready,
+        int busy,
+        int total)
+    {
+        bool anyRunning = active > 0 || busy > 0;
+
+        var (bgKey, borderKey, fgKey, badgeText) = aggState switch
+        {
+            BridgeState.Ready => ("OnlineBgBrush", "OnlineBorderBrush", "OnlineAccentBrush", active == 1 ? "Ready" : $"{active} Active"),
+            BridgeState.TunnelOnly => ("ChipFillBrush", "NavPillActiveBorderBrush", "ChipTextBrush", $"{active} On"),
             BridgeState.Connecting or BridgeState.Reconnecting => ("BootingBgBrush", "BootingBorderBrush", "BootingAccentBrush", "Connecting"),
             BridgeState.Error => ("DangerBgBrush", "DangerBorderBrush", "DangerAccentBrush", "Error"),
             _ => ("OfflineBgBrush", "OfflineBorderBrush", "OfflineAccentBrush", "Off")
@@ -286,31 +873,43 @@ public partial class MainWindow
         HomeBridgeBadge.Background = GetBrush(bgKey);
         HomeBridgeBadgeText.Foreground = GetBrush(fgKey);
         HomeBridgeBadgeText.Text = badgeText;
-        HomeBridgeCard.BorderBrush = isActive ? GetBrush(borderKey) : GetBrush("CardBorderBrush");
+        HomeBridgeCard.BorderBrush = active > 0 ? GetBrush(borderKey) : GetBrush("CardBorderBrush");
 
-        HomeBridgeSubText.Text = state == BridgeState.Ready && !string.IsNullOrWhiteSpace(status?.ModelName)
-            ? $"{routeShort}  •  {status.ModelName}"
-            : routeShort;
+        var activeChips = _config.Bridge.Forwards
+            .Where(f => states.TryGetValue(f.Id, out var st) && st.IsActive)
+            .Select(f =>
+            {
+                var st = states[f.Id];
+                string tag = !string.IsNullOrWhiteSpace(st.EndpointStatus?.ModelName)
+                    ? $":{f.LocalPort} ({f.Name})"
+                    : (f.IsRedirected ? $":{f.LocalPort}⇢:{f.RemotePort}" : $":{f.LocalPort} ({f.Name})");
+                return tag;
+            })
+            .ToList();
 
-        HomeBridgeToggleBtn.Content = isActive ? "Disconnect" : (isBusy ? "Cancel" : "Connect");
-        HomeBridgeToggleBtn.Background = isActive ? GetBrush("DangerBgBrush") : GetBrush("SecondaryBtnFillBrush");
-        HomeBridgeToggleBtn.BorderBrush = isActive ? GetBrush("DangerBorderBrush") : GetBrush("SecondaryBtnBorderBrush");
-        HomeBridgeToggleBtn.Foreground = isActive ? GetBrush("DangerAccentBrush") : GetBrush("TextPrimaryBrush");
+        HomeBridgeSubText.Text = activeChips.Count > 0
+            ? string.Join("  ·  ", activeChips)
+            : $"{_config.Bridge.Forwards.Count(f => f.Enabled)} of {total} port rule(s) armed · 127.0.0.1";
+
+        HomeBridgeToggleBtn.Content = anyRunning ? "All Off" : "Connect All";
+        HomeBridgeToggleBtn.Background = anyRunning ? GetBrush("DangerBgBrush") : GetBrush("SecondaryBtnFillBrush");
+        HomeBridgeToggleBtn.BorderBrush = anyRunning ? GetBrush("DangerBorderBrush") : GetBrush("SecondaryBtnBorderBrush");
+        HomeBridgeToggleBtn.Foreground = anyRunning ? GetBrush("DangerAccentBrush") : GetBrush("TextPrimaryBrush");
     }
 
     private void UpdateBridgeUptimeText()
     {
-        if (_tunnel.ConnectedSince is not DateTime since) return;
-        TimeSpan up = DateTime.Now - since;
+        var states = GetCurrentTunnelStates();
+        int active = states.Values.Count(s => s.IsActive);
+        int ready = states.Values.Count(s => s.State == BridgeState.Ready);
+        DateTime? earliest = states.Values.Where(s => s.ConnectedSince.HasValue).Select(s => s.ConnectedSince!.Value).OrderBy(d => d).FirstOrDefault();
+        if (active == 0 || earliest is null || earliest == default) return;
+
+        TimeSpan up = DateTime.Now - earliest.Value;
         string upStr = up.TotalHours >= 1
             ? $"{(int)up.TotalHours:D2}:{up.Minutes:D2}:{up.Seconds:D2}"
             : $"{up.Minutes:D2}:{up.Seconds:D2}";
-
-        string latencyPart = _tunnel.LastEndpointStatus is { IsHealthy: true } st
-            ? $"  •  {st.LatencyMs} ms"
-            : string.Empty;
-
-        BridgeMetaText.Text = $"Encrypted via OpenSSH  •  Uptime {upStr}{latencyPart}";
+        BridgeMetaText.Text = $"Encrypted OpenSSH  •  {ready}/{active} ready  •  Uptime {upStr}";
     }
 
     private void StartBridgeSpin() => _bridgeSpinStoryboard.Begin(this, isControllable: true);
@@ -321,75 +920,23 @@ public partial class MainWindow
         BridgeSpinTransform.Angle = 0;
     }
 
-    private int GetDisplayLocalPort()
-        => int.TryParse(LocalPortBox.Text, out int p) && p is >= 1 and <= 65535 ? p : _config.Bridge.LocalPort;
-
-    private int GetDisplayRemotePort()
-        => int.TryParse(RemotePortBox.Text, out int p) && p is >= 1 and <= 65535 ? p : _config.Bridge.RemotePort;
-
-    private string GetDisplayBridgeHost()
-        => string.IsNullOrWhiteSpace(BridgeHostBox.Text) ? _config.Profile.EffectiveSshTarget : BridgeHostBox.Text.Trim();
-
-    private string GetBridgeOpenAiUrl() => $"http://127.0.0.1:{GetDisplayLocalPort()}/v1";
-    private string GetBridgeBaseUrl() => $"http://127.0.0.1:{GetDisplayLocalPort()}";
-    private string GetBridgeRouteShort() => $"127.0.0.1:{GetDisplayLocalPort()} → {(string.IsNullOrWhiteSpace(GetDisplayBridgeHost()) ? "host" : GetDisplayBridgeHost())}:{GetDisplayRemotePort()}";
-    private string GetOpenCodeSnippet() => SshTunnelService.BuildOpenCodeSnippet(GetDisplayLocalPort(), _tunnel.LastEndpointStatus?.ModelName);
-
-    private void UpdateBridgeEndpointLabels()
-    {
-        OpenAiUrlText.Text = GetBridgeOpenAiUrl();
-        BaseUrlText.Text = GetBridgeBaseUrl();
-        if (_tunnel.State is BridgeState.Disconnected or BridgeState.Error)
-        {
-            BridgeRouteSummaryText.Text = GetBridgeRouteShort();
-            HomeBridgeSubText.Text = GetBridgeRouteShort();
-        }
-    }
-
     private void PersistBridgeSettings()
     {
         _config.Bridge.SshHost = GetDisplayBridgeHost();
-        _config.Bridge.LocalPort = GetDisplayLocalPort();
-        _config.Bridge.RemotePort = GetDisplayRemotePort();
         _config.Bridge.AutoReconnect = AutoReconnectCheck.IsChecked == true;
         _config.Bridge.AutoConnectOnLaunch = AutoConnectCheck.IsChecked == true;
         SaveConfigSafe();
     }
 
-    private void UpdateSyncPortsVisual()
-    {
-        SyncPortsIcon.Foreground = _config.Bridge.SyncPorts ? GetBrush("ChipTextBrush") : GetBrush("TextMutedBrush");
-        SyncPortsBtn.ToolTip = _config.Bridge.SyncPorts
-            ? "Ports synced (local = remote) — click to map different ports"
-            : "Independent ports — click to sync local & remote ports";
-    }
-
-    private void OnCopyOpenAiUrlClick(object sender, RoutedEventArgs e) => CopyToClipboard(GetBridgeOpenAiUrl(), CopyOpenAiBtn);
-    private void OnCopyBaseUrlClick(object sender, RoutedEventArgs e) => CopyToClipboard(GetBridgeBaseUrl(), CopyBaseUrlBtn);
-    private void OnCopyOpenCodeClick(object sender, RoutedEventArgs e) => CopyToClipboard(GetOpenCodeSnippet(), null, CopyOpenCodeBtnText);
-
-    private void OnOpenBrowserClick(object sender, RoutedEventArgs e)
+    private void OpenUrlInBrowser(string url)
     {
         try
         {
-            Process.Start(new ProcessStartInfo { FileName = GetBridgeBaseUrl() + "/", UseShellExecute = true });
+            Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
         }
         catch (Exception ex)
         {
             ShowBanner(BannerKind.Error, "Failed to open browser", ex.Message);
-        }
-    }
-
-    private void OnPortPresetClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: string tag } && int.TryParse(tag, out int port))
-        {
-            _suppressInputEvents = true;
-            LocalPortBox.Text = port.ToString();
-            RemotePortBox.Text = port.ToString();
-            _suppressInputEvents = false;
-            PersistBridgeSettings();
-            UpdateBridgeEndpointLabels();
         }
     }
 
@@ -398,7 +945,7 @@ public partial class MainWindow
         {
             BridgeHostBox.Text = entry.Alias;
             PersistBridgeSettings();
-            UpdateBridgeEndpointLabels();
+            RefreshBridgeUi();
         });
 
     private void OnNumericPreviewTextInput(object sender, TextCompositionEventArgs e)
@@ -408,47 +955,7 @@ public partial class MainWindow
     {
         if (_suppressInputEvents) return;
         PersistBridgeSettings();
-        UpdateBridgeEndpointLabels();
-    }
-
-    private void OnLocalPortChanged(object sender, TextChangedEventArgs e)
-    {
-        if (_suppressInputEvents) return;
-        if (_config.Bridge.SyncPorts)
-        {
-            _suppressInputEvents = true;
-            RemotePortBox.Text = LocalPortBox.Text;
-            _suppressInputEvents = false;
-        }
-        PersistBridgeSettings();
-        UpdateBridgeEndpointLabels();
-    }
-
-    private void OnRemotePortChanged(object sender, TextChangedEventArgs e)
-    {
-        if (_suppressInputEvents) return;
-        if (_config.Bridge.SyncPorts)
-        {
-            _suppressInputEvents = true;
-            LocalPortBox.Text = RemotePortBox.Text;
-            _suppressInputEvents = false;
-        }
-        PersistBridgeSettings();
-        UpdateBridgeEndpointLabels();
-    }
-
-    private void OnToggleSyncPortsClick(object sender, RoutedEventArgs e)
-    {
-        _config.Bridge.SyncPorts = !_config.Bridge.SyncPorts;
-        if (_config.Bridge.SyncPorts)
-        {
-            _suppressInputEvents = true;
-            LocalPortBox.Text = RemotePortBox.Text;
-            _suppressInputEvents = false;
-        }
-        UpdateSyncPortsVisual();
-        PersistBridgeSettings();
-        UpdateBridgeEndpointLabels();
+        RefreshBridgeUi();
     }
 
     private void OnBridgeOptionChanged(object sender, RoutedEventArgs e)
@@ -609,7 +1116,6 @@ public partial class MainWindow
         p.RemoteDesktopArgs = string.IsNullOrWhiteSpace(SetRdpArgsBox.Text) ? "/v:{HostIp}" : SetRdpArgsBox.Text.Trim();
         p.ConfirmShutdown = ConfirmShutdownCheck.IsChecked == true;
 
-        // Keep Bridge SSH host synced if it was blank or matched the previous profile host
         if ((string.IsNullOrWhiteSpace(_config.Bridge.SshHost) || _config.Bridge.SshHost == prevSshHost) &&
             !string.IsNullOrWhiteSpace(p.EffectiveSshTarget))
         {
@@ -617,7 +1123,7 @@ public partial class MainWindow
             _suppressInputEvents = true;
             BridgeHostBox.Text = _config.Bridge.SshHost;
             _suppressInputEvents = false;
-            UpdateBridgeEndpointLabels();
+            RefreshBridgeUi();
         }
 
         SaveConfigSafe();
@@ -653,7 +1159,6 @@ public partial class MainWindow
 
     private async Task ExecuteAutoDetectMacAsync()
     {
-        // Save any typed SSH target first so Auto-Detect uses the current form inputs
         var probeProfile = new PcProfile
         {
             SshHost = string.IsNullOrWhiteSpace(SetSshHostBox.Text) ? _config.Profile.SshHost : SetSshHostBox.Text.Trim(),
@@ -890,7 +1395,7 @@ public partial class MainWindow
             ApplyProfileToUi();
             RefreshWindowTheme();
             ShowBanner(BannerKind.Success, $"Imported config for '{_config.Profile.DisplayName}'.",
-                $"{_config.WindowsServices.Count} Windows service(s), {_config.ScriptServices.Count} app launcher(s), Bridge port {_config.Bridge.LocalPort}.");
+                $"{_config.WindowsServices.Count} Windows service(s), {_config.ScriptServices.Count} app launcher(s), {_config.Bridge.Forwards.Count} port forward(s).");
             if (!_demoMode) _ = RefreshPowerStatusAsync(quiet: false, alsoRefreshServices: true);
         }
         catch (Exception ex)

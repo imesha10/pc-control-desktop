@@ -345,6 +345,10 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         };
         psi.ArgumentList.Add("-T");
         psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RemoteCommand=none");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RequestTTY=no");
+        psi.ArgumentList.Add("-o");
         psi.ArgumentList.Add("BatchMode=yes");
         psi.ArgumentList.Add("-o");
         psi.ArgumentList.Add("ConnectTimeout=8");

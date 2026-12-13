@@ -38,7 +38,7 @@ public sealed class TrayIconManager : IDisposable
 
         _snapshot = new TraySnapshot(
             displayName, "", PcState.Checking, "Checking…", false,
-            BridgeState.Disconnected, "127.0.0.1:18080", null);
+            BridgeState.Disconnected, "SSH Bridge · Off", "No active tunnels", false);
 
         _notifyIcon = new Forms.NotifyIcon
         {

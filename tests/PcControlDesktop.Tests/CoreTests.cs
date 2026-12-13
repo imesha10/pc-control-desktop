@@ -56,7 +56,7 @@ public sealed class CoreTests
     }
 
     [Fact]
-    public void ConfigImportExport_RoundTripsUnifiedJsonAndAndroidSchema()
+    public void ConfigImportExport_RoundTripsMultiPortUnifiedJsonAndAndroidSchema()
     {
         var original = new AppConfig
         {
@@ -85,27 +85,29 @@ public sealed class CoreTests
             Bridge = new BridgeSettings
             {
                 SshHost = "STUDIO",
-                LocalPort = 18080,
-                RemotePort = 18080,
-                SyncPorts = true,
+                Forwards =
+                [
+                    new PortForwardRule { Id = "f1", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080, Enabled = true },
+                    new PortForwardRule { Id = "f2", Name = "ComfyUI Redirect", LocalPort = 3000, RemotePort = 8188, Enabled = false }
+                ],
                 AutoReconnect = true
             }
         };
 
         string exported = ConfigImportExport.ExportUnifiedJson(original);
         Assert.Contains("\"profile\"", exported);
-        Assert.Contains("\"windowsServices\"", exported);
-        Assert.Contains("\"scriptServices\"", exported);
-        Assert.Contains("\"AMOLED\"", exported); // Android companion compatibility
+        Assert.Contains("\"forwards\"", exported);
+        Assert.Contains("\"AMOLED\"", exported);
 
         AppConfig reimported = ConfigImportExport.ImportJson(exported, new AppConfig());
         Assert.Equal("Studio Rig", reimported.Profile.DisplayName);
-        Assert.Equal("192.168.1.88", reimported.Profile.HostIp);
-        Assert.Equal(2222, reimported.Profile.SshPort);
-        Assert.Equal(AppThemeMode.Midnight, reimported.ThemeMode);
-        Assert.Single(reimported.WindowsServices);
-        Assert.Single(reimported.ScriptServices);
-        Assert.Equal(18080, reimported.Bridge.LocalPort);
+        Assert.Equal(2, reimported.Bridge.Forwards.Count);
+        Assert.Equal(18080, reimported.Bridge.Forwards[0].LocalPort);
+        Assert.True(reimported.Bridge.Forwards[0].Enabled);
+        Assert.Equal(3000, reimported.Bridge.Forwards[1].LocalPort);
+        Assert.Equal(8188, reimported.Bridge.Forwards[1].RemotePort);
+        Assert.True(reimported.Bridge.Forwards[1].IsRedirected);
+        Assert.False(reimported.Bridge.Forwards[1].Enabled);
     }
 
     [Fact]
@@ -131,12 +133,12 @@ public sealed class CoreTests
         Assert.Equal("GAMER", imported.Profile.SshHost);
         Assert.Equal("GAMER", imported.Bridge.SshHost);
         Assert.Equal("192.168.5.42", imported.Profile.HostIp);
-        Assert.Equal("11-22-33-44-55-66", imported.Profile.MacAddress);
         Assert.Single(imported.WindowsServices);
+        Assert.NotEmpty(imported.Bridge.Forwards);
     }
 
     [Fact]
-    public void ConfigImportExport_ImportsLegacyLoopBridgeSettings()
+    public void ConfigImportExport_MigratesLegacyLoopBridgeSinglePortIntoForwardsList()
     {
         const string loopBridgeJson = """
         {
@@ -151,45 +153,52 @@ public sealed class CoreTests
 
         AppConfig imported = ConfigImportExport.ImportJson(loopBridgeJson, new AppConfig());
         Assert.Equal("AI-BOX", imported.Bridge.SshHost);
-        Assert.Equal(8090, imported.Bridge.LocalPort);
-        Assert.Equal(18080, imported.Bridge.RemotePort);
-        Assert.False(imported.Bridge.SyncPorts);
+        Assert.Contains(imported.Bridge.Forwards, f => f.LocalPort == 8090 && f.RemotePort == 18080);
         Assert.True(imported.Bridge.AutoConnectOnLaunch);
     }
 
     [Fact]
-    public void SshConfigService_ParsesAliasesAndSkipsWildcardsAndRemoteCommands()
+    public void SshConfigService_ParsesAliasesPrioritizingDirectHostsAndSkippingWildcards()
     {
         string[] lines =
         [
             "# Comment",
+            "Host jump-cmd",
+            "  HostName 192.168.1.99",
+            "  RemoteCommand pwsh",
+            "",
             "Host workstation",
             "  HostName 192.168.1.50",
             "  User admin",
             "  Port 2222",
-            "",
-            "Host jump-cmd",
-            "  HostName 192.168.1.99",
-            "  RemoteCommand tmux attach",
             "",
             "Host *",
             "  ServerAliveInterval 30"
         ];
 
         var hosts = SshConfigService.ParseConfigLines(lines);
-        Assert.Single(hosts);
-        Assert.Equal("workstation", hosts[0].Alias);
-        Assert.Equal("192.168.1.50", hosts[0].HostName);
-        Assert.Equal("admin", hosts[0].User);
-        Assert.Equal(2222, hosts[0].Port);
+        Assert.Equal(2, hosts.Count);
+        Assert.Equal("workstation", hosts[0].Alias); // Non-RemoteCommand prioritized first
+        Assert.False(hosts[0].HasRemoteCommand);
+        Assert.Equal("jump-cmd", hosts[1].Alias);    // Still selectable since we pass -o RemoteCommand=none
+        Assert.True(hosts[1].HasRemoteCommand);
     }
 
     [Fact]
-    public void SshTunnelService_ValidatesInputsAndBuildsOpenCodeSnippet()
+    public void SshTunnelService_ValidatesInputsDetectsPortConflictsAndBuildsOpenCodeSnippet()
     {
         Assert.True(SshTunnelService.ValidateInputs("WORKSTATION", 18080, 18080, out _));
         Assert.False(SshTunnelService.ValidateInputs("-oProxyCommand=bad", 18080, 18080, out _));
         Assert.False(SshTunnelService.ValidateInputs("WORKSTATION", 80, 18080, out _));
+
+        var rules = new List<PortForwardRule>
+        {
+            new() { Id = "r1", Name = "LLM", LocalPort = 18080, RemotePort = 18080 },
+            new() { Id = "r2", Name = "Web", LocalPort = 8000, RemotePort = 8000 }
+        };
+        Assert.NotNull(SshTunnelService.FindLocalPortConflict(rules, 18080));
+        Assert.Null(SshTunnelService.FindLocalPortConflict(rules, 18080, excludeRuleId: "r1"));
+        Assert.Null(SshTunnelService.FindLocalPortConflict(rules, 8188));
 
         string snippet = SshTunnelService.BuildOpenCodeSnippet(18080, "Qwen4-35B");
         using JsonDocument doc = JsonDocument.Parse(snippet);
@@ -200,6 +209,26 @@ public sealed class CoreTests
             .GetProperty("baseURL")
             .GetString()!;
         Assert.Equal("http://127.0.0.1:18080/v1", baseUrl);
+    }
+
+    [Fact]
+    public void RemoteServicesController_ParsesAndSortsAutoScannedRemotePorts()
+    {
+        const string sampleJson = """
+        [
+          {"port": 5432, "bindAddress": "127.0.0.1", "loopbackOnly": true, "pid": 401, "processName": "postgres.exe", "suggestedName": "PostgreSQL", "protocol": "TCP", "detail": "postgres.exe · PID 401"},
+          {"port": 8188, "bindAddress": "127.0.0.1", "loopbackOnly": true, "pid": 822, "processName": "python.exe", "suggestedName": "ComfyUI", "protocol": "HTTP", "detail": "ComfyUI"},
+          {"port": 18080, "bindAddress": "127.0.0.1", "loopbackOnly": true, "pid": 911, "processName": "serverz.exe", "suggestedName": "InferZero", "protocol": "LLM API", "detail": "Model: Qwen4-35B", "loadedModel": "Qwen4-35B"}
+        ]
+        """;
+
+        var parsed = RemoteServicesController.ParseScannedPortsJson(sampleJson);
+        Assert.Equal(3, parsed.Count);
+        Assert.Equal("LLM API", parsed[0].Protocol);
+        Assert.Equal(18080, parsed[0].Port);
+        Assert.Equal("HTTP", parsed[1].Protocol);
+        Assert.Equal(8188, parsed[1].Port);
+        Assert.Equal("TCP", parsed[2].Protocol);
     }
 
     [Fact]

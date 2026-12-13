@@ -39,8 +39,8 @@
     </td>
     <td width="25%" align="center" valign="top">
       <img src="docs/screen-bridge.png" width="100%" alt="Loopback SSH Port Bridge" /><br />
-      <strong>🌉 SSH Bridge</strong><br />
-      <sub>Strict <code>127.0.0.1</code> OpenSSH port forwarding, live LLM health/slots telemetry, one-click OpenCode config &amp; logs</sub>
+      <strong>🌉 Multi-Port SSH Bridge</strong><br />
+      <sub>Multiple <code>127.0.0.1</code> port forwards &amp; redirects, individual switches + master On/Off, non-hardcoded Auto-Scan &amp; OpenCode config</sub>
     </td>
     <td width="25%" align="center" valign="top">
       <img src="docs/screen-settings.png" width="100%" alt="Settings, Themes and Remote Keys" /><br />
@@ -77,12 +77,12 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🌉 Loopback SSH Port Bridge</h3>
+      <h3>🌉 Multi-Port Loopback SSH Bridge</h3>
       <ul>
-        <li><strong>Strict Loopback-Only Forwarding:</strong> Binds exclusively to <code>127.0.0.1:&lt;localPort&gt;</code> over encrypted OpenSSH (<code>-N -T -o BatchMode=yes</code>), keeping LLMs and web UIs completely off your LAN.</li>
-        <li><strong>Zero Orphaned Processes:</strong> Wraps <code>ssh.exe</code> inside a Windows Kernel Job Object (<code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code>) and verifies PID ownership via <code>iphlpapi.dll</code>.</li>
-        <li><strong>Built for OpenCode &amp; Local LLMs:</strong> One-click copy for <code>/v1</code> OpenAI URLs, base HTTP URLs, ready-to-paste <code>opencode.json</code> provider config, port presets (<code>18080</code>, <code>8090</code>, <code>11434</code>, <code>8000</code>), and live model/slots telemetry.</li>
-        <li><strong>Smart Auto-Reconnect:</strong> Exponential backoff reconnection, automatic <code>~/.ssh/config</code> host discovery, and unified activity log.</li>
+        <li><strong>Multiple Port Forwards &amp; Redirects:</strong> Map any number of local <code>127.0.0.1:&lt;local&gt;</code> ports to remote ports (1:1 or custom redirects like <code>:3000 ⇢ :8188</code>) — each with its own independent toggle switch plus a master <strong>Connect All / Turn All Off</strong> control.</li>
+        <li><strong>Non-Hardcoded Remote Port Auto-Scan:</strong> One-click <strong>Auto-Scan</strong> discovers live non-system TCP, HTTP, and LLM listeners on your remote PC via Windows process metadata &amp; live local header/<code>/props</code> introspection — zero hardcoded app lists!</li>
+        <li><strong>Zero Orphaned Processes:</strong> Wraps every spawned <code>ssh.exe</code> inside a shared Windows Kernel Job Object (<code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code>) with <code>-o RemoteCommand=none</code> and PID-verified <code>iphlpapi.dll</code> binding.</li>
+        <li><strong>Per-Port Telemetry &amp; Quick Actions:</strong> Live model/context/slots detection plus per-card <strong>Copy URL</strong>, <strong>Copy /v1</strong>, <strong>OpenCode</strong> config, and <strong>Browser</strong> buttons.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -168,7 +168,7 @@ dotnet test -c Release
 
 | Layer | Implementation |
 | :--- | :--- |
-| **Transport** | Native Windows OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`) with `-T -o BatchMode=yes` and `ProcessStartInfo.ArgumentList` (no shell injection) |
+| **Transport** | Native Windows OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`) with `-T -o RemoteCommand=none -o RequestTTY=no -o BatchMode=yes` and `ProcessStartInfo.ArgumentList` |
 | **Port Forwarding** | Strictly bound to `127.0.0.1:<local> → 127.0.0.1:<remote>` — zero LAN port exposure |
 | **Process Isolation** | Windows Kernel Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) prevents orphaned `ssh.exe` processes even on crash |
 | **Port Verification** | Queries `iphlpapi.dll::GetExtendedTcpTable` to verify the spawned `ssh.exe` PID owns the loopback listener |
@@ -214,10 +214,10 @@ pc-control-desktop/
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (15 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (16 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
-    ├── Dialogs/                           # ScriptEditorDialog & JsonImportDialog (Mica chrome)
+    ├── Dialogs/                           # PortForwardDialog, ScriptEditorDialog & JsonImportDialog (Mica chrome)
     ├── Interop/                           # DWM Mica/OLED backdrop, Kernel Job Object, TCP PID verifier
     ├── Models/                            # Unified profile, services, script launchers & bridge models
     ├── Services/                          # PowerController, RemoteServicesController, SshTunnelService,

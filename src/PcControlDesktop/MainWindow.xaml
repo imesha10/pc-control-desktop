@@ -471,7 +471,7 @@
                                 </StackPanel>
                                 <TextBlock x:Name="HomeBridgeSubText" Text="127.0.0.1:18080 → host:18080" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
-                            <Button x:Name="HomeBridgeToggleBtn" Grid.Column="2" Content="Connect" Style="{StaticResource SecondaryButton}" Padding="11,6" VerticalAlignment="Center" Click="OnBridgePrimaryActionClick" />
+                            <Button x:Name="HomeBridgeToggleBtn" Grid.Column="2" Content="Connect All" Style="{StaticResource SecondaryButton}" Padding="11,6" VerticalAlignment="Center" Click="OnBridgeMasterActionClick" />
                         </Grid>
                     </Border>
                 </StackPanel>
@@ -602,16 +602,16 @@
                 </StackPanel>
 
                 <!-- ========================================================= -->
-                <!-- PAGE 2: BRIDGE (SSH LOOPBACK PORT FORWARDING)             -->
+                <!-- PAGE 2: BRIDGE (MULTI-PORT SSH LOOPBACK FORWARDING)       -->
                 <!-- ========================================================= -->
                 <StackPanel x:Name="BridgePage" Visibility="Collapsed">
-                    <!-- Bridge Hero Connection Card -->
+                    <!-- Master Bridge Hero Card -->
                     <Border x:Name="BridgeHeroCard"
                             Background="{DynamicResource CardFillBrush}"
                             BorderBrush="{DynamicResource CardBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="14"
-                            Padding="16,14">
+                            Padding="15,14">
                         <StackPanel>
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -621,8 +621,8 @@
                                 </Grid.ColumnDefinitions>
 
                                 <!-- LoopBridge Orbital Emblem -->
-                                <Grid Grid.Column="0" Width="50" Height="50" VerticalAlignment="Center" Margin="0,0,13,0">
-                                    <Ellipse x:Name="BridgeEmblemGlow" Width="50" Height="50" Opacity="0.14">
+                                <Grid Grid.Column="0" Width="48" Height="48" VerticalAlignment="Center" Margin="0,0,12,0">
+                                    <Ellipse x:Name="BridgeEmblemGlow" Width="48" Height="48" Opacity="0.14">
                                         <Ellipse.Fill>
                                             <RadialGradientBrush>
                                                 <GradientStop x:Name="BridgeEmblemGlowStop" Color="#94A3B8" Offset="0" />
@@ -630,184 +630,149 @@
                                             </RadialGradientBrush>
                                         </Ellipse.Fill>
                                     </Ellipse>
-                                    <Border x:Name="BridgeEmblemBadge" Width="42" Height="42" CornerRadius="12" Background="#2464748B" BorderBrush="#8894A3B8" BorderThickness="1.6">
+                                    <Border x:Name="BridgeEmblemBadge" Width="40" Height="40" CornerRadius="11" Background="#2464748B" BorderBrush="#8894A3B8" BorderThickness="1.6">
                                         <Grid>
-                                            <Canvas Width="38" Height="38" RenderTransformOrigin="0.5,0.5">
+                                            <Canvas Width="36" Height="36" RenderTransformOrigin="0.5,0.5">
                                                 <Canvas.RenderTransform>
                                                     <RotateTransform x:Name="BridgeSpinTransform" Angle="0" />
                                                 </Canvas.RenderTransform>
-                                                <Path x:Name="BridgeBrokenRing" Stroke="#94A3B8" StrokeThickness="3.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                                      Data="M 9,23 A 10,10 0 0 1 24,9 M 29,15 A 10,10 0 0 1 14,29" />
-                                                <Ellipse x:Name="BridgeSolidRing" Visibility="Collapsed" Canvas.Left="9" Canvas.Top="9" Width="20" Height="20" Stroke="White" StrokeThickness="3" />
+                                                <Path x:Name="BridgeBrokenRing" Stroke="#94A3B8" StrokeThickness="3.0" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      Data="M 9,22 A 9.5,9.5 0 0 1 23,8.5 M 27.5,14 A 9.5,9.5 0 0 1 13.5,27.5" />
+                                                <Ellipse x:Name="BridgeSolidRing" Visibility="Collapsed" Canvas.Left="8.5" Canvas.Top="8.5" Width="19" Height="19" Stroke="White" StrokeThickness="2.9" />
                                             </Canvas>
-                                            <Line x:Name="BridgeBeam" Visibility="Collapsed" X1="10" Y1="28" X2="28" Y2="10" Stroke="White" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                                            <Path x:Name="BridgeSpark" Visibility="Collapsed" Fill="White" Width="13" Height="13" Stretch="Uniform"
+                                            <Line x:Name="BridgeBeam" Visibility="Collapsed" X1="10" Y1="26" X2="26" Y2="10" Stroke="White" StrokeThickness="2.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                            <Path x:Name="BridgeSpark" Visibility="Collapsed" Fill="White" Width="12" Height="12" Stretch="Uniform"
                                                   Data="M 10,0 Q 11.5,8.5 20,10 Q 11.5,11.5 10,20 Q 8.5,11.5 0,10 Q 8.5,8.5 10,0 Z" />
-                                            <Ellipse x:Name="BridgeStandbyHub" Visibility="Collapsed" Width="8" Height="8" Fill="#0369A1" Stroke="White" StrokeThickness="1.8" />
-                                            <Ellipse x:Name="BridgeCenterDot" Visibility="Collapsed" Width="6" Height="6" Fill="#1C1304" />
-                                            <Path x:Name="BridgeErrorX" Visibility="Collapsed" Width="15" Height="15" Stretch="Uniform" Stroke="White" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                            <Ellipse x:Name="BridgeStandbyHub" Visibility="Collapsed" Width="7.5" Height="7.5" Fill="#0369A1" Stroke="White" StrokeThickness="1.8" />
+                                            <Ellipse x:Name="BridgeCenterDot" Visibility="Collapsed" Width="5.5" Height="5.5" Fill="#1C1304" />
+                                            <Path x:Name="BridgeErrorX" Visibility="Collapsed" Width="14" Height="14" Stretch="Uniform" Stroke="White" StrokeThickness="2.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                                                   Data="M 1,1 L 11,11 M 11,1 L 1,11" />
                                         </Grid>
                                     </Border>
                                 </Grid>
 
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
-                                    <TextBlock x:Name="BridgeHeadlineText" Text="Disconnected" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="BridgeRouteSummaryText" Text="127.0.0.1:18080 → host:18080" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="BridgeMetaText" Text="Encrypted OpenSSH • Ready to connect" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock x:Name="BridgeHeadlineText" Text="Bridge Off" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock x:Name="BridgeRouteSummaryText" Text="127.0.0.1 loopback only • Never exposed on LAN" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock x:Name="BridgeMetaText" Text="Encrypted OpenSSH • Toggle rules below or Connect All" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,1,0,0" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
 
-                                <Button x:Name="BridgePrimaryBtn" Grid.Column="2" Style="{StaticResource PrimaryGradientButton}" Padding="15,8" VerticalAlignment="Center" Click="OnBridgePrimaryActionClick">
-                                    <TextBlock x:Name="BridgePrimaryBtnText" Text="Connect" FontSize="12.5" FontWeight="SemiBold" />
+                                <!-- Master Enable All / Turn All Off Button -->
+                                <Button x:Name="BridgePrimaryBtn" Grid.Column="2" Style="{StaticResource PrimaryGradientButton}" Padding="14,8" VerticalAlignment="Center" Click="OnBridgeMasterActionClick">
+                                    <TextBlock x:Name="BridgePrimaryBtnText" Text="Connect All" FontSize="12" FontWeight="SemiBold" />
                                 </Button>
                             </Grid>
 
-                            <!-- Live Remote LLM / HTTP Telemetry Strip -->
-                            <Border x:Name="BridgeTelemetryBanner" Visibility="Collapsed" Margin="0,12,0,0" Padding="11,8" CornerRadius="9" Background="{DynamicResource SubtleSurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel x:Name="BridgeReadyMetricsPanel" Grid.Column="0" Visibility="Collapsed">
-                                        <TextBlock x:Name="BridgeModelHeadlineText" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource OnlineAccentBrush}" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock x:Name="BridgeModelSpecsText" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
-                                    <TextBlock x:Name="BridgeBannerMessageText" Grid.Column="0" FontSize="11.5" Foreground="{DynamicResource ChipTextBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                    <Button x:Name="BridgeRefreshProbeBtn" Grid.Column="1" Style="{StaticResource SubtleButton}" Padding="6,4" Margin="6,0,0,0" Click="OnBridgeRefreshProbeClick" ToolTip="Re-probe remote service now">
-                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="12" />
-                                    </Button>
-                                </Grid>
-                            </Border>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- Local Loopback Endpoints Card -->
-                    <Border Margin="0,11,0,0" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="14,12">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,9">
-                                <TextBlock Text="LOCAL ENDPOINTS" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
-                                <TextBlock Text="127.0.0.1 only • Never exposed on LAN" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" />
-                            </Grid>
-
-                            <Border Background="{DynamicResource SubtleSurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="9" Padding="11,8" Margin="0,0,0,7">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                        <TextBlock Text="OpenAI / OpenCode API URL" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock x:Name="OpenAiUrlText" Text="http://127.0.0.1:18080/v1" FontFamily="Cascadia Mono, Consolas" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,1,0,0" />
-                                    </StackPanel>
-                                    <Button x:Name="CopyOpenAiBtn" Grid.Column="1" Content="Copy" Style="{StaticResource SecondaryButton}" Padding="11,5" Click="OnCopyOpenAiUrlClick" />
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{DynamicResource SubtleSurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="9" Padding="11,8" Margin="0,0,0,9">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                        <TextBlock Text="Base HTTP / Anthropic / Ollama / Web UI" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock x:Name="BaseUrlText" Text="http://127.0.0.1:18080" FontFamily="Cascadia Mono, Consolas" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,1,0,0" />
-                                    </StackPanel>
-                                    <Button x:Name="CopyBaseUrlBtn" Grid.Column="1" Content="Copy" Style="{StaticResource SecondaryButton}" Padding="11,5" Click="OnCopyBaseUrlClick" />
-                                </Grid>
-                            </Border>
-
+                            <!-- Compact SSH Host + Auto-Scan + Add Port Action Strip -->
+                            <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,12,0,10" />
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="8" />
                                     <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="7" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <Button Grid.Column="0" Style="{StaticResource SecondaryButton}" Padding="10,7" Click="OnCopyOpenCodeClick">
+
+                                <Grid Grid.Column="0">
+                                    <TextBox x:Name="BridgeHostBox" Style="{StaticResource ModernTextBox}" Padding="9,5,28,5" FontSize="12" TextChanged="OnBridgeInputChanged" ToolTip="SSH host alias from ~/.ssh/config" />
+                                    <Button x:Name="BridgeHostPickerBtn" Style="{StaticResource SubtleButton}" Width="24" Height="24" Padding="0" HorizontalAlignment="Right" Margin="0,0,3,0" Click="OnBridgeHostPickerClick" ToolTip="Pick host from ~/.ssh/config">
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE70D;" FontSize="9.5" />
+                                    </Button>
+                                    <Popup x:Name="BridgeHostPopup" PlacementTarget="{Binding ElementName=BridgeHostBox}" Placement="Bottom" StaysOpen="False" AllowsTransparency="True">
+                                        <Border Background="{DynamicResource MenuBackgroundBrush}" BorderBrush="{DynamicResource MenuBorderBrush}" BorderThickness="1" CornerRadius="9" Padding="4" MinWidth="185" Margin="0,4,0,0">
+                                            <StackPanel x:Name="BridgeHostPickerItems" />
+                                        </Border>
+                                    </Popup>
+                                </Grid>
+
+                                <Button x:Name="ScanRemotePortsBtn" Grid.Column="2" Style="{StaticResource ChipButton}" BorderBrush="{DynamicResource NavPillActiveBorderBrush}" BorderThickness="1" Padding="10,7" Click="OnScanRemotePortsClick" ToolTip="Auto-scan non-system listening ports on your remote PC over SSH">
                                     <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="{}{ }" FontFamily="Cascadia Mono, Consolas" FontWeight="Bold" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,6,0" />
-                                        <TextBlock x:Name="CopyOpenCodeBtnText" Text="Copy OpenCode Config" />
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE721;" FontSize="12" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="ScanRemotePortsBtnText" Text="Auto-Scan" FontSize="11.5" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
-                                <Button x:Name="OpenBrowserBtn" Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="12,7" Click="OnOpenBrowserClick">
+
+                                <Button x:Name="AddPortForwardBtn" Grid.Column="4" Style="{StaticResource SecondaryButton}" Padding="10,7" Click="OnAddPortForwardClick" ToolTip="Add a custom local → remote port forward or redirect">
                                     <StackPanel Orientation="Horizontal">
-                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8A7;" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                        <TextBlock Text="Open Browser" VerticalAlignment="Center" />
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE710;" FontSize="11.5" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="Add Port" FontSize="11.5" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
                             </Grid>
                         </StackPanel>
                     </Border>
 
-                    <!-- Tunnel Settings Card -->
-                    <Border Margin="0,11,0,0" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="14,12">
+                    <!-- Collapsible Non-Hardcoded Auto-Scan Results Panel -->
+                    <Border x:Name="RemotePortScanPanel"
+                            Visibility="Collapsed"
+                            Margin="0,10,0,0"
+                            Background="{DynamicResource CardFillBrush}"
+                            BorderBrush="{DynamicResource NavPillActiveBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="13,11">
                         <StackPanel>
-                            <Grid Margin="0,0,0,10">
-                                <TextBlock Text="TUNNEL SETTINGS" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="RemotePortScanTitle" Text="Auto-Scanned Remote Ports" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                </StackPanel>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                    <Button x:Name="Preset18080Btn" Content="18080" Style="{StaticResource ChipButton}" Margin="0,0,5,0" Click="OnPortPresetClick" Tag="18080" ToolTip="InferZero default port" />
-                                    <Button x:Name="Preset8090Btn" Content="8090" Style="{StaticResource ChipButton}" Margin="0,0,5,0" Click="OnPortPresetClick" Tag="8090" ToolTip="llama.cpp / dev server port" />
-                                    <Button x:Name="Preset11434Btn" Content="11434" Style="{StaticResource ChipButton}" Margin="0,0,5,0" Click="OnPortPresetClick" Tag="11434" ToolTip="Ollama port" />
-                                    <Button x:Name="Preset8000Btn" Content="8000" Style="{StaticResource ChipButton}" Click="OnPortPresetClick" Tag="8000" ToolTip="SillyTavern port" />
+                                    <Button Content="Rescan" Style="{StaticResource SubtleButton}" Padding="7,3" Click="OnRescanRemotePortsClick" />
+                                    <Button Style="{StaticResource SubtleButton}" Padding="6,3" Click="OnHidePortScanClick" ToolTip="Close scanner">
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE711;" FontSize="10" />
+                                    </Button>
                                 </StackPanel>
                             </Grid>
 
-                            <Grid Margin="0,0,0,12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="1.35*" />
-                                    <ColumnDefinition Width="8" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="26" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="SSH Host Alias" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4" />
-                                    <Grid>
-                                        <TextBox x:Name="BridgeHostBox" Style="{StaticResource ModernTextBox}" Padding="9,6,28,6" TextChanged="OnBridgeInputChanged" />
-                                        <Button x:Name="BridgeHostPickerBtn" Style="{StaticResource SubtleButton}" Width="24" Height="24" Padding="0" HorizontalAlignment="Right" Margin="0,0,3,0" Click="OnBridgeHostPickerClick" ToolTip="Pick host from ~/.ssh/config">
-                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE70D;" FontSize="9.5" />
-                                        </Button>
-                                        <Popup x:Name="BridgeHostPopup" PlacementTarget="{Binding ElementName=BridgeHostBox}" Placement="Bottom" StaysOpen="False" AllowsTransparency="True">
-                                            <Border Background="{DynamicResource MenuBackgroundBrush}" BorderBrush="{DynamicResource MenuBorderBrush}" BorderThickness="1" CornerRadius="9" Padding="4" MinWidth="180" Margin="0,4,0,0">
-                                                <StackPanel x:Name="BridgeHostPickerItems" />
-                                            </Border>
-                                        </Popup>
-                                    </Grid>
-                                </StackPanel>
-
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="Local Port" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4" />
-                                    <TextBox x:Name="LocalPortBox" Style="{StaticResource ModernTextBox}" FontFamily="Cascadia Mono, Consolas" PreviewTextInput="OnNumericPreviewTextInput" TextChanged="OnLocalPortChanged" />
-                                </StackPanel>
-
-                                <Button x:Name="SyncPortsBtn" Grid.Column="3" Style="{StaticResource SubtleButton}" Padding="0" Width="22" Height="22" VerticalAlignment="Bottom" Margin="0,0,0,5" Click="OnToggleSyncPortsClick" ToolTip="Sync local &amp; remote ports">
-                                    <TextBlock x:Name="SyncPortsIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE71B;" FontSize="12" Foreground="{DynamicResource ChipTextBrush}" />
-                                </Button>
-
-                                <StackPanel Grid.Column="4">
-                                    <TextBlock Text="Remote Port" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4" />
-                                    <TextBox x:Name="RemotePortBox" Style="{StaticResource ModernTextBox}" FontFamily="Cascadia Mono, Consolas" PreviewTextInput="OnNumericPreviewTextInput" TextChanged="OnRemotePortChanged" />
-                                </StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <TextBlock Text="Detects live non-OS TCP / HTTP / LLM listeners — zero hardcoded apps" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                <CheckBox x:Name="IncludeHighPortsCheck"
+                                          Content="49152+"
+                                          Foreground="{DynamicResource TextSecondaryBrush}"
+                                          FontSize="10.5"
+                                          HorizontalAlignment="Right"
+                                          VerticalAlignment="Center"
+                                          ToolTip="Also include high ephemeral-range ports (49152-65535)"
+                                          Checked="OnRescanRemotePortsClick"
+                                          Unchecked="OnRescanRemotePortsClick" />
                             </Grid>
 
-                            <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,10" />
+                            <StackPanel x:Name="RemotePortScanResultsPanel" />
+                        </StackPanel>
+                    </Border>
 
+                    <!-- Port Forwards Section Header -->
+                    <Grid Margin="2,12,2,6">
+                        <TextBlock x:Name="PortForwardsHeaderText" Text="PORT FORWARDS (1)" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                        <Button Style="{StaticResource SubtleButton}" Padding="6,2" HorizontalAlignment="Right" Click="OnBridgeRefreshAllProbesClick" ToolTip="Re-probe health on all active tunnels">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,4,0" VerticalAlignment="Center" />
+                                <TextBlock Text="Probe Active" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+
+                    <!-- Dynamic Per-Port Forward Cards -->
+                    <StackPanel x:Name="PortForwardsListPanel" />
+
+                    <!-- Global Bridge Behavior Options -->
+                    <Border Margin="0,4,0,0" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="13,11">
+                        <StackPanel>
                             <Grid Margin="0,0,0,9">
-                                <TextBlock Text="Auto-reconnect if SSH connection drops" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="Auto-reconnect if an SSH tunnel drops" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <CheckBox x:Name="AutoReconnectCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnBridgeOptionChanged" Unchecked="OnBridgeOptionChanged" />
                             </Grid>
 
                             <Grid>
-                                <TextBlock Text="Connect tunnel automatically on launch" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="Connect enabled tunnels automatically on launch" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <CheckBox x:Name="AutoConnectCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnBridgeOptionChanged" Unchecked="OnBridgeOptionChanged" />
                             </Grid>
                         </StackPanel>
                     </Border>
 
                     <!-- Collapsible Unified Activity Log -->
-                    <Border Margin="0,11,0,0" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="13,10">
+                    <Border Margin="0,10,0,0" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="13,10">
                         <StackPanel>
                             <Grid Cursor="Hand" MouseLeftButtonUp="OnToggleLogDrawerClick">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
