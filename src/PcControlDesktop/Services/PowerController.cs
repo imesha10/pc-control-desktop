@@ -286,15 +286,34 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         }
     }
 
+    private const string StdinBase64LoaderScript =
+        "$b=[Console]::In.ReadLine(); if($b){ Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b.Trim()))) }";
+
+    internal static (string RemoteCommand, string? StdInLine) BuildRemotePowerShellInvocation(string psScript)
+    {
+        string utf16B64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
+
+        // Windows OpenSSH Server (cmd.exe) caps command lines at 8,191 characters.
+        // For short scripts use direct -EncodedCommand; for longer scripts use a tiny
+        // ~393-char stdin Base64 loader so command length is never exceeded.
+        if (utf16B64.Length <= 5000)
+        {
+            return ($"powershell -NoProfile -NonInteractive -EncodedCommand {utf16B64}", null);
+        }
+
+        string loaderB64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(StdinBase64LoaderScript));
+        string payloadUtf8B64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(psScript));
+        return ($"powershell -NoProfile -NonInteractive -EncodedCommand {loaderB64}", payloadUtf8B64);
+    }
+
     internal static Task<(bool Success, string StdOut, string Error)> RunRemotePowerShellAsync(
         PcProfile profile,
         string psScript,
         int timeoutSeconds,
         CancellationToken ct)
     {
-        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-        string remoteCommand = $"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}";
-        return RunSshRawAsync(profile, remoteCommand, timeoutSeconds, ct);
+        var (remoteCommand, stdInLine) = BuildRemotePowerShellInvocation(psScript);
+        return RunSshRawAsync(profile, remoteCommand, timeoutSeconds, ct, stdInLine);
     }
 
     internal static async Task<CommandResult> RunRemotePowerShellOutcomeAsync(
@@ -325,7 +344,8 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         PcProfile profile,
         string remoteCommand,
         int timeoutSeconds,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? stdInLine = null)
     {
         string target = profile.EffectiveSshTarget;
         if (string.IsNullOrWhiteSpace(target))
@@ -340,6 +360,7 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             FileName = sshExe,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = stdInLine is not null,
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
@@ -373,6 +394,23 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
 
             Task<string> stdOutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             Task<string> stdErrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+            if (stdInLine is not null)
+            {
+                try
+                {
+                    await proc.StandardInput.WriteLineAsync(stdInLine.AsMemory(), timeoutCts.Token);
+                    await proc.StandardInput.FlushAsync(timeoutCts.Token);
+                }
+                catch
+                {
+                    // Remote process may have closed early; capture real error from stdout/stderr below
+                }
+                finally
+                {
+                    try { proc.StandardInput.Close(); } catch { }
+                }
+            }
 
             await proc.WaitForExitAsync(timeoutCts.Token);
 

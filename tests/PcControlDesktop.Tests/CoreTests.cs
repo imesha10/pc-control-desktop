@@ -212,6 +212,21 @@ public sealed class CoreTests
     }
 
     [Fact]
+    public void PowerController_UsesDirectEncodedCommandForShortScriptsAndStdinLoaderForLongScripts()
+    {
+        var (shortCmd, shortStdin) = PowerController.BuildRemotePowerShellInvocation("Write-Output 'ok'");
+        Assert.Null(shortStdin);
+        Assert.Contains("-EncodedCommand", shortCmd);
+        Assert.True(shortCmd.Length < 400);
+
+        string longScript = "# " + new string('x', 4000) + "\nWrite-Output 'ok'";
+        var (longCmd, longStdin) = PowerController.BuildRemotePowerShellInvocation(longScript);
+        Assert.NotNull(longStdin);
+        Assert.True(longCmd.Length < 500, $"Expected compact loader command < 500 chars, got {longCmd.Length}");
+        Assert.Equal(longScript, System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(longStdin!)));
+    }
+
+    [Fact]
     public void RemoteServicesController_ParsesAndSortsAutoScannedRemotePorts()
     {
         const string sampleJson = """

@@ -726,16 +726,19 @@
                             </Grid>
 
                             <Grid Margin="0,0,0,8">
-                                <TextBlock Text="Detects live non-OS TCP / HTTP / LLM listeners — zero hardcoded apps" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
-                                <CheckBox x:Name="IncludeHighPortsCheck"
-                                          Content="49152+"
-                                          Foreground="{DynamicResource TextSecondaryBrush}"
-                                          FontSize="10.5"
-                                          HorizontalAlignment="Right"
-                                          VerticalAlignment="Center"
-                                          ToolTip="Also include high ephemeral-range ports (49152-65535)"
-                                          Checked="OnRescanRemotePortsClick"
-                                          Unchecked="OnRescanRemotePortsClick" />
+                                <TextBlock Text="Live non-OS TCP / HTTP / LLM listeners — zero hardcoded apps" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <TextBlock Text="49152+" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip="Also include high ephemeral-range ports (49152-65535)" />
+                                    <CheckBox x:Name="IncludeHighPortsCheck"
+                                              Style="{StaticResource ToggleSwitchStyle}"
+                                              ToolTip="Also include high ephemeral-range ports (49152-65535)"
+                                              Checked="OnRescanRemotePortsClick"
+                                              Unchecked="OnRescanRemotePortsClick">
+                                        <CheckBox.LayoutTransform>
+                                            <ScaleTransform ScaleX="0.78" ScaleY="0.78" />
+                                        </CheckBox.LayoutTransform>
+                                    </CheckBox>
+                                </StackPanel>
                             </Grid>
 
                             <StackPanel x:Name="RemotePortScanResultsPanel" />
