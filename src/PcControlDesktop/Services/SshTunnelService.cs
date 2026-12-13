@@ -66,8 +66,9 @@ public sealed partial class SshTunnelService : IDisposable
             .FirstOrDefault(s => s.State is BridgeState.Ready or BridgeState.TunnelOnly)
             ?.ToRuntimeState();
 
-    public static string BuildOpenCodeSnippet(int localPort, string? detectedModelName)
+    public static string BuildOpenCodeSnippet(int localPort, string? detectedModelName, bool useHttps = false)
     {
+        string scheme = useHttps ? "https" : "http";
         string modelId = !string.IsNullOrWhiteSpace(detectedModelName) ? detectedModelName : "local-model";
         var snippet = new Dictionary<string, object>
         {
@@ -80,7 +81,7 @@ public sealed partial class SshTunnelService : IDisposable
                     ["name"] = "Local LLM (PC Control SSH Bridge)",
                     ["options"] = new Dictionary<string, object>
                     {
-                        ["baseURL"] = $"http://127.0.0.1:{localPort}/v1",
+                        ["baseURL"] = $"{scheme}://127.0.0.1:{localPort}/v1",
                         ["apiKey"] = "local"
                     },
                     ["models"] = new Dictionary<string, object>
@@ -140,7 +141,7 @@ public sealed partial class SshTunnelService : IDisposable
         if (_disposed) return;
 
         TunnelSlot slot = _slots.GetOrAdd(rule.Id, id => new TunnelSlot(id, this));
-        await slot.StartAsync(sshHost.Trim(), rule.LocalPort, rule.RemotePort, rule.Name, autoReconnect);
+        await slot.StartAsync(sshHost.Trim(), rule.LocalPort, rule.RemotePort, rule.Name, rule.UseHttps, autoReconnect);
     }
 
     public async Task DisconnectRuleAsync(string ruleId, string? reason = null)
@@ -237,6 +238,7 @@ public sealed partial class SshTunnelService : IDisposable
         public string RuleName { get; private set; } = string.Empty;
         public int LocalPort { get; private set; }
         public int RemotePort { get; private set; }
+        public bool PreferHttps { get; private set; }
         public BridgeState State { get; private set; } = BridgeState.Disconnected;
         public string StatusDetail { get; private set; } = "Disconnected";
         public DateTime? ConnectedSince { get; private set; }
@@ -248,7 +250,7 @@ public sealed partial class SshTunnelService : IDisposable
         public TunnelRuntimeState ToRuntimeState() => new(
             RuleId, Host, LocalPort, RemotePort, State, StatusDetail, ConnectedSince, LastEndpointStatus, LastError);
 
-        public async Task StartAsync(string sshHost, int localPort, int remotePort, string ruleName, bool autoReconnect)
+        public async Task StartAsync(string sshHost, int localPort, int remotePort, string ruleName, bool preferHttps, bool autoReconnect)
         {
             await _gate.WaitAsync();
             try
@@ -259,6 +261,7 @@ public sealed partial class SshTunnelService : IDisposable
                 LocalPort = localPort;
                 RemotePort = remotePort;
                 RuleName = ruleName;
+                PreferHttps = preferHttps;
                 _autoReconnect = autoReconnect;
                 LastError = null;
 
@@ -301,7 +304,7 @@ public sealed partial class SshTunnelService : IDisposable
             CancellationToken ct = _sessionCts?.Token ?? CancellationToken.None;
             try
             {
-                EndpointStatus status = await owner._monitor.ProbeAsync(LocalPort, ct);
+                EndpointStatus status = await owner._monitor.ProbeAsync(LocalPort, ct, PreferHttps);
                 ApplyProbeResult(status);
             }
             catch (OperationCanceledException) { }
@@ -446,7 +449,7 @@ public sealed partial class SshTunnelService : IDisposable
                     bool loggedReady = false;
                     while (!ct.IsCancellationRequested && !proc.HasExited)
                     {
-                        EndpointStatus status = await owner._monitor.ProbeAsync(LocalPort, ct);
+                        EndpointStatus status = await owner._monitor.ProbeAsync(LocalPort, ct, PreferHttps);
                         if (proc.HasExited || ct.IsCancellationRequested) break;
 
                         if (status.IsHealthy && !loggedReady)

@@ -31,6 +31,7 @@ public partial class PortForwardDialog : Window
         NameBox.Text = initial.Name;
         LocalPortBox.Text = initial.LocalPort.ToString();
         RemotePortBox.Text = initial.RemotePort.ToString();
+        UseHttpsCheck.IsChecked = initial.UseHttps;
         EnabledCheck.IsChecked = initial.Enabled;
         _suppress = false;
 
@@ -118,13 +119,20 @@ public partial class PortForwardDialog : Window
             : "Redirected (independent local & remote ports) — click to sync";
     }
 
+    private void OnSchemeChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppress) return;
+        UpdateRoutePreview();
+    }
+
     private void UpdateRoutePreview()
     {
+        string scheme = UseHttpsCheck.IsChecked == true ? "https" : "http";
         string lp = string.IsNullOrWhiteSpace(LocalPortBox.Text) ? "?" : LocalPortBox.Text.Trim();
         string rp = string.IsNullOrWhiteSpace(RemotePortBox.Text) ? "?" : RemotePortBox.Text.Trim();
         RoutePreviewText.Text = lp == rp
-            ? $"http://127.0.0.1:{lp}  →  remote 127.0.0.1:{rp}"
-            : $"http://127.0.0.1:{lp}  ⇢  redirected to remote 127.0.0.1:{rp}";
+            ? $"{scheme}://127.0.0.1:{lp}  →  remote 127.0.0.1:{rp}"
+            : $"{scheme}://127.0.0.1:{lp}  ⇢  redirected to remote 127.0.0.1:{rp}";
     }
 
     private void OnCancelClick(object sender, RoutedEventArgs e)
@@ -163,6 +171,7 @@ public partial class PortForwardDialog : Window
             Name = name,
             LocalPort = localPort,
             RemotePort = remotePort,
+            UseHttps = UseHttpsCheck.IsChecked == true,
             Enabled = EnabledCheck.IsChecked == true
         };
 

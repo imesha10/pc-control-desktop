@@ -69,18 +69,22 @@ public partial class MainWindow
     {
         var primary = GetPrimaryTunnelRule();
         int port = primary?.LocalPort ?? 18080;
-        return $"http://127.0.0.1:{port}/v1";
+        bool useHttps = primary is not null && IsRuleEffectiveHttps(primary, GetCurrentTunnelStates().GetValueOrDefault(primary.Id));
+        return $"{(useHttps ? "https" : "http")}://127.0.0.1:{port}/v1";
     }
 
     private string GetPrimaryOpenCodeSnippet()
     {
         var primary = GetPrimaryTunnelRule();
         int port = primary?.LocalPort ?? 18080;
-        string? model = primary is not null && GetCurrentTunnelStates().TryGetValue(primary.Id, out var st)
-            ? st.EndpointStatus?.ModelName
-            : null;
-        return SshTunnelService.BuildOpenCodeSnippet(port, model);
+        TunnelRuntimeState? st = primary is not null ? GetCurrentTunnelStates().GetValueOrDefault(primary.Id) : null;
+        string? model = st?.EndpointStatus?.ModelName;
+        bool useHttps = primary is not null && IsRuleEffectiveHttps(primary, st);
+        return SshTunnelService.BuildOpenCodeSnippet(port, model, useHttps);
     }
+
+    private static bool IsRuleEffectiveHttps(PortForwardRule rule, TunnelRuntimeState? runtime)
+        => rule.UseHttps || runtime?.EndpointStatus?.UseHttps == true;
 
     private PortForwardRule? GetPrimaryTunnelRule()
     {
@@ -290,15 +294,323 @@ public partial class MainWindow
         {
             PortForwardsListPanel.Children.Add(CreateEmptyCard(
                 "No port forwards configured.",
-                "Click Auto-Scan to discover live services on your remote PC (InferZero, SillyTavern, ComfyUI, web UIs), or click + Add Port to map any port."));
+                "Click Auto-Scan to discover live services on your remote PC (InferZero, Sunshine, SillyTavern, ComfyUI, web UIs), or click + Add Port to map any port."));
             return;
         }
 
-        foreach (var rule in _config.Bridge.Forwards)
+        var groups = BridgeSettings.GroupForwardsByAppName(_config.Bridge.Forwards);
+        foreach (var group in groups)
         {
-            states.TryGetValue(rule.Id, out var runtime);
-            PortForwardsListPanel.Children.Add(BuildPortForwardCard(rule, runtime));
+            if (group.IsMultiPort)
+            {
+                PortForwardsListPanel.Children.Add(BuildGroupedPortForwardCard(group, states));
+            }
+            else
+            {
+                var rule = group.Rules[0];
+                states.TryGetValue(rule.Id, out var runtime);
+                PortForwardsListPanel.Children.Add(BuildPortForwardCard(rule, runtime));
+            }
         }
+    }
+
+    private Border BuildGroupedPortForwardCard(PortForwardGroup group, IReadOnlyDictionary<string, TunnelRuntimeState> states)
+    {
+        bool anyGlobalRunning = states.Values.Any(s => s.IsActive || s.IsBusy);
+        int activeCount = group.Rules.Count(r => states.TryGetValue(r.Id, out var st) && st.IsActive);
+        int readyCount = group.Rules.Count(r => states.TryGetValue(r.Id, out var st) && st.State == BridgeState.Ready);
+        int busyCount = group.Rules.Count(r => states.TryGetValue(r.Id, out var st) && st.IsBusy);
+        int errorCount = group.Rules.Count(r => states.TryGetValue(r.Id, out var st) && st.State == BridgeState.Error);
+        int enabledCount = group.Rules.Count(r => r.Enabled);
+        bool isCollapsed = _collapsedForwardGroups.Contains(group.GroupName);
+
+        BridgeState groupState = readyCount > 0 ? BridgeState.Ready
+            : (activeCount > 0 ? BridgeState.TunnelOnly
+            : (busyCount > 0 ? BridgeState.Connecting
+            : (errorCount > 0 ? BridgeState.Error : BridgeState.Disconnected)));
+
+        bool groupToggleChecked = anyGlobalRunning
+            ? (activeCount > 0 || busyCount > 0)
+            : enabledCount > 0;
+
+        var (summaryBg, summaryFg, summaryText) = groupState switch
+        {
+            BridgeState.Ready => (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"), $"{activeCount}/{group.Rules.Count} active"),
+            BridgeState.TunnelOnly => (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush"), $"{activeCount}/{group.Rules.Count} active"),
+            BridgeState.Connecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Connecting…"),
+            BridgeState.Error => (GetBrush("DangerBgBrush"), GetBrush("DangerAccentBrush"), $"{errorCount} error"),
+            _ => enabledCount > 0
+                ? (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), $"{group.Rules.Count} ports")
+                : (GetBrush("OfflineBgBrush"), GetBrush("TextMutedBrush"), $"{group.Rules.Count} ports · Off")
+        };
+
+        var outer = new Border
+        {
+            Background = GetBrush("CardFillBrush"),
+            BorderBrush = groupState switch
+            {
+                BridgeState.Ready => GetBrush("OnlineBorderBrush"),
+                BridgeState.TunnelOnly => GetBrush("NavPillActiveBorderBrush"),
+                BridgeState.Error => GetBrush("DangerBorderBrush"),
+                _ => GetBrush("CardBorderBrush")
+            },
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(13, 10, 13, 10),
+            Margin = new Thickness(0, 0, 0, 9)
+        };
+
+        var root = new StackPanel();
+
+        // Group Header: Chevron + App Name + Count Pill | Group Master Toggle
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var headerLeft = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+            Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = isCollapsed ? "Click to expand ports in this group" : "Click to collapse ports in this group"
+        };
+        string capturedGroupKey = group.GroupName;
+        headerLeft.MouseLeftButtonUp += (_, _) =>
+        {
+            if (!_collapsedForwardGroups.Add(capturedGroupKey))
+                _collapsedForwardGroups.Remove(capturedGroupKey);
+            RefreshBridgeUi();
+        };
+
+        var chevron = new TextBlock
+        {
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            Text = "\uE76C",
+            FontSize = 10,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 7, 0),
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new RotateTransform(isCollapsed ? 0 : 90)
+        };
+        headerLeft.Children.Add(chevron);
+
+        headerLeft.Children.Add(new TextBlock
+        {
+            Text = group.GroupName,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("TextPrimaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+
+        headerLeft.Children.Add(CreateStatusPill(summaryBg, summaryFg, summaryText, marginLeft: 8));
+        Grid.SetColumn(headerLeft, 0);
+        headerGrid.Children.Add(headerLeft);
+
+        var groupToggle = new CheckBox
+        {
+            Style = (Style)Application.Current.Resources["ToggleSwitchStyle"],
+            IsChecked = groupToggleChecked,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = groupToggleChecked
+                ? $"Turn off all {group.Rules.Count} ports for {group.GroupName}"
+                : $"Enable & connect all {group.Rules.Count} ports for {group.GroupName}"
+        };
+        var capturedGroupRules = group.Rules.ToList();
+        groupToggle.Click += async (_, _) =>
+        {
+            if (_demoMode) return;
+            bool wantOn = groupToggle.IsChecked == true;
+            await SetGroupForwardsEnabledAsync(capturedGroupRules, wantOn);
+        };
+        Grid.SetColumn(groupToggle, 1);
+        headerGrid.Children.Add(groupToggle);
+
+        root.Children.Add(headerGrid);
+
+        if (isCollapsed)
+        {
+            // Compact summary line of ports when collapsed
+            string portsList = string.Join("  ·  ", group.Rules.Select(r =>
+            {
+                bool https = IsRuleEffectiveHttps(r, states.GetValueOrDefault(r.Id));
+                string portTag = r.IsRedirected ? $":{r.LocalPort}⇢:{r.RemotePort}" : $":{r.LocalPort}";
+                return https ? $"{portTag} (HTTPS)" : portTag;
+            }));
+            root.Children.Add(new TextBlock
+            {
+                Text = portsList,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 10.5,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                Margin = new Thickness(17, 4, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            outer.Child = root;
+            return outer;
+        }
+
+        // Expanded Nested Port Sub-Rows
+        root.Children.Add(new Border
+        {
+            Height = 1,
+            Background = GetBrush("DividerBrush"),
+            Margin = new Thickness(0, 9, 0, 8)
+        });
+
+        for (int i = 0; i < group.Rules.Count; i++)
+        {
+            var rule = group.Rules[i];
+            states.TryGetValue(rule.Id, out var runtime);
+            bool isLast = i == group.Rules.Count - 1;
+            root.Children.Add(BuildGroupedPortSubRow(rule, runtime, anyGlobalRunning, isLast));
+        }
+
+        outer.Child = root;
+        return outer;
+    }
+
+    private Border BuildGroupedPortSubRow(PortForwardRule rule, TunnelRuntimeState? runtime, bool anyGlobalRunning, bool isLast)
+    {
+        BridgeState state = runtime?.State ?? BridgeState.Disconnected;
+        bool isActive = state is BridgeState.TunnelOnly or BridgeState.Ready;
+        bool isBusy = state is BridgeState.Connecting or BridgeState.Reconnecting;
+        bool toggleChecked = anyGlobalRunning ? (isActive || isBusy) : rule.Enabled;
+        bool effectiveHttps = IsRuleEffectiveHttps(rule, runtime);
+
+        var (pillBg, pillFg, pillText) = GetForwardStatusPill(rule, runtime, state);
+
+        var subCard = new Border
+        {
+            Background = GetBrush("SubtleSurfaceBrush"),
+            BorderBrush = state switch
+            {
+                BridgeState.Ready => GetBrush("OnlineBorderBrush"),
+                BridgeState.TunnelOnly => GetBrush("NavPillActiveBorderBrush"),
+                BridgeState.Error => GetBrush("DangerBorderBrush"),
+                _ => GetBrush("DividerBrush")
+            },
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 6)
+        };
+
+        var stack = new StackPanel();
+
+        // Line 1: Port Route + HTTPS/Redirect/Status Badges | Edit, Delete, Individual Toggle
+        var top = new Grid();
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var leftInfo = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+        leftInfo.Children.Add(new TextBlock
+        {
+            Text = rule.IsRedirected ? $":{rule.LocalPort} ⇢ remote:{rule.RemotePort}" : $":{rule.LocalPort} → :{rule.RemotePort}",
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("TextPrimaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        if (effectiveHttps)
+            leftInfo.Children.Add(CreateHttpsBadge(marginLeft: 6));
+
+        if (rule.IsRedirected)
+            leftInfo.Children.Add(CreateRedirectBadge(marginLeft: 5));
+
+        leftInfo.Children.Add(CreateStatusPill(pillBg, pillFg, pillText, marginLeft: 6));
+        Grid.SetColumn(leftInfo, 0);
+        top.Children.Add(leftInfo);
+
+        var editBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(5, 4, 5, 4),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Edit port mapping, HTTPS & redirect",
+            Content = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Text = "\uE70F", FontSize = 11 }
+        };
+        editBtn.Click += async (_, _) => await EditPortForwardAsync(rule);
+        Grid.SetColumn(editBtn, 1);
+        top.Children.Add(editBtn);
+
+        var delBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["DangerSubtleButton"],
+            Padding = new Thickness(5, 4, 5, 4),
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Remove this port from group",
+            Content = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Text = "\uE74D", FontSize = 11 }
+        };
+        delBtn.Click += async (_, _) => await DeletePortForwardAsync(rule);
+        Grid.SetColumn(delBtn, 2);
+        top.Children.Add(delBtn);
+
+        var toggle = new CheckBox
+        {
+            Style = (Style)Application.Current.Resources["ToggleSwitchStyle"],
+            IsChecked = toggleChecked,
+            VerticalAlignment = VerticalAlignment.Center,
+            LayoutTransform = new ScaleTransform(0.86, 0.86),
+            ToolTip = toggleChecked ? "Disable & disconnect this port" : "Enable & connect this port"
+        };
+        var capturedRule = rule;
+        toggle.Click += async (_, _) =>
+        {
+            if (_demoMode) return;
+            bool wantOn = toggle.IsChecked == true;
+            await SetIndividualForwardEnabledAsync(capturedRule, wantOn);
+        };
+        Grid.SetColumn(toggle, 3);
+        top.Children.Add(toggle);
+
+        stack.Children.Add(top);
+
+        // Optional Telemetry or Error Strip
+        AppendTelemetryOrErrorStrip(stack, state, runtime, compact: true);
+
+        // Compact Actions Row (Copy URL + Browser; plus Copy /v1 & OpenCode if LLM endpoint)
+        string baseUrl = rule.BuildLocalUrl(effectiveHttps);
+        string? detectedModel = runtime?.EndpointStatus?.ModelName;
+        bool showLlmActions = !string.IsNullOrWhiteSpace(detectedModel)
+            || rule.RemotePort is 18080 or 8090 or 11434;
+
+        var actionsRow = new WrapPanel { Margin = new Thickness(0, 7, 0, 0), Orientation = Orientation.Horizontal };
+
+        var copyUrlBtn = CreateMiniActionButton(effectiveHttps ? "Copy HTTPS" : "Copy URL", "\uE8C8");
+        copyUrlBtn.ToolTip = $"Copy {baseUrl}";
+        copyUrlBtn.Click += (_, _) => CopyToClipboard(baseUrl, copyUrlBtn);
+        actionsRow.Children.Add(copyUrlBtn);
+
+        if (showLlmActions)
+        {
+            var copyV1Btn = CreateMiniActionButton("Copy /v1", "\uE8C8");
+            copyV1Btn.Click += (_, _) => CopyToClipboard($"{baseUrl}/v1", copyV1Btn);
+            actionsRow.Children.Add(copyV1Btn);
+
+            var copyOcBtn = CreateMiniActionButton("OpenCode", "\uE943");
+            copyOcBtn.Click += (_, _) => CopyToClipboard(SshTunnelService.BuildOpenCodeSnippet(rule.LocalPort, detectedModel, effectiveHttps), copyOcBtn);
+            actionsRow.Children.Add(copyOcBtn);
+        }
+
+        var openBrowserBtn = CreateMiniActionButton("Browser", "\uE8A7");
+        openBrowserBtn.IsEnabled = isActive;
+        openBrowserBtn.ToolTip = isActive ? $"Open {baseUrl}/ in default browser" : "Enable this tunnel first to open in browser";
+        openBrowserBtn.Click += (_, _) => OpenUrlInBrowser(baseUrl + "/");
+        actionsRow.Children.Add(openBrowserBtn);
+
+        stack.Children.Add(actionsRow);
+        subCard.Child = stack;
+        return subCard;
     }
 
     private Border BuildPortForwardCard(PortForwardRule rule, TunnelRuntimeState? runtime)
@@ -306,23 +618,12 @@ public partial class MainWindow
         BridgeState state = runtime?.State ?? BridgeState.Disconnected;
         bool isActive = state is BridgeState.TunnelOnly or BridgeState.Ready;
         bool isBusy = state is BridgeState.Connecting or BridgeState.Reconnecting;
-        bool isSwitchOn = isActive || isBusy || (rule.Enabled && state != BridgeState.Disconnected);
         // When master bridge is completely off, the individual toggle still reflects rule.Enabled so user can arm/disarm rules cleanly!
         bool anyGlobalRunning = GetCurrentTunnelStates().Values.Any(s => s.IsActive || s.IsBusy);
         bool toggleChecked = anyGlobalRunning ? (isActive || isBusy) : rule.Enabled;
+        bool effectiveHttps = IsRuleEffectiveHttps(rule, runtime);
 
-        var (pillBg, pillFg, pillText) = state switch
-        {
-            BridgeState.Ready => (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"),
-                runtime?.EndpointStatus is { LatencyMs: > 0 } ep ? $"Ready · {ep.LatencyMs} ms" : "Ready"),
-            BridgeState.TunnelOnly => (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush"), "Tunnel On"),
-            BridgeState.Connecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Connecting…"),
-            BridgeState.Reconnecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Reconnecting…"),
-            BridgeState.Error => (GetBrush("DangerBgBrush"), GetBrush("DangerAccentBrush"), "Error"),
-            _ => rule.Enabled
-                ? (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), "Armed · Off")
-                : (GetBrush("OfflineBgBrush"), GetBrush("TextMutedBrush"), "Disabled")
-        };
+        var (pillBg, pillFg, pillText) = GetForwardStatusPill(rule, runtime, state);
 
         var card = new Border
         {
@@ -359,6 +660,8 @@ public partial class MainWindow
             Foreground = GetBrush("TextPrimaryBrush"),
             VerticalAlignment = VerticalAlignment.Center
         });
+        if (effectiveHttps)
+            titleRow.Children.Add(CreateHttpsBadge(marginLeft: 6));
         titleRow.Children.Add(CreateStatusPill(pillBg, pillFg, pillText, marginLeft: 7));
         info.Children.Add(titleRow);
 
@@ -372,22 +675,7 @@ public partial class MainWindow
             VerticalAlignment = VerticalAlignment.Center
         });
         if (rule.IsRedirected)
-        {
-            routeRow.Children.Add(new Border
-            {
-                Margin = new Thickness(6, 0, 0, 0),
-                Padding = new Thickness(5, 1, 5, 1),
-                CornerRadius = new CornerRadius(5),
-                Background = GetBrush("SleepBgBrush"),
-                Child = new TextBlock
-                {
-                    Text = "Redirect",
-                    FontSize = 9.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = GetBrush("SleepAccentBrush")
-                }
-            });
-        }
+            routeRow.Children.Add(CreateRedirectBadge(marginLeft: 6));
         info.Children.Add(routeRow);
         Grid.SetColumn(info, 0);
         top.Children.Add(info);
@@ -397,7 +685,7 @@ public partial class MainWindow
             Style = (Style)Application.Current.Resources["SubtleButton"],
             Padding = new Thickness(6, 5, 6, 5),
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "Edit port mapping & redirect",
+            ToolTip = "Edit port mapping, HTTPS & redirect",
             Content = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Text = "\uE70F", FontSize = 11.5 }
         };
         editBtn.Click += async (_, _) => await EditPortForwardAsync(rule);
@@ -436,7 +724,107 @@ public partial class MainWindow
 
         root.Children.Add(top);
 
-        // Optional Live LLM / HTTP Telemetry or Error Strip
+        // Optional Live LLM / HTTP / HTTPS Telemetry or Error Strip
+        AppendTelemetryOrErrorStrip(root, state, runtime, compact: false);
+
+        // Compact Endpoint Quick Actions Row (Copy URL, Copy /v1, OpenCode, Browser)
+        var actionsRow = new WrapPanel { Margin = new Thickness(0, 9, 0, 0), Orientation = Orientation.Horizontal };
+
+        string baseUrl = rule.BuildLocalUrl(effectiveHttps);
+        string openAiUrl = $"{baseUrl}/v1";
+        string? detectedModel = runtime?.EndpointStatus?.ModelName;
+
+        var copyUrlBtn = CreateMiniActionButton(effectiveHttps ? "Copy HTTPS" : "Copy URL", "\uE8C8");
+        copyUrlBtn.ToolTip = $"Copy {baseUrl}";
+        copyUrlBtn.Click += (_, _) => CopyToClipboard(baseUrl, copyUrlBtn);
+        actionsRow.Children.Add(copyUrlBtn);
+
+        var copyV1Btn = CreateMiniActionButton("Copy /v1", "\uE8C8");
+        copyV1Btn.Click += (_, _) => CopyToClipboard(openAiUrl, copyV1Btn);
+        actionsRow.Children.Add(copyV1Btn);
+
+        var copyOcBtn = CreateMiniActionButton("OpenCode", "\uE943");
+        copyOcBtn.Click += (_, _) => CopyToClipboard(SshTunnelService.BuildOpenCodeSnippet(rule.LocalPort, detectedModel, effectiveHttps), copyOcBtn);
+        actionsRow.Children.Add(copyOcBtn);
+
+        var openBrowserBtn = CreateMiniActionButton("Browser", "\uE8A7");
+        openBrowserBtn.IsEnabled = isActive;
+        openBrowserBtn.ToolTip = isActive ? $"Open {baseUrl}/ in default browser" : "Enable this tunnel first to open in browser";
+        openBrowserBtn.Click += (_, _) => OpenUrlInBrowser(baseUrl + "/");
+        actionsRow.Children.Add(openBrowserBtn);
+
+        root.Children.Add(actionsRow);
+        card.Child = root;
+        return card;
+    }
+
+    private (Brush Bg, Brush Fg, string Text) GetForwardStatusPill(PortForwardRule rule, TunnelRuntimeState? runtime, BridgeState state)
+        => state switch
+        {
+            BridgeState.Ready => (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"),
+                runtime?.EndpointStatus is { LatencyMs: > 0 } ep ? $"Ready · {ep.LatencyMs} ms" : "Ready"),
+            BridgeState.TunnelOnly => (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush"), "Tunnel On"),
+            BridgeState.Connecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Connecting…"),
+            BridgeState.Reconnecting => (GetBrush("BootingBgBrush"), GetBrush("BootingAccentBrush"), "Reconnecting…"),
+            BridgeState.Error => (GetBrush("DangerBgBrush"), GetBrush("DangerAccentBrush"), "Error"),
+            _ => rule.Enabled
+                ? (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"), "Armed · Off")
+                : (GetBrush("OfflineBgBrush"), GetBrush("TextMutedBrush"), "Disabled")
+        };
+
+    private Border CreateHttpsBadge(double marginLeft) => new()
+    {
+        Margin = new Thickness(marginLeft, 0, 0, 0),
+        Padding = new Thickness(5.5, 1.5, 5.5, 1.5),
+        CornerRadius = new CornerRadius(5),
+        Background = GetBrush("SleepBgBrush"),
+        BorderBrush = GetBrush("SleepBorderBrush"),
+        BorderThickness = new Thickness(0.8),
+        VerticalAlignment = VerticalAlignment.Center,
+        Child = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Children =
+            {
+                new TextBlock
+                {
+                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    Text = "\uE72E",
+                    FontSize = 8.5,
+                    Foreground = GetBrush("SleepAccentBrush"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 3, 0)
+                },
+                new TextBlock
+                {
+                    Text = "HTTPS",
+                    FontSize = 9,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = GetBrush("SleepAccentBrush"),
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            }
+        }
+    };
+
+    private Border CreateRedirectBadge(double marginLeft) => new()
+    {
+        Margin = new Thickness(marginLeft, 0, 0, 0),
+        Padding = new Thickness(5, 1.5, 5, 1.5),
+        CornerRadius = new CornerRadius(5),
+        Background = GetBrush("BootingBgBrush"),
+        VerticalAlignment = VerticalAlignment.Center,
+        Child = new TextBlock
+        {
+            Text = "Redirect",
+            FontSize = 9.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = GetBrush("BootingAccentBrush")
+        }
+    };
+
+    private void AppendTelemetryOrErrorStrip(StackPanel container, BridgeState state, TunnelRuntimeState? runtime, bool compact)
+    {
         if (state == BridgeState.Ready && runtime?.EndpointStatus is EndpointStatus epStatus)
         {
             var specs = new List<string>();
@@ -454,10 +842,10 @@ public partial class MainWindow
 
             if (specs.Count > 0)
             {
-                root.Children.Add(new Border
+                container.Children.Add(new Border
                 {
-                    Margin = new Thickness(0, 8, 0, 0),
-                    Padding = new Thickness(9, 5, 9, 5),
+                    Margin = new Thickness(0, compact ? 6 : 8, 0, 0),
+                    Padding = compact ? new Thickness(8, 4, 8, 4) : new Thickness(9, 5, 9, 5),
                     CornerRadius = new CornerRadius(7),
                     Background = GetBrush("OnlineBgBrush"),
                     BorderBrush = GetBrush("OnlineBorderBrush"),
@@ -466,7 +854,7 @@ public partial class MainWindow
                     {
                         Text = string.Join(" · ", specs),
                         FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-                        FontSize = 10.5,
+                        FontSize = compact ? 10 : 10.5,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = GetBrush("OnlineAccentBrush"),
                         TextTrimming = TextTrimming.CharacterEllipsis
@@ -476,49 +864,21 @@ public partial class MainWindow
         }
         else if (state == BridgeState.Error && !string.IsNullOrWhiteSpace(runtime?.LastError))
         {
-            root.Children.Add(new Border
+            container.Children.Add(new Border
             {
-                Margin = new Thickness(0, 7, 0, 0),
-                Padding = new Thickness(9, 5, 9, 5),
+                Margin = new Thickness(0, 6, 0, 0),
+                Padding = new Thickness(8, 4, 8, 4),
                 CornerRadius = new CornerRadius(7),
                 Background = GetBrush("DangerBgBrush"),
                 Child = new TextBlock
                 {
                     Text = runtime.LastError,
-                    FontSize = 10.5,
+                    FontSize = 10,
                     Foreground = GetBrush("DangerAccentBrush"),
                     TextWrapping = TextWrapping.Wrap
                 }
             });
         }
-
-        // Compact Endpoint Quick Actions Row (Copy URL, Copy /v1, OpenCode, Browser)
-        var actionsRow = new WrapPanel { Margin = new Thickness(0, 9, 0, 0), Orientation = Orientation.Horizontal };
-
-        string baseUrl = $"http://127.0.0.1:{rule.LocalPort}";
-        string openAiUrl = $"{baseUrl}/v1";
-        string? detectedModel = runtime?.EndpointStatus?.ModelName;
-
-        var copyUrlBtn = CreateMiniActionButton("Copy URL", "\uE8C8");
-        copyUrlBtn.Click += (_, _) => CopyToClipboard(baseUrl, copyUrlBtn);
-        actionsRow.Children.Add(copyUrlBtn);
-
-        var copyV1Btn = CreateMiniActionButton("Copy /v1", "\uE8C8");
-        copyV1Btn.Click += (_, _) => CopyToClipboard(openAiUrl, copyV1Btn);
-        actionsRow.Children.Add(copyV1Btn);
-
-        var copyOcBtn = CreateMiniActionButton("OpenCode", "\uE943");
-        copyOcBtn.Click += (_, _) => CopyToClipboard(SshTunnelService.BuildOpenCodeSnippet(rule.LocalPort, detectedModel), copyOcBtn);
-        actionsRow.Children.Add(copyOcBtn);
-
-        var openBrowserBtn = CreateMiniActionButton("Browser", "\uE8A7");
-        openBrowserBtn.IsEnabled = isActive;
-        openBrowserBtn.Click += (_, _) => OpenUrlInBrowser(baseUrl + "/");
-        actionsRow.Children.Add(openBrowserBtn);
-
-        root.Children.Add(actionsRow);
-        card.Child = root;
-        return card;
     }
 
     private Button CreateMiniActionButton(string label, string iconGlyph) => new()
@@ -571,6 +931,31 @@ public partial class MainWindow
         RefreshBridgeUi();
     }
 
+    private async Task SetGroupForwardsEnabledAsync(IReadOnlyList<PortForwardRule> groupRules, bool enable)
+    {
+        foreach (var r in groupRules) r.Enabled = enable;
+        SaveConfigSafe();
+
+        if (enable)
+        {
+            string host = GetDisplayBridgeHost();
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                ShowBanner(BannerKind.Warning, "SSH Host required", "Enter an SSH host alias before enabling tunnels.");
+                RefreshBridgeUi();
+                return;
+            }
+            PersistBridgeSettings();
+            await Task.WhenAll(groupRules.Select(r => _tunnel.ConnectRuleAsync(host, r, _config.Bridge.AutoReconnect)));
+        }
+        else
+        {
+            await Task.WhenAll(groupRules.Select(r => _tunnel.DisconnectRuleAsync(r.Id, "Disabled with app group.")));
+        }
+
+        RefreshBridgeUi();
+    }
+
     private async void OnAddPortForwardClick(object sender, RoutedEventArgs e)
     {
         int suggestedLocal = SuggestNextFreePort(18080);
@@ -602,11 +987,14 @@ public partial class MainWindow
         if (dlg.ShowDialog() != true || dlg.Result is not PortForwardRule updated) return;
 
         bool wasRunning = _tunnel.GetRuleState(rule.Id)?.IsActive == true || _tunnel.GetRuleState(rule.Id)?.IsBusy == true;
-        bool mappingChanged = rule.LocalPort != updated.LocalPort || rule.RemotePort != updated.RemotePort;
+        bool mappingChanged = rule.LocalPort != updated.LocalPort
+            || rule.RemotePort != updated.RemotePort
+            || rule.UseHttps != updated.UseHttps;
 
         rule.Name = updated.Name;
         rule.LocalPort = updated.LocalPort;
         rule.RemotePort = updated.RemotePort;
+        rule.UseHttps = updated.UseHttps;
         rule.Enabled = updated.Enabled;
         SaveConfigSafe();
 
@@ -743,6 +1131,7 @@ public partial class MainWindow
             var (protoBg, protoFg) = item.Protocol switch
             {
                 "LLM API" => (GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush")),
+                "HTTPS" => (GetBrush("SleepBgBrush"), GetBrush("SleepAccentBrush")),
                 "HTTP" => (GetBrush("ChipFillBrush"), GetBrush("ChipTextBrush")),
                 _ => (GetBrush("OfflineBgBrush"), GetBrush("OfflineAccentBrush"))
             };
@@ -831,9 +1220,10 @@ public partial class MainWindow
 
         var rule = new PortForwardRule
         {
-            Name = string.IsNullOrWhiteSpace(port.SuggestedName) ? $"Port {port.Port}" : port.SuggestedName,
+            Name = string.IsNullOrWhiteSpace(port.SuggestedName) ? $"Port {port.Port}" : port.SuggestedName.Trim(),
             LocalPort = localPort,
             RemotePort = port.Port,
+            UseHttps = port.UseHttps || port.Protocol.Equals("HTTPS", StringComparison.OrdinalIgnoreCase),
             Enabled = true
         };
 
@@ -845,7 +1235,8 @@ public partial class MainWindow
         if (_tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
             await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
 
-        ShowBanner(BannerKind.Success, $"Added '{rule.Name}' ({rule.RouteLabel}).");
+        string schemeTag = rule.UseHttps ? "HTTPS · " : "";
+        ShowBanner(BannerKind.Success, $"Added '{rule.Name}' ({schemeTag}{rule.RouteLabel}).");
     }
 
     private void SyncHomeBridgeCard(

@@ -600,6 +600,8 @@ if ($removed -le 0) {{
         string includeHighLiteral = includeHighPorts ? "$true" : "$false";
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
+[System.Net.ServicePointManager]::ServerCertificateValidationCallback = {{ $true }}
+try {{ [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor 3072 }} catch {{}}
 $includeHigh = {includeHighLiteral}
 $winRoot = [Environment]::GetFolderPath('Windows').TrimEnd('\')
 $infraPorts = @(22, 135, 139, 445, 3389, 5040, 5354, 5357, 7680)
@@ -656,65 +658,106 @@ function Infer-FriendlyName([string]$procName, [string]$exePath, [string]$cmdLin
     return $stem
 }}
 
-function Probe-LocalHttp([int]$port) {{
-    $proto = 'TCP'
-    $title = ''
-    $model = ''
-    $engine = ''
+function Invoke-LoopProbe([string]$scheme, [int]$port) {{
     try {{
-        $req = [System.Net.HttpWebRequest]::Create(""http://127.0.0.1:$port/"")
+        $req = [System.Net.HttpWebRequest]::Create(""$($scheme)://127.0.0.1:$port/"")
         $req.Proxy = $null
-        $req.Timeout = 450
-        $req.ReadWriteTimeout = 450
+        $req.Timeout = 500
+        $req.ReadWriteTimeout = 500
         $req.AllowAutoRedirect = $true
-        $req.UserAgent = 'PcControlScanner/1.0'
+        $req.Accept = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8'
+        $req.UserAgent = 'PcControlScanner/1.2'
+        $resp = $null
         try {{
             $resp = $req.GetResponse()
         }} catch [System.Net.WebException] {{
             $resp = $_.Exception.Response
         }}
         if ($resp) {{
-            $proto = 'HTTP'
+            $code = 0
+            try {{ $code = [int]$resp.StatusCode }} catch {{}}
             $ct = [string]$resp.ContentType
-            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-            $buf = New-Object char[] 4096
-            $read = $sr.ReadBlock($buf, 0, $buf.Length)
-            $snippet = New-Object string($buf, 0, $read)
-            $sr.Dispose()
+            $wwwAuth = [string]$resp.Headers['WWW-Authenticate']
+            $snippet = ''
+            try {{
+                $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+                $buf = New-Object char[] 4096
+                $read = $sr.ReadBlock($buf, 0, $buf.Length)
+                $snippet = New-Object string($buf, 0, $read)
+                $sr.Dispose()
+            }} catch {{}}
             $resp.Dispose()
-            if ($ct -match 'html' -or $snippet -match '<title') {{
-                if ($snippet -match '<title[^>]*>([^<]+)</title>') {{
-                    $title = [System.Net.WebUtility]::HtmlDecode($Matches[1]).Trim()
-                    if ($title.Length -gt 48) {{ $title = $title.Substring(0, 48).Trim() }}
-                }}
-            }}
+            return @{{ Ok = $true; Status = $code; ContentType = $ct; WwwAuth = $wwwAuth; Snippet = $snippet }}
         }}
     }} catch {{}}
+    return @{{ Ok = $false; Status = 0; ContentType = ''; WwwAuth = ''; Snippet = '' }}
+}}
 
-    if ($proto -eq 'HTTP') {{
-        try {{
-            $pr = Invoke-RestMethod -Uri ""http://127.0.0.1:$port/props"" -Method Get -TimeoutSec 1 -ErrorAction Stop
-            if ($pr -and ($pr.model -or $pr.engine -or $pr.n_ctx)) {{
-                $proto = 'LLM API'
-                if ($pr.model) {{ $model = [string]$pr.model }}
-                if ($pr.engine) {{ $engine = [string]$pr.engine }}
-            }}
-        }} catch {{}}
+function Probe-LocalHttp([int]$port) {{
+    $proto = 'TCP'
+    $useHttps = $false
+    $title = ''
+    $model = ''
+    $engine = ''
+    $authRealm = ''
+    $status = 0
+    $ct = ''
 
-        if ($proto -ne 'LLM API') {{
-            try {{
-                $md = Invoke-RestMethod -Uri ""http://127.0.0.1:$port/v1/models"" -Method Get -TimeoutSec 1 -ErrorAction Stop
-                if ($md -and $md.data) {{
-                    $proto = 'LLM API'
-                    $first = @($md.data)[0]
-                    if ($first.id) {{ $model = [string]$first.id }}
-                    elseif ($first.name) {{ $model = [string]$first.name }}
-                }}
-            }} catch {{}}
+    $r = Invoke-LoopProbe 'http' $port
+    $plainToHttps = ($r.Ok -and $r.Status -eq 400 -and $r.Snippet -match 'HTTPS|SSL|TLS')
+    if ($r.Ok -and -not $plainToHttps) {{
+        $proto = 'HTTP'
+        $status = $r.Status
+        $ct = $r.ContentType
+    }} else {{
+        $rs = Invoke-LoopProbe 'https' $port
+        if ($rs.Ok) {{
+            $proto = 'HTTPS'
+            $useHttps = $true
+            $r = $rs
+            $status = $rs.Status
+            $ct = $rs.ContentType
         }}
     }}
 
-    return @{{ Protocol = $proto; Title = $title; Model = $model; Engine = $engine }}
+    if ($proto -eq 'HTTP' -or $proto -eq 'HTTPS') {{
+        if ($r.WwwAuth -and $r.WwwAuth -match 'realm=""([^""]+)""') {{
+            $authRealm = $Matches[1].Trim()
+        }}
+        if ($r.ContentType -match 'html' -or $r.Snippet -match '<title') {{
+            if ($r.Snippet -match '<title[^>]*>([^<]+)</title>') {{
+                $title = [System.Net.WebUtility]::HtmlDecode($Matches[1]).Trim()
+                if ($title.Length -gt 48) {{ $title = $title.Substring(0, 48).Trim() }}
+            }}
+        }}
+
+        if ($status -ne 401 -and $status -ne 403 -and $ct -notmatch 'xml') {{
+            $scheme = if ($useHttps) {{ 'https' }} else {{ 'http' }}
+            try {{
+                $pr = Invoke-RestMethod -Uri ""$($scheme)://127.0.0.1:$port/props"" -Method Get -TimeoutSec 1 -ErrorAction Stop
+                if ($pr -and ($pr.model -or $pr.engine -or $pr.n_ctx)) {{
+                    $proto = 'LLM API'
+                    if ($pr.model) {{ $model = [string]$pr.model }}
+                    if ($pr.engine) {{ $engine = [string]$pr.engine }}
+                }}
+            }} catch {{}}
+
+            if ($proto -ne 'LLM API') {{
+                try {{
+                    $md = Invoke-RestMethod -Uri ""$($scheme)://127.0.0.1:$port/v1/models"" -Method Get -TimeoutSec 1 -ErrorAction Stop
+                    if ($md -and $md.data) {{
+                        $proto = 'LLM API'
+                        $first = @($md.data)[0]
+                        if ($first.id) {{ $model = [string]$first.id }}
+                        elseif ($first.name) {{ $model = [string]$first.name }}
+                    }}
+                }} catch {{}}
+            }}
+        }}
+    }}
+
+    $isXml = ($ct -match 'xml' -or $r.Snippet -match '^\s*<\?xml')
+    return @{{ Protocol = $proto; UseHttps = $useHttps; Title = $title; Model = $model; Engine = $engine; AuthRealm = $authRealm; Status = $status; ContentType = $ct; IsXml = $isXml }}
 }}
 
 $grouped = @{{}}
@@ -773,6 +816,12 @@ foreach ($entry in ($grouped.Values | Sort-Object Port)) {{
         ""Model: $($probe.Model)""
     }} elseif ($probe.Title) {{
         $probe.Title
+    }} elseif ($probe.AuthRealm) {{
+        ""Web UI · Login ($($probe.AuthRealm))""
+    }} elseif ($probe.Status -eq 401 -or $probe.Status -eq 403) {{
+        ""Web UI · Login required""
+    }} elseif ($probe.IsXml) {{
+        ""XML/API · $($entry.ProcessName)""
     }} else {{
         ""$($entry.ProcessName) · PID $($entry.Pid)""
     }}
@@ -785,6 +834,7 @@ foreach ($entry in ($grouped.Values | Sort-Object Port)) {{
         processName    = $entry.ProcessName
         suggestedName  = $friendly
         protocol       = $probe.Protocol
+        useHttps       = [bool]$probe.UseHttps
         detail         = $detail
         loadedModel    = $probe.Model
         executablePath = $entry.Exe
@@ -814,9 +864,15 @@ ConvertTo-Json -InputObject @($results) -Depth 3 -Compress
         var list = JsonSerializer.Deserialize<List<DiscoveredRemotePort>>(
             PowerController.ExtractJsonArray(rawStdOut), JsonOptions) ?? [];
 
+        foreach (var item in list)
+        {
+            if (item.Protocol.Equals("HTTPS", StringComparison.OrdinalIgnoreCase))
+                item.UseHttps = true;
+        }
+
         return list
             .Where(p => p.Port is >= 1 and <= 65535)
-            .OrderBy(p => p.Protocol switch { "LLM API" => 0, "HTTP" => 1, _ => 2 })
+            .OrderBy(p => p.Protocol switch { "LLM API" => 0, "HTTPS" => 1, "HTTP" => 2, _ => 3 })
             .ThenBy(p => p.Port)
             .ToList();
     }

@@ -1,44 +1,104 @@
 using System.Diagnostics;
 using System.Net.Http;
+using System.Net.Security;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using PcControlDesktop.Models;
 
 namespace PcControlDesktop.Services;
 
 /// <summary>
-/// Loopback HTTP health & model telemetry prober supporting InferZero, llama.cpp,
-/// Ollama, vLLM, OpenAI-compatible servers, and generic HTTP web apps.
+/// Loopback HTTP/HTTPS health & model telemetry prober supporting InferZero, llama.cpp,
+/// Ollama, vLLM, OpenAI-compatible servers, and generic HTTP/HTTPS web UIs (including self-signed
+/// loopback TLS services such as Sunshine on 127.0.0.1).
 /// </summary>
-public sealed class EndpointMonitorService : IDisposable
+public sealed partial class EndpointMonitorService : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly HttpClient _httpsLoopback;
+
+    [GeneratedRegex(@"realm=""([^""]+)""", RegexOptions.IgnoreCase)]
+    private static partial Regex AuthRealmRegex();
 
     public EndpointMonitorService()
     {
-        var handler = new SocketsHttpHandler
+        var httpHandler = new SocketsHttpHandler
         {
             UseProxy = false, // Never route 127.0.0.1 loopback probes through a system/VPN proxy
             PooledConnectionLifetime = TimeSpan.FromSeconds(30),
             ConnectTimeout = TimeSpan.FromSeconds(2)
         };
 
-        _http = new HttpClient(handler)
+        var httpsHandler = new SocketsHttpHandler
         {
-            Timeout = TimeSpan.FromMilliseconds(2600)
+            UseProxy = false,
+            PooledConnectionLifetime = TimeSpan.FromSeconds(30),
+            ConnectTimeout = TimeSpan.FromSeconds(2),
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                // Strictly used for 127.0.0.1 loopback SSH tunnel probes (e.g. self-signed web UIs like Sunshine)
+                RemoteCertificateValidationCallback = (_, _, _, _) => true
+            }
+        };
+
+        _http = new HttpClient(httpHandler)
+        {
+            Timeout = TimeSpan.FromMilliseconds(2200)
+        };
+
+        _httpsLoopback = new HttpClient(httpsHandler)
+        {
+            Timeout = TimeSpan.FromMilliseconds(2200)
         };
     }
 
-    public async Task<EndpointStatus> ProbeAsync(int localPort, CancellationToken ct)
+    public async Task<EndpointStatus> ProbeAsync(int localPort, CancellationToken ct, bool preferHttps = false)
     {
-        string baseUrl = $"http://127.0.0.1:{localPort}";
+        EndpointStatus? primary = await TryProbeSchemeAsync(localPort, useHttps: preferHttps, ct);
+        if (primary is not null)
+            return primary;
+
+        EndpointStatus? fallback = await TryProbeSchemeAsync(localPort, useHttps: !preferHttps, ct);
+        if (fallback is not null)
+            return fallback;
+
+        return new EndpointStatus
+        {
+            IsReachable = false,
+            IsHealthy = false,
+            UseHttps = preferHttps,
+            StatusMessage = "Remote service standby"
+        };
+    }
+
+    private async Task<EndpointStatus?> TryProbeSchemeAsync(int localPort, bool useHttps, CancellationToken ct)
+    {
+        HttpClient client = useHttps ? _httpsLoopback : _http;
+        string scheme = useHttps ? "https" : "http";
+        string baseUrl = $"{scheme}://127.0.0.1:{localPort}";
         var sw = Stopwatch.StartNew();
 
         try
         {
-            using HttpResponseMessage healthResp = await _http.GetAsync($"{baseUrl}/health", ct);
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/health");
+            req.Headers.TryAddWithoutValidation("Accept", "text/html, application/json;q=0.9, */*;q=0.8");
+            using HttpResponseMessage healthResp = await client.SendAsync(req, ct);
             sw.Stop();
             long latency = sw.ElapsedMilliseconds;
             int statusCode = (int)healthResp.StatusCode;
+            string contentType = healthResp.Content.Headers.ContentType?.MediaType ?? string.Empty;
+
+            // Detect plain HTTP sent to an HTTPS port (e.g. 400 "The plain HTTP request was sent to HTTPS port")
+            if (!useHttps && statusCode == 400)
+            {
+                string badBody = await healthResp.Content.ReadAsStringAsync(ct);
+                if (badBody.Contains("HTTPS", StringComparison.OrdinalIgnoreCase)
+                    || badBody.Contains("TLS", StringComparison.OrdinalIgnoreCase)
+                    || badBody.Contains("SSL", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null; // Trigger HTTPS fallback
+                }
+            }
 
             if (statusCode >= 500)
             {
@@ -48,9 +108,18 @@ public sealed class EndpointMonitorService : IDisposable
                 {
                     IsReachable = true,
                     IsHealthy = false,
+                    UseHttps = useHttps,
                     StatusMessage = errMsg,
                     LatencyMs = latency
                 };
+            }
+
+            bool requiresAuth = statusCode is 401 or 403;
+            string? authRealm = null;
+            if (healthResp.Headers.WwwAuthenticate.Count > 0)
+            {
+                var m = AuthRealmRegex().Match(healthResp.Headers.WwwAuthenticate.ToString());
+                if (m.Success) authRealm = m.Groups[1].Value.Trim();
             }
 
             string? modelName = null;
@@ -61,12 +130,13 @@ public sealed class EndpointMonitorService : IDisposable
             bool hasVision = false;
             bool hasAudio = false;
             string? serviceName = null;
+            bool isXmlApi = contentType.Contains("xml", StringComparison.OrdinalIgnoreCase);
 
-            if (healthResp.IsSuccessStatusCode)
+            if (healthResp.IsSuccessStatusCode && !isXmlApi)
             {
                 try
                 {
-                    using HttpResponseMessage propsResp = await _http.GetAsync($"{baseUrl}/props", ct);
+                    using HttpResponseMessage propsResp = await client.GetAsync($"{baseUrl}/props", ct);
                     if (propsResp.IsSuccessStatusCode)
                     {
                         string propsBody = await propsResp.Content.ReadAsStringAsync(ct);
@@ -97,11 +167,11 @@ public sealed class EndpointMonitorService : IDisposable
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(modelName))
+            if (string.IsNullOrWhiteSpace(modelName) && !requiresAuth && !isXmlApi)
             {
                 try
                 {
-                    using HttpResponseMessage modelsResp = await _http.GetAsync($"{baseUrl}/v1/models", ct);
+                    using HttpResponseMessage modelsResp = await client.GetAsync($"{baseUrl}/v1/models", ct);
                     if (modelsResp.IsSuccessStatusCode)
                     {
                         string modelsBody = await modelsResp.Content.ReadAsStringAsync(ct);
@@ -120,7 +190,26 @@ public sealed class EndpointMonitorService : IDisposable
                 }
                 catch
                 {
-                    // Generic HTTP service
+                    // Generic HTTP/HTTPS service
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(serviceName))
+            {
+                if (requiresAuth)
+                {
+                    string prefix = useHttps ? "HTTPS" : "HTTP";
+                    serviceName = !string.IsNullOrWhiteSpace(authRealm)
+                        ? $"{prefix} Web UI · Login ({authRealm})"
+                        : $"{prefix} Web UI · Login Required";
+                }
+                else if (isXmlApi)
+                {
+                    serviceName = useHttps ? "HTTPS XML/API" : "HTTP XML/API";
+                }
+                else
+                {
+                    serviceName = useHttps ? "HTTPS Web UI" : "HTTP Service";
                 }
             }
 
@@ -128,6 +217,8 @@ public sealed class EndpointMonitorService : IDisposable
             {
                 IsReachable = true,
                 IsHealthy = true,
+                UseHttps = useHttps,
+                RequiresAuth = requiresAuth,
                 StatusMessage = "Ready",
                 ModelName = string.IsNullOrWhiteSpace(modelName) ? null : modelName,
                 ContextLength = contextLength,
@@ -137,7 +228,7 @@ public sealed class EndpointMonitorService : IDisposable
                 LatencyMs = latency,
                 HasVision = hasVision,
                 HasAudio = hasAudio,
-                ServiceName = serviceName ?? "HTTP Service"
+                ServiceName = serviceName
             };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -146,12 +237,7 @@ public sealed class EndpointMonitorService : IDisposable
         }
         catch
         {
-            return new EndpointStatus
-            {
-                IsReachable = false,
-                IsHealthy = false,
-                StatusMessage = "Remote service standby"
-            };
+            return null;
         }
     }
 
@@ -181,5 +267,9 @@ public sealed class EndpointMonitorService : IDisposable
     private static bool ReadBool(JsonElement el, string prop)
         => el.TryGetProperty(prop, out JsonElement val) && val.ValueKind == JsonValueKind.True;
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _httpsLoopback.Dispose();
+    }
 }

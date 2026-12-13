@@ -40,7 +40,7 @@
     <td width="25%" align="center" valign="top">
       <img src="docs/screen-bridge.png" width="100%" alt="Loopback SSH Port Bridge" /><br />
       <strong>🌉 Multi-Port SSH Bridge</strong><br />
-      <sub>Multiple <code>127.0.0.1</code> port forwards &amp; redirects, individual switches + master On/Off, non-hardcoded Auto-Scan &amp; OpenCode config</sub>
+      <sub>Grouped multi-port app sections, auto-detected <code>HTTPS</code>/<code>HTTP</code>/LLM tunnels, custom redirects &amp; non-hardcoded Auto-Scan</sub>
     </td>
     <td width="25%" align="center" valign="top">
       <img src="docs/screen-settings.png" width="100%" alt="Settings, Themes and Remote Keys" /><br />
@@ -79,10 +79,10 @@
     <td width="50%" valign="top">
       <h3>🌉 Multi-Port Loopback SSH Bridge</h3>
       <ul>
-        <li><strong>Multiple Port Forwards &amp; Redirects:</strong> Map any number of local <code>127.0.0.1:&lt;local&gt;</code> ports to remote ports (1:1 or custom redirects like <code>:3000 ⇢ :8188</code>) — each with its own independent toggle switch plus a master <strong>Connect All / Turn All Off</strong> control.</li>
-        <li><strong>Non-Hardcoded Remote Port Auto-Scan:</strong> One-click <strong>Auto-Scan</strong> discovers live non-system TCP, HTTP, and LLM listeners on your remote PC via Windows process metadata &amp; live local header/<code>/props</code> introspection — zero hardcoded app lists!</li>
+        <li><strong>Multiple Port Forwards &amp; Grouped App Cards:</strong> Map any number of local <code>127.0.0.1:&lt;local&gt;</code> ports to remote ports (1:1 or custom redirects like <code>:3000 ⇢ :8188</code>). Multiple ports sharing the same app name automatically group into a sleek collapsible section with a group-level master toggle alongside per-port switches.</li>
+        <li><strong>Automatic HTTP &amp; HTTPS Detection (Self-Signed Loopback TLS):</strong> Both <strong>Auto-Scan</strong> and the live loopback monitor automatically detect <code>HTTPS</code> web UIs (including self-signed TLS services like Sunshine on <code>:47990</code>), badge them clearly, and launch/copy <code>https://127.0.0.1:&lt;port&gt;</code> automatically.</li>
+        <li><strong>Non-Hardcoded Remote Port Auto-Scan:</strong> One-click <strong>Auto-Scan</strong> discovers live non-system TCP, HTTP, HTTPS, and LLM listeners on your remote PC via Windows process metadata &amp; live local header/<code>/props</code> introspection — zero hardcoded app lists!</li>
         <li><strong>Zero Orphaned Processes:</strong> Wraps every spawned <code>ssh.exe</code> inside a shared Windows Kernel Job Object (<code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code>) with <code>-o RemoteCommand=none</code> and PID-verified <code>iphlpapi.dll</code> binding.</li>
-        <li><strong>Per-Port Telemetry &amp; Quick Actions:</strong> Live model/context/slots detection plus per-card <strong>Copy URL</strong>, <strong>Copy /v1</strong>, <strong>OpenCode</strong> config, and <strong>Browser</strong> buttons.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -214,7 +214,7 @@ pc-control-desktop/
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (16 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (19 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
     ├── Dialogs/                           # PortForwardDialog, ScriptEditorDialog & JsonImportDialog (Mica chrome)

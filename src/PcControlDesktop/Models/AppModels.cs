@@ -83,6 +83,7 @@ public sealed class PortForwardRule
     public string Name { get; set; } = "Port Forward";
     public int LocalPort { get; set; } = 18080;
     public int RemotePort { get; set; } = 18080;
+    public bool UseHttps { get; set; } = false;
     public bool Enabled { get; set; } = true;
 
     [JsonIgnore]
@@ -92,6 +93,17 @@ public sealed class PortForwardRule
     public string RouteLabel => LocalPort == RemotePort
         ? $"127.0.0.1:{LocalPort} → :{RemotePort}"
         : $"127.0.0.1:{LocalPort} ⇢ remote:{RemotePort}";
+
+    public string EffectiveScheme(bool runtimeDetectedHttps = false)
+        => (UseHttps || runtimeDetectedHttps) ? "https" : "http";
+
+    public string BuildLocalUrl(bool runtimeDetectedHttps = false)
+        => $"{EffectiveScheme(runtimeDetectedHttps)}://127.0.0.1:{LocalPort}";
+}
+
+public sealed record PortForwardGroup(string GroupName, IReadOnlyList<PortForwardRule> Rules)
+{
+    public bool IsMultiPort => Rules.Count > 1;
 }
 
 public sealed class BridgeSettings
@@ -141,6 +153,35 @@ public sealed class BridgeSettings
         LocalPort = 0;
         RemotePort = 0;
         SyncPorts = null;
+    }
+
+    /// <summary>
+    /// Groups port forwards sharing the same trimmed app name (case-insensitive) while
+    /// preserving the first-seen order of apps and relative order of ports within each group.
+    /// </summary>
+    public static List<PortForwardGroup> GroupForwardsByAppName(IReadOnlyList<PortForwardRule> forwards)
+    {
+        var groups = new List<PortForwardGroup>();
+        var indexByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rule in forwards)
+        {
+            string displayName = string.IsNullOrWhiteSpace(rule.Name)
+                ? $"Port {rule.RemotePort}"
+                : rule.Name.Trim();
+
+            if (indexByKey.TryGetValue(displayName, out int idx))
+            {
+                ((List<PortForwardRule>)groups[idx].Rules).Add(rule);
+            }
+            else
+            {
+                indexByKey[displayName] = groups.Count;
+                groups.Add(new PortForwardGroup(displayName, new List<PortForwardRule> { rule }));
+            }
+        }
+
+        return groups;
     }
 }
 
@@ -224,7 +265,8 @@ public sealed class DiscoveredRemotePort
     public int Pid { get; set; }
     public string ProcessName { get; set; } = string.Empty;
     public string SuggestedName { get; set; } = string.Empty;
-    public string Protocol { get; set; } = "TCP"; // "LLM API", "HTTP", "TCP"
+    public string Protocol { get; set; } = "TCP"; // "LLM API", "HTTPS", "HTTP", "TCP"
+    public bool UseHttps { get; set; }
     public string Detail { get; set; } = string.Empty;
     public string LoadedModel { get; set; } = string.Empty;
     public string ExecutablePath { get; set; } = string.Empty;
@@ -267,6 +309,8 @@ public sealed record EndpointStatus
     public long LatencyMs { get; init; }
     public bool HasVision { get; init; }
     public bool HasAudio { get; init; }
+    public bool UseHttps { get; init; }
+    public bool RequiresAuth { get; init; }
     public string? ServiceName { get; init; }
     public DateTime CheckedAt { get; init; } = DateTime.Now;
 }

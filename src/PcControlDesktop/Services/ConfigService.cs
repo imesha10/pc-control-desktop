@@ -118,6 +118,7 @@ public static class ConfigImportExport
                     name = f.Name,
                     localPort = f.LocalPort,
                     remotePort = f.RemotePort,
+                    useHttps = f.UseHttps,
                     enabled = f.Enabled
                 }).ToList(),
                 autoReconnect = config.Bridge.AutoReconnect,

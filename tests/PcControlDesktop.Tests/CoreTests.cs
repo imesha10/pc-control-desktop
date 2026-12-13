@@ -88,7 +88,8 @@ public sealed class CoreTests
                 Forwards =
                 [
                     new PortForwardRule { Id = "f1", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080, Enabled = true },
-                    new PortForwardRule { Id = "f2", Name = "ComfyUI Redirect", LocalPort = 3000, RemotePort = 8188, Enabled = false }
+                    new PortForwardRule { Id = "f2", Name = "Sunshine", LocalPort = 47990, RemotePort = 47990, UseHttps = true, Enabled = true },
+                    new PortForwardRule { Id = "f3", Name = "ComfyUI Redirect", LocalPort = 3000, RemotePort = 8188, Enabled = false }
                 ],
                 AutoReconnect = true
             }
@@ -97,17 +98,22 @@ public sealed class CoreTests
         string exported = ConfigImportExport.ExportUnifiedJson(original);
         Assert.Contains("\"profile\"", exported);
         Assert.Contains("\"forwards\"", exported);
+        Assert.Contains("\"useHttps\": true", exported);
         Assert.Contains("\"AMOLED\"", exported);
 
         AppConfig reimported = ConfigImportExport.ImportJson(exported, new AppConfig());
         Assert.Equal("Studio Rig", reimported.Profile.DisplayName);
-        Assert.Equal(2, reimported.Bridge.Forwards.Count);
+        Assert.Equal(3, reimported.Bridge.Forwards.Count);
         Assert.Equal(18080, reimported.Bridge.Forwards[0].LocalPort);
         Assert.True(reimported.Bridge.Forwards[0].Enabled);
-        Assert.Equal(3000, reimported.Bridge.Forwards[1].LocalPort);
-        Assert.Equal(8188, reimported.Bridge.Forwards[1].RemotePort);
-        Assert.True(reimported.Bridge.Forwards[1].IsRedirected);
-        Assert.False(reimported.Bridge.Forwards[1].Enabled);
+        Assert.False(reimported.Bridge.Forwards[0].UseHttps);
+        Assert.Equal(47990, reimported.Bridge.Forwards[1].LocalPort);
+        Assert.True(reimported.Bridge.Forwards[1].UseHttps);
+        Assert.Equal("https://127.0.0.1:47990", reimported.Bridge.Forwards[1].BuildLocalUrl());
+        Assert.Equal(3000, reimported.Bridge.Forwards[2].LocalPort);
+        Assert.Equal(8188, reimported.Bridge.Forwards[2].RemotePort);
+        Assert.True(reimported.Bridge.Forwards[2].IsRedirected);
+        Assert.False(reimported.Bridge.Forwards[2].Enabled);
     }
 
     [Fact]
@@ -233,17 +239,60 @@ public sealed class CoreTests
         [
           {"port": 5432, "bindAddress": "127.0.0.1", "loopbackOnly": true, "pid": 401, "processName": "postgres.exe", "suggestedName": "PostgreSQL", "protocol": "TCP", "detail": "postgres.exe · PID 401"},
           {"port": 8188, "bindAddress": "127.0.0.1", "loopbackOnly": true, "pid": 822, "processName": "python.exe", "suggestedName": "ComfyUI", "protocol": "HTTP", "detail": "ComfyUI"},
+          {"port": 47990, "bindAddress": "0.0.0.0", "loopbackOnly": false, "pid": 2804, "processName": "sunshine.exe", "suggestedName": "Sunshine", "protocol": "HTTPS", "useHttps": true, "detail": "Web UI · Login (Sunshine Gamestream Host)"},
           {"port": 18080, "bindAddress": "127.0.0.1", "loopbackOnly": true, "pid": 911, "processName": "serverz.exe", "suggestedName": "InferZero", "protocol": "LLM API", "detail": "Model: Qwen4-35B", "loadedModel": "Qwen4-35B"}
         ]
         """;
 
         var parsed = RemoteServicesController.ParseScannedPortsJson(sampleJson);
-        Assert.Equal(3, parsed.Count);
+        Assert.Equal(4, parsed.Count);
         Assert.Equal("LLM API", parsed[0].Protocol);
         Assert.Equal(18080, parsed[0].Port);
-        Assert.Equal("HTTP", parsed[1].Protocol);
-        Assert.Equal(8188, parsed[1].Port);
-        Assert.Equal("TCP", parsed[2].Protocol);
+        Assert.Equal("HTTPS", parsed[1].Protocol);
+        Assert.True(parsed[1].UseHttps);
+        Assert.Equal(47990, parsed[1].Port);
+        Assert.Equal("HTTP", parsed[2].Protocol);
+        Assert.Equal(8188, parsed[2].Port);
+        Assert.Equal("TCP", parsed[3].Protocol);
+    }
+
+    [Fact]
+    public void BridgeSettings_GroupsMultiplePortsByNormalizedAppNamePreservingOrder()
+    {
+        var forwards = new List<PortForwardRule>
+        {
+            new() { Id = "f1", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080 },
+            new() { Id = "f2", Name = "Sunshine", LocalPort = 47990, RemotePort = 47990, UseHttps = true },
+            new() { Id = "f3", Name = "ComfyUI", LocalPort = 3000, RemotePort = 8188 },
+            new() { Id = "f4", Name = " sunshine ", LocalPort = 47989, RemotePort = 47989 },
+            new() { Id = "f5", Name = "SUNSHINE", LocalPort = 48010, RemotePort = 48010 }
+        };
+
+        var groups = BridgeSettings.GroupForwardsByAppName(forwards);
+        Assert.Equal(3, groups.Count);
+
+        Assert.Equal("InferZero LLM", groups[0].GroupName);
+        Assert.False(groups[0].IsMultiPort);
+        Assert.Single(groups[0].Rules);
+
+        Assert.Equal("Sunshine", groups[1].GroupName);
+        Assert.True(groups[1].IsMultiPort);
+        Assert.Equal(3, groups[1].Rules.Count);
+        Assert.Equal(new[] { 47990, 47989, 48010 }, groups[1].Rules.Select(r => r.RemotePort).ToArray());
+
+        Assert.Equal("ComfyUI", groups[2].GroupName);
+        Assert.False(groups[2].IsMultiPort);
+    }
+
+    [Fact]
+    public void PortForwardRule_UsesRuntimeHttpsFallbackForSchemeAndUrl()
+    {
+        var rule = new PortForwardRule { Name = "Sunshine", LocalPort = 47991, RemotePort = 47990, UseHttps = false };
+        Assert.Equal("http://127.0.0.1:47991", rule.BuildLocalUrl());
+        Assert.Equal("https://127.0.0.1:47991", rule.BuildLocalUrl(runtimeDetectedHttps: true));
+
+        string httpsSnippet = SshTunnelService.BuildOpenCodeSnippet(47991, "model-a", useHttps: true);
+        Assert.Contains("https://127.0.0.1:47991/v1", httpsSnippet);
     }
 
     [Fact]

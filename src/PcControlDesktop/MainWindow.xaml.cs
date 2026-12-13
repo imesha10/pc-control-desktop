@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private List<RemoteServiceStatus> _allRemoteServices = [];
     private List<DiscoveredRemotePort> _scannedRemotePorts = [];
     private bool _isScanningPorts;
+    private readonly HashSet<string> _collapsedForwardGroups = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, TunnelRuntimeState>? _demoTunnelStates;
     private RemoteSshdInfo? _remoteSshdInfo;
     private List<SshConfigService.SshHostEntry> _discoveredHosts = [];
@@ -1060,7 +1061,8 @@ public partial class MainWindow : Window
             Forwards =
             [
                 new PortForwardRule { Id = "fwd-inferzero", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080, Enabled = true },
-                new PortForwardRule { Id = "fwd-silly", Name = "SillyTavern", LocalPort = 8000, RemotePort = 8000, Enabled = true },
+                new PortForwardRule { Id = "fwd-sunshine-ui", Name = "Sunshine", LocalPort = 47990, RemotePort = 47990, UseHttps = true, Enabled = true },
+                new PortForwardRule { Id = "fwd-sunshine-api", Name = "Sunshine", LocalPort = 47989, RemotePort = 47989, Enabled = true },
                 new PortForwardRule { Id = "fwd-comfy", Name = "ComfyUI", LocalPort = 3000, RemotePort = 8188, Enabled = false }
             ],
             AutoReconnect = true,
@@ -1146,10 +1148,14 @@ public partial class MainWindow : Window
             ["fwd-inferzero"] = new TunnelRuntimeState(
                 "fwd-inferzero", "WORKSTATION", 18080, 18080, BridgeState.Ready, "Qwen4-35B-A3B-Q4_K_XL",
                 DateTime.Now.AddMinutes(-84), demoEndpoint, null),
-            ["fwd-silly"] = new TunnelRuntimeState(
-                "fwd-silly", "WORKSTATION", 8000, 8000, BridgeState.Ready, "SillyTavern",
+            ["fwd-sunshine-ui"] = new TunnelRuntimeState(
+                "fwd-sunshine-ui", "WORKSTATION", 47990, 47990, BridgeState.Ready, "HTTPS Web UI · Login (Sunshine)",
                 DateTime.Now.AddMinutes(-42),
-                new EndpointStatus { IsReachable = true, IsHealthy = true, ServiceName = "HTTP Web UI", LatencyMs = 3 }, null),
+                new EndpointStatus { IsReachable = true, IsHealthy = true, UseHttps = true, RequiresAuth = true, ServiceName = "HTTPS Web UI · Login (Sunshine)", LatencyMs = 3 }, null),
+            ["fwd-sunshine-api"] = new TunnelRuntimeState(
+                "fwd-sunshine-api", "WORKSTATION", 47989, 47989, BridgeState.Ready, "HTTP XML/API",
+                DateTime.Now.AddMinutes(-42),
+                new EndpointStatus { IsReachable = true, IsHealthy = true, UseHttps = false, ServiceName = "HTTP XML/API", LatencyMs = 2 }, null),
             ["fwd-comfy"] = new TunnelRuntimeState(
                 "fwd-comfy", "WORKSTATION", 3000, 8188, BridgeState.Disconnected, "Disconnected",
                 null, null, null)
@@ -1164,7 +1170,7 @@ public partial class MainWindow : Window
         RefreshBridgeUi();
 
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[InferZero LLM] Active: 127.0.0.1:18080 → WORKSTATION:127.0.0.1:18080"));
-        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[SillyTavern] Active: 127.0.0.1:8000 → WORKSTATION:127.0.0.1:8000"));
+        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[Sunshine] Active: https://127.0.0.1:47990 → WORKSTATION:127.0.0.1:47990"));
 
         if (!string.IsNullOrWhiteSpace(_demoCaptureDir))
         {

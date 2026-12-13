@@ -84,6 +84,14 @@
                                Foreground="{DynamicResource ChipTextBrush}" />
                 </Border>
 
+                <Grid Margin="0,0,0,10">
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="Use HTTPS (https://)" FontSize="12.5" Foreground="{DynamicResource TextPrimaryBrush}" />
+                        <TextBlock Text="For TLS / self-signed web UIs (also auto-detected on probe)" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" />
+                    </StackPanel>
+                    <CheckBox x:Name="UseHttpsCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" VerticalAlignment="Center" Checked="OnSchemeChanged" Unchecked="OnSchemeChanged" />
+                </Grid>
+
                 <Grid Margin="0,0,0,14">
                     <TextBlock Text="Enable this port forward" FontSize="12.5" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                     <CheckBox x:Name="EnabledCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" />

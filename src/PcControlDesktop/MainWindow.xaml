@@ -726,7 +726,7 @@
                             </Grid>
 
                             <Grid Margin="0,0,0,8">
-                                <TextBlock Text="Live non-OS TCP / HTTP / LLM listeners — zero hardcoded apps" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                <TextBlock Text="Live non-OS TCP / HTTP / HTTPS / LLM listeners — zero hardcoded apps" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                                     <TextBlock Text="49152+" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip="Also include high ephemeral-range ports (49152-65535)" />
                                     <CheckBox x:Name="IncludeHighPortsCheck"
