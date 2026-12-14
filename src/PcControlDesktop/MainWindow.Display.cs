@@ -1,0 +1,456 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using PcControlDesktop.Models;
+using PcControlDesktop.Services;
+
+namespace PcControlDesktop;
+
+public partial class MainWindow
+{
+    // =========================================================================
+    // DISPLAY & GPU MODES TAB (MONITOR / MOONLIGHT VDD / HEADLESS SERVER VRAM)
+    // =========================================================================
+
+    private void PopulateDisplayOptions()
+    {
+        _config.Display ??= new DisplaySettings();
+        DispManageSunshineCheck.IsChecked = _config.Display.ManageSunshine;
+        DispSyncSunshineCheck.IsChecked = _config.Display.SyncSunshineOutput;
+        DispSuspendShellCheck.IsChecked = _config.Display.SuspendShellInServerMode;
+        DispTrimOverlaysCheck.IsChecked = _config.Display.TrimOverlaysInServerMode;
+        DispRecycleDwmCheck.IsChecked = _config.Display.RecycleDwmInServerMode;
+    }
+
+    private void OnDisplayOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressInputEvents) return;
+        _config.Display.ManageSunshine = DispManageSunshineCheck.IsChecked == true;
+        _config.Display.SyncSunshineOutput = DispSyncSunshineCheck.IsChecked == true;
+        _config.Display.SuspendShellInServerMode = DispSuspendShellCheck.IsChecked == true;
+        _config.Display.TrimOverlaysInServerMode = DispTrimOverlaysCheck.IsChecked == true;
+        _config.Display.RecycleDwmInServerMode = DispRecycleDwmCheck.IsChecked == true;
+        SaveConfigSafe();
+    }
+
+    private async void OnRefreshDisplayClick(object sender, RoutedEventArgs e)
+        => await RefreshDisplayStatusAsync(quiet: false);
+
+    private async Task RefreshDisplayStatusAsync(bool quiet)
+    {
+        if (_isDisplayBusy || _demoMode) return;
+        if (!_config.Profile.IsSshConfigured)
+        {
+            if (!quiet) ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH Host Alias in Settings first.");
+            return;
+        }
+
+        SetDisplayBusy(true, "Querying remote displays, VDD driver & GPU VRAM…");
+        try
+        {
+            var res = await _displayController.QueryDisplaySnapshotAsync(_config.Profile, _config.Display, _windowCts.Token);
+            if (!res.Success || res.Snapshot is null)
+            {
+                if (!quiet) ShowBanner(BannerKind.Error, "Could not query display status", res.Message);
+                AppendLog(new LogEntry(DateTime.Now, LogLevel.Warning, "Display", res.Message));
+                return;
+            }
+
+            _displayLoadedOnce = true;
+            _displaySnapshot = res.Snapshot;
+            RenderDisplayUi();
+            if (!quiet)
+                ShowBanner(BannerKind.Success, "Display & GPU status refreshed",
+                    $"{RemoteDisplayController.FormatVram(res.Snapshot.UsedDedicatedVramMb)} dedicated VRAM used");
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            SetDisplayBusy(false, string.Empty);
+        }
+    }
+
+    private async void OnSwitchDisplayModeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag }) return;
+        DisplayModePreset target = tag switch
+        {
+            "Desk" => DisplayModePreset.DeskMonitor,
+            "Moonlight" => DisplayModePreset.MoonlightVdd,
+            "Server" => DisplayModePreset.HeadlessServer,
+            _ => DisplayModePreset.Unknown
+        };
+        if (target == DisplayModePreset.Unknown) return;
+        await ExecuteSwitchDisplayModeAsync(target);
+    }
+
+    private async Task ExecuteSwitchDisplayModeAsync(DisplayModePreset target)
+    {
+        if (_isDisplayBusy || _demoMode) return;
+        if (!_config.Profile.IsSshConfigured)
+        {
+            ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH Host Alias in Settings first.");
+            return;
+        }
+
+        string busyText = target switch
+        {
+            DisplayModePreset.DeskMonitor => "Switching to Desk Monitor — disabling VDD & restoring desktop…",
+            DisplayModePreset.MoonlightVdd => "Switching to Moonlight / VDD — enabling virtual display & syncing Sunshine…",
+            DisplayModePreset.HeadlessServer => "Switching to Headless Server — disabling displays, suspending shell & trimming VRAM…",
+            _ => "Applying display mode…"
+        };
+
+        SetDisplayBusy(true, busyText);
+        try
+        {
+            var res = await _displayController.SwitchDisplayModeAsync(_config.Profile, target, _config.Display, _windowCts.Token);
+            if (!res.Success || res.Snapshot is null)
+            {
+                ShowBanner(BannerKind.Error, "Display mode switch failed", res.Message);
+                AppendLog(new LogEntry(DateTime.Now, LogLevel.Error, "Display", res.Message));
+                return;
+            }
+
+            _displayLoadedOnce = true;
+            _displaySnapshot = res.Snapshot;
+            RenderDisplayUi();
+
+            string detail = $"{res.Snapshot.GpuName} · {RemoteDisplayController.FormatVram(res.Snapshot.UsedDedicatedVramMb)} dedicated VRAM";
+            ShowBanner(BannerKind.Success, res.Message, detail);
+            AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Display", $"{res.Message} ({detail})"));
+
+            // Also keep Services tab Sunshine status in sync silently
+            _ = RefreshAllServicesAsync(quiet: true);
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            SetDisplayBusy(false, string.Empty);
+        }
+    }
+
+    private async void OnDisplayWakeScreenClick(object sender, RoutedEventArgs e)
+        => await ExecuteDisplayQuickToolAsync(
+            "Sending wake signal to monitor…",
+            ct => _displayController.SendMonitorPowerAsync(_config.Profile, turnOn: true, ct));
+
+    private async void OnDisplayMonitorOffClick(object sender, RoutedEventArgs e)
+        => await ExecuteDisplayQuickToolAsync(
+            "Powering off physical monitor (DPMS)…",
+            ct => _displayController.SendMonitorPowerAsync(_config.Profile, turnOn: false, ct));
+
+    private async void OnDisplayRestartExplorerClick(object sender, RoutedEventArgs e)
+        => await ExecuteDisplayQuickToolAsync(
+            "Starting desktop shell (explorer.exe) in console session…",
+            ct => _displayController.RestartExplorerAsync(_config.Profile, ct));
+
+    private async Task ExecuteDisplayQuickToolAsync(string busyMsg, Func<CancellationToken, Task<CommandResult>> action)
+    {
+        if (_isDisplayBusy || _demoMode) return;
+        if (!_config.Profile.IsSshConfigured)
+        {
+            ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH Host Alias in Settings first.");
+            return;
+        }
+
+        SetDisplayBusy(true, busyMsg);
+        try
+        {
+            CommandResult res = await action(_windowCts.Token);
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Display", res.Message));
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            SetDisplayBusy(false, string.Empty);
+        }
+
+        await RefreshDisplayStatusAsync(quiet: true);
+    }
+
+    private void SetDisplayBusy(bool busy, string message)
+    {
+        _isDisplayBusy = busy;
+        RefreshDisplayBtn.IsEnabled = !busy;
+        ModeDeskBtn.IsEnabled = !busy;
+        ModeMoonlightBtn.IsEnabled = !busy;
+        ModeServerBtn.IsEnabled = !busy;
+        DispWakeScreenBtn.IsEnabled = !busy;
+        DispMonitorOffBtn.IsEnabled = !busy;
+        DispRestartExplorerBtn.IsEnabled = !busy;
+
+        if (busy && !string.IsNullOrWhiteSpace(message))
+        {
+            DisplayBusyText.Text = message;
+            DisplayBusyStrip.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            DisplayBusyStrip.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void RenderDisplayUi()
+    {
+        var snap = _displaySnapshot;
+        DisplayModePreset mode = RemoteDisplayController.InferDisplayMode(snap);
+
+        var (modeBgKey, modeBorderKey, modeFgKey, modeLabel) = mode switch
+        {
+            DisplayModePreset.DeskMonitor => ("ChipFillBrush", "NavPillActiveBorderBrush", "ChipTextBrush", "Desk Monitor"),
+            DisplayModePreset.MoonlightVdd => ("SleepBgBrush", "SleepBorderBrush", "SleepAccentBrush", "Moonlight · VDD"),
+            DisplayModePreset.HeadlessServer => ("OnlineBgBrush", "OnlineBorderBrush", "OnlineAccentBrush", "Headless Server"),
+            DisplayModePreset.Hybrid => ("BootingBgBrush", "BootingBorderBrush", "BootingAccentBrush", "Hybrid (Dual)"),
+            _ => ("OfflineBgBrush", "OfflineBorderBrush", "OfflineAccentBrush", "Not Scanned")
+        };
+
+        DisplayModeBadge.Background = GetBrush(modeBgKey);
+        DisplayModeBadge.BorderBrush = GetBrush(modeBorderKey);
+        DisplayModeBadgeDot.Fill = GetBrush(modeFgKey);
+        DisplayModeBadgeText.Foreground = GetBrush(modeFgKey);
+        DisplayModeBadgeText.Text = modeLabel;
+
+        NavDisplayIcon.Foreground = mode == DisplayModePreset.Unknown
+            ? GetBrush(_activeTab == 1 ? "TextPrimaryBrush" : "TextSecondaryBrush")
+            : GetBrush(modeFgKey);
+
+        DisplayHeroCard.BorderBrush = mode == DisplayModePreset.Unknown
+            ? GetBrush("CardBorderBrush")
+            : GetBrush(modeBorderKey);
+
+        // Highlight active mode switcher card
+        ApplyModeCardStyle(ModeDeskCard, ModeDeskActivePill, mode == DisplayModePreset.DeskMonitor, "NavPillActiveBorderBrush", "ChipFillBrush", "ChipTextBrush");
+        ApplyModeCardStyle(ModeMoonlightCard, ModeMoonlightActivePill, mode == DisplayModePreset.MoonlightVdd, "SleepBorderBrush", "SleepBgBrush", "SleepAccentBrush");
+        ApplyModeCardStyle(ModeServerCard, ModeServerActivePill, mode == DisplayModePreset.HeadlessServer, "OnlineBorderBrush", "OnlineBgBrush", "OnlineAccentBrush");
+
+        if (snap is null)
+        {
+            DisplayGpuNameText.Text = "Click Refresh to inspect GPU & displays";
+            DisplayVramSummaryText.Text = "Reads live VRAM usage, Virtual Display Driver, Explorer & Sunshine over SSH";
+            DisplayVramPctText.Text = "—";
+            DisplayVramBar.Value = 0;
+            DisplayHardwareChipsPanel.Children.Clear();
+            DisplayOutputsPanel.Children.Clear();
+            DisplayOutputsPanel.Children.Add(new TextBlock
+            {
+                Text = "No scan data yet. Click Refresh or select a mode above.",
+                FontSize = 11.5,
+                Foreground = GetBrush("TextSecondaryBrush")
+            });
+            DisplayVramProcsPanel.Children.Clear();
+            DisplayVramProcsPanel.Children.Add(new TextBlock
+            {
+                Text = "Per-process GPU VRAM usage (like htop) will appear here once scanned.",
+                FontSize = 11.5,
+                Foreground = GetBrush("TextSecondaryBrush")
+            });
+            return;
+        }
+
+        // GPU Name & Dedicated VRAM Bar
+        DisplayGpuNameText.Text = string.IsNullOrWhiteSpace(snap.GpuName) ? "Remote GPU" : snap.GpuName;
+        string usedStr = RemoteDisplayController.FormatVram(snap.UsedDedicatedVramMb);
+        string totalStr = snap.TotalVramMb > 0 ? RemoteDisplayController.FormatVram(snap.TotalVramMb) : "Unknown";
+        string sharedStr = snap.UsedSharedVramMb > 0.5 ? $" · {RemoteDisplayController.FormatVram(snap.UsedSharedVramMb)} shared" : "";
+        DisplayVramSummaryText.Text = $"{usedStr} / {totalStr} dedicated{sharedStr}";
+
+        double pct = snap.TotalVramMb > 0
+            ? Math.Clamp(snap.UsedDedicatedVramMb * 100.0 / snap.TotalVramMb, 0, 100)
+            : 0;
+        DisplayVramPctText.Text = snap.TotalVramMb > 0 ? $"{pct:0.0}%" : usedStr;
+        DisplayVramBar.Value = Math.Max(pct, snap.UsedDedicatedVramMb > 0 ? 1.5 : 0);
+        DisplayVramBar.Foreground = snap.UsedDedicatedVramMb < 85
+            ? GetBrush("OnlineAccentBrush")
+            : (pct > 70 ? GetBrush("BootingAccentBrush") : GetBrush("ChipTextBrush"));
+
+        // Hardware Status Chips
+        DisplayHardwareChipsPanel.Children.Clear();
+        string vddLabel = !snap.VddDetected ? "VDD: Not found" : (snap.VddEnabled ? "VDD: Active" : "VDD: Disabled");
+        DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+            snap.VddEnabled ? GetBrush("SleepBgBrush") : GetBrush("OfflineBgBrush"),
+            snap.VddEnabled ? GetBrush("SleepAccentBrush") : GetBrush("OfflineAccentBrush"),
+            vddLabel, marginLeft: 0));
+
+        DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+            snap.ExplorerRunning ? GetBrush("ChipFillBrush") : GetBrush("OnlineBgBrush"),
+            snap.ExplorerRunning ? GetBrush("ChipTextBrush") : GetBrush("OnlineAccentBrush"),
+            snap.ExplorerRunning ? "Shell: Running" : "Shell: Suspended", marginLeft: 6));
+
+        if (snap.SunshineInstalled)
+        {
+            string sunLabel = snap.SunshineRunning
+                ? (string.IsNullOrWhiteSpace(snap.SunshineOutputName) ? "Sunshine: On" : $"Sunshine: {snap.SunshineOutputName}")
+                : "Sunshine: Off";
+            DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                snap.SunshineRunning ? GetBrush("OnlineBgBrush") : GetBrush("OfflineBgBrush"),
+                snap.SunshineRunning ? GetBrush("OnlineAccentBrush") : GetBrush("OfflineAccentBrush"),
+                sunLabel, marginLeft: 6));
+        }
+
+        // Active Displays List
+        DisplayOutputsPanel.Children.Clear();
+        if (snap.ActiveDisplays.Count == 0)
+        {
+            DisplayOutputsPanel.Children.Add(new Border
+            {
+                Background = GetBrush("OnlineBgBrush"),
+                BorderBrush = GetBrush("OnlineBorderBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 7, 10, 7),
+                Child = new TextBlock
+                {
+                    Text = "0 active displays — Headless mode (no virtual or desktop outputs rendering)",
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = GetBrush("OnlineAccentBrush"),
+                    TextWrapping = TextWrapping.Wrap
+                }
+            });
+        }
+        else
+        {
+            foreach (var disp in snap.ActiveDisplays)
+            {
+                var row = new Border
+                {
+                    Background = GetBrush("SubtleSurfaceBrush"),
+                    BorderBrush = GetBrush("DividerBrush"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(9),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Margin = new Thickness(0, 0, 0, 6)
+                };
+
+                var g = new Grid();
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                var titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                titleLine.Children.Add(new TextBlock
+                {
+                    Text = disp.DisplayTitle,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = GetBrush("TextPrimaryBrush"),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                titleLine.Children.Add(CreateStatusPill(
+                    disp.IsVirtual ? GetBrush("SleepBgBrush") : GetBrush("ChipFillBrush"),
+                    disp.IsVirtual ? GetBrush("SleepAccentBrush") : GetBrush("ChipTextBrush"),
+                    disp.IsVirtual ? "Virtual VDD" : "Physical",
+                    marginLeft: 6));
+                if (disp.Primary)
+                {
+                    titleLine.Children.Add(CreateStatusPill(
+                        GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"), "Primary", marginLeft: 5));
+                }
+                left.Children.Add(titleLine);
+
+                left.Children.Add(new TextBlock
+                {
+                    Text = $"{disp.GdiName}  •  {disp.ResolutionSummary}",
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    FontSize = 10.5,
+                    Foreground = GetBrush("TextSecondaryBrush"),
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+                Grid.SetColumn(left, 0);
+                g.Children.Add(left);
+
+                row.Child = g;
+                DisplayOutputsPanel.Children.Add(row);
+            }
+        }
+
+        // Top GPU VRAM Consumers (htop-style sorted descending)
+        DisplayVramProcsPanel.Children.Clear();
+        if (snap.TopVramProcesses.Count == 0)
+        {
+            DisplayVramProcsPanel.Children.Add(new TextBlock
+            {
+                Text = "0 MB dedicated GPU VRAM in use across processes!",
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetBrush("OnlineAccentBrush")
+            });
+            return;
+        }
+
+        double maxProcMb = Math.Max(snap.TopVramProcesses.Max(p => p.DedicatedMb), 50.0);
+        foreach (var proc in snap.TopVramProcesses.Take(8))
+        {
+            var item = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            item.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            item.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(95) });
+            item.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(74) });
+
+            var nameStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            nameStack.Children.Add(new TextBlock
+            {
+                Text = proc.Name,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetBrush("TextPrimaryBrush"),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            nameStack.Children.Add(new TextBlock
+            {
+                Text = $" ({proc.Pid})",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 10,
+                Foreground = GetBrush("TextMutedBrush"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Grid.SetColumn(nameStack, 0);
+            item.Children.Add(nameStack);
+
+            var bar = new ProgressBar
+            {
+                Height = 5,
+                Minimum = 0,
+                Maximum = maxProcMb,
+                Value = proc.DedicatedMb,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = GetBrush("DividerBrush"),
+                BorderThickness = new Thickness(0),
+                Foreground = proc.DedicatedMb >= 100
+                    ? GetBrush("BootingAccentBrush")
+                    : (proc.DedicatedMb >= 25 ? GetBrush("ChipTextBrush") : GetBrush("OnlineAccentBrush"))
+            };
+            Grid.SetColumn(bar, 1);
+            item.Children.Add(bar);
+
+            var mbText = new TextBlock
+            {
+                Text = RemoteDisplayController.FormatVram(proc.DedicatedMb),
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = proc.DedicatedMb >= 100 ? GetBrush("BootingAccentBrush") : GetBrush("TextSecondaryBrush")
+            };
+            Grid.SetColumn(mbText, 2);
+            item.Children.Add(mbText);
+
+            DisplayVramProcsPanel.Children.Add(item);
+        }
+    }
+
+    private void ApplyModeCardStyle(Border card, Border activePill, bool isActive, string borderKey, string pillBgKey, string pillFgKey)
+    {
+        card.BorderBrush = isActive ? GetBrush(borderKey) : GetBrush("CardBorderBrush");
+        card.BorderThickness = new Thickness(isActive ? 1.5 : 1.0);
+        activePill.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        if (isActive)
+        {
+            activePill.Background = GetBrush(pillBgKey);
+            if (activePill.Child is TextBlock tb) tb.Foreground = GetBrush(pillFgKey);
+        }
+    }
+}

@@ -124,6 +124,15 @@ public static class ConfigImportExport
                 autoReconnect = config.Bridge.AutoReconnect,
                 autoConnectOnLaunch = config.Bridge.AutoConnectOnLaunch
             },
+            display = new
+            {
+                manageSunshine = config.Display.ManageSunshine,
+                syncSunshineOutput = config.Display.SyncSunshineOutput,
+                suspendShellInServerMode = config.Display.SuspendShellInServerMode,
+                trimOverlaysInServerMode = config.Display.TrimOverlaysInServerMode,
+                recycleDwmInServerMode = config.Display.RecycleDwmInServerMode,
+                preferredVddInstanceId = config.Display.PreferredVddInstanceId
+            },
             themeMode = androidTheme
         };
 
@@ -203,6 +212,13 @@ public static class ConfigImportExport
                     result.Bridge.AutoReconnect = br.AutoReconnect;
                     result.Bridge.AutoConnectOnLaunch = br.AutoConnectOnLaunch;
                 }
+            }
+
+            if (TryGetPropertyCI(root, "display", out JsonElement dispEl) && dispEl.ValueKind == JsonValueKind.Object)
+            {
+                var disp = JsonSerializer.Deserialize<DisplaySettings>(dispEl.GetRawText(), ReadOptions);
+                if (disp is not null)
+                    result.Display = disp;
             }
 
             if (TryGetPropertyCI(root, "themeMode", out JsonElement tmEl) && tmEl.ValueKind == JsonValueKind.String)
@@ -430,6 +446,7 @@ public sealed class ConfigService
         config.ScriptServices ??= [];
         config.Bridge ??= new BridgeSettings();
         config.Bridge.EnsureMigrated();
+        config.Display ??= new DisplaySettings();
 
         if (config.Profile.SshPort is <= 0 or > 65535) config.Profile.SshPort = 22;
         if (config.Profile.WolPort is <= 0 or > 65535) config.Profile.WolPort = 9;

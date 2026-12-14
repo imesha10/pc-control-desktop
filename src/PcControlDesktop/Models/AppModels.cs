@@ -185,6 +185,78 @@ public sealed class BridgeSettings
     }
 }
 
+public enum DisplayModePreset
+{
+    Unknown,
+    DeskMonitor,
+    MoonlightVdd,
+    HeadlessServer,
+    Hybrid
+}
+
+public sealed class DisplaySettings
+{
+    public bool ManageSunshine { get; set; } = true;
+    public bool SyncSunshineOutput { get; set; } = true;
+    public bool SuspendShellInServerMode { get; set; } = true;
+    public bool TrimOverlaysInServerMode { get; set; } = true;
+    public bool RecycleDwmInServerMode { get; set; } = true;
+    public string PreferredVddInstanceId { get; set; } = string.Empty;
+}
+
+public sealed class RemoteDisplayOutput
+{
+    public string GdiName { get; set; } = string.Empty;
+    public string FriendlyName { get; set; } = string.Empty;
+    public string MonitorDevicePath { get; set; } = string.Empty;
+    public string AdapterName { get; set; } = string.Empty;
+    public bool IsVirtual { get; set; }
+    public bool Active { get; set; }
+    public bool Primary { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public int RefreshHz { get; set; }
+
+    [JsonIgnore]
+    public string DisplayTitle => !string.IsNullOrWhiteSpace(FriendlyName)
+        ? FriendlyName
+        : (IsVirtual ? "Virtual Display" : "Monitor");
+
+    [JsonIgnore]
+    public string ResolutionSummary => Width > 0 && Height > 0
+        ? (RefreshHz > 0 ? $"{Width}×{Height} @ {RefreshHz} Hz" : $"{Width}×{Height}")
+        : "Active";
+}
+
+public sealed class RemoteGpuVramProcess
+{
+    public int Pid { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public double DedicatedMb { get; set; }
+}
+
+public sealed class RemoteDisplaySnapshot
+{
+    public string GpuName { get; set; } = string.Empty;
+    public double TotalVramMb { get; set; }
+    public double UsedDedicatedVramMb { get; set; }
+    public double UsedSharedVramMb { get; set; }
+    public bool VddDetected { get; set; }
+    public string VddFriendlyName { get; set; } = string.Empty;
+    public string VddInstanceId { get; set; } = string.Empty;
+    public bool VddEnabled { get; set; }
+    public bool PhysicalMonitorConnected { get; set; }
+    public string PhysicalMonitorName { get; set; } = string.Empty;
+    public bool ExplorerRunning { get; set; }
+    public bool SunshineInstalled { get; set; }
+    public bool SunshineRunning { get; set; }
+    public string SunshineOutputName { get; set; } = string.Empty;
+    public bool InteractiveSessionActive { get; set; }
+    public List<RemoteDisplayOutput> ActiveDisplays { get; set; } = [];
+    public List<RemoteGpuVramProcess> TopVramProcesses { get; set; } = [];
+    public DateTime CapturedAt { get; set; } = DateTime.Now;
+}
+
 public sealed class AppConfig
 {
     public PcProfile Profile { get; set; } = new();
@@ -193,6 +265,7 @@ public sealed class AppConfig
     public List<ManagedWindowsService> WindowsServices { get; set; } = DefaultWindowsServices();
     public List<ManagedScriptService> ScriptServices { get; set; } = [];
     public BridgeSettings Bridge { get; set; } = new();
+    public DisplaySettings Display { get; set; } = new();
 
     public static List<ManagedWindowsService> DefaultWindowsServices() =>
     [

@@ -1781,6 +1781,7 @@ public partial class MainWindow
             _suppressInputEvents = true;
             PopulateSettingsInputs();
             PopulateBridgeInputs();
+            PopulateDisplayOptions();
             _suppressInputEvents = false;
 
             ApplyProfileToUi();

@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private readonly ConfigService _configService = new();
     private readonly PowerController _powerController = new();
     private readonly RemoteServicesController _servicesController = new();
+    private readonly RemoteDisplayController _displayController = new();
     private readonly SshTunnelService _tunnel = new();
     private readonly TrayIconManager _tray;
     private readonly DispatcherTimer _pollTimer;
@@ -36,12 +37,14 @@ public partial class MainWindow : Window
     private string _busyPowerLabel = string.Empty;
     private bool _isPowerBusy;
     private bool _isServicesBusy;
+    private bool _isDisplayBusy;
     private bool _isQuitting;
     private bool _suppressInputEvents = true;
     private bool _isLogExpanded;
     private int _activeTab;
     private int _servicesSubTab;
     private bool _servicesLoadedOnce;
+    private bool _displayLoadedOnce;
     private bool _remoteBrowserLoaded;
     private readonly bool _demoMode;
     private readonly string? _demoCaptureDir;
@@ -54,6 +57,7 @@ public partial class MainWindow : Window
     private bool _isScanningPorts;
     private readonly HashSet<string> _collapsedForwardGroups = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, TunnelRuntimeState>? _demoTunnelStates;
+    private RemoteDisplaySnapshot? _displaySnapshot;
     private RemoteSshdInfo? _remoteSshdInfo;
     private List<SshConfigService.SshHostEntry> _discoveredHosts = [];
 
@@ -102,6 +106,7 @@ public partial class MainWindow : Window
 
         PopulateSettingsInputs();
         PopulateBridgeInputs();
+        PopulateDisplayOptions();
         _suppressInputEvents = false;
 
         ApplyProfileToUi();
@@ -109,6 +114,7 @@ public partial class MainWindow : Window
         SwitchServicesSubTab(0);
         UpdateThemeSwatchSelection();
         RefreshBridgeUi();
+        RenderDisplayUi();
 
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Info, "App",
             $"PC Control Desktop ready ({_config.Profile.DisplayName})"));
@@ -149,6 +155,7 @@ public partial class MainWindow : Window
         RenderScriptServiceCards();
         RenderRemoteKeysPanel();
         RefreshBridgeUi();
+        RenderDisplayUi();
     }
 
     private void ApplyDwmMica()
@@ -166,7 +173,7 @@ public partial class MainWindow : Window
     private void WireTrayEvents()
     {
         _tray.RestoreRequested += () => Dispatcher.BeginInvoke(RestoreFromTray);
-        _tray.OpenServicesRequested += () => Dispatcher.BeginInvoke(() => { RestoreFromTray(); SwitchTab(1); });
+        _tray.OpenServicesRequested += () => Dispatcher.BeginInvoke(() => { RestoreFromTray(); SwitchTab(2); });
         _tray.WakeRequested += () => Dispatcher.BeginInvoke(async () => await ExecuteWakeAsync());
         _tray.SleepRequested += () => Dispatcher.BeginInvoke(async () => await ExecuteSleepAsync());
         _tray.ShutdownRequested += () => Dispatcher.BeginInvoke(async () =>
@@ -254,13 +261,15 @@ public partial class MainWindow : Window
             else if (e.Key == Key.D2) { SwitchTab(1); e.Handled = true; }
             else if (e.Key == Key.D3) { SwitchTab(2); e.Handled = true; }
             else if (e.Key == Key.D4) { SwitchTab(3); e.Handled = true; }
+            else if (e.Key == Key.D5) { SwitchTab(4); e.Handled = true; }
         }
         else if (e.Key == Key.F5)
         {
             e.Handled = true;
             if (_activeTab == 0) _ = RefreshPowerStatusAsync(quiet: false, alsoRefreshServices: true);
-            else if (_activeTab == 1) _ = RefreshAllServicesAsync(quiet: false);
-            else if (_activeTab == 2) _ = _tunnel.ProbeAllActiveAsync();
+            else if (_activeTab == 1) _ = RefreshDisplayStatusAsync(quiet: false);
+            else if (_activeTab == 2) _ = RefreshAllServicesAsync(quiet: false);
+            else if (_activeTab == 3) _ = _tunnel.ProbeAllActiveAsync();
         }
     }
 
@@ -270,21 +279,26 @@ public partial class MainWindow : Window
             SwitchTab(idx);
     }
 
-    private void OnJumpToServicesClick(object sender, RoutedEventArgs e) => SwitchTab(1);
-    private void OnJumpToBridgeClick(object sender, RoutedEventArgs e) => SwitchTab(2);
+    private void OnJumpToServicesClick(object sender, RoutedEventArgs e) => SwitchTab(2);
+    private void OnJumpToBridgeClick(object sender, RoutedEventArgs e) => SwitchTab(3);
 
     private void SwitchTab(int index)
     {
         _activeTab = index;
         PowerPage.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
-        ServicesPage.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
-        BridgePage.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
-        SettingsPage.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
+        DisplayPage.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
+        ServicesPage.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
+        BridgePage.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPage.Visibility = index == 4 ? Visibility.Visible : Visibility.Collapsed;
 
         MainScrollViewer.ScrollToTop();
         UpdateNavTabStyles();
 
-        if (index == 1 && !_servicesLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsSshConfigured)
+        if (index == 1 && !_displayLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsSshConfigured)
+        {
+            _ = RefreshDisplayStatusAsync(quiet: true);
+        }
+        else if (index == 2 && !_servicesLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsSshConfigured)
         {
             _ = RefreshAllServicesAsync(quiet: true);
         }
@@ -292,7 +306,7 @@ public partial class MainWindow : Window
 
     private void UpdateNavTabStyles()
     {
-        Button[] tabs = [TabPowerBtn, TabServicesBtn, TabBridgeBtn, TabSettingsBtn];
+        Button[] tabs = [TabPowerBtn, TabDisplayBtn, TabServicesBtn, TabBridgeBtn, TabSettingsBtn];
         for (int i = 0; i < tabs.Length; i++)
         {
             bool selected = i == _activeTab;
@@ -354,7 +368,7 @@ public partial class MainWindow : Window
         if (SetupCalloutBtn.Tag as string == "detectmac")
             _ = ExecuteAutoDetectMacAsync();
         else
-            SwitchTab(3);
+            SwitchTab(4);
     }
 
     private async Task RefreshPowerStatusAsync(bool quiet, bool alsoRefreshServices)
@@ -1161,6 +1175,31 @@ public partial class MainWindow : Window
                 null, null, null)
         };
 
+        _displaySnapshot = new RemoteDisplaySnapshot
+        {
+            GpuName = "Intel(R) Arc(TM) A770 Graphics",
+            TotalVramMb = 16258,
+            UsedDedicatedVramMb = 14.5,
+            UsedSharedVramMb = 18.2,
+            VddDetected = true,
+            VddFriendlyName = "Virtual Display Driver",
+            VddInstanceId = @"ROOT\DISPLAY\0000",
+            VddEnabled = false,
+            PhysicalMonitorConnected = false,
+            ExplorerRunning = false,
+            SunshineInstalled = true,
+            SunshineRunning = false,
+            SunshineOutputName = @"\\.\DISPLAY7",
+            InteractiveSessionActive = true,
+            ActiveDisplays = [],
+            TopVramProcesses =
+            [
+                new RemoteGpuVramProcess { Pid = 3796, Name = "dwm", DedicatedMb = 8.0 },
+                new RemoteGpuVramProcess { Pid = 4, Name = "System", DedicatedMb = 4.0 },
+                new RemoteGpuVramProcess { Pid = 1180, Name = "csrss", DedicatedMb = 0.5 }
+            ]
+        };
+
         ApplyProfileToUi();
         ApplyPowerStateVisuals();
         RenderPinnedServicesOnHome();
@@ -1168,9 +1207,11 @@ public partial class MainWindow : Window
         RenderScriptServiceCards();
         RenderRemoteKeysPanel();
         RefreshBridgeUi();
+        RenderDisplayUi();
 
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[InferZero LLM] Active: 127.0.0.1:18080 → WORKSTATION:127.0.0.1:18080"));
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[Sunshine] Active: https://127.0.0.1:47990 → WORKSTATION:127.0.0.1:47990"));
+        AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Display", "Headless Server mode active (14.5 MB / 15.88 GB VRAM used)."));
 
         if (!string.IsNullOrWhiteSpace(_demoCaptureDir))
         {
@@ -1181,13 +1222,16 @@ public partial class MainWindow : Window
             await CaptureCurrentViewAsync(System.IO.Path.Combine(_demoCaptureDir, "screen-power.png"));
 
             SwitchTab(1);
+            await CaptureCurrentViewAsync(System.IO.Path.Combine(_demoCaptureDir, "screen-display.png"));
+
+            SwitchTab(2);
             SwitchServicesSubTab(1); // Showcase Apps & Scripts with InferZero model selector!
             await CaptureCurrentViewAsync(System.IO.Path.Combine(_demoCaptureDir, "screen-services.png"));
 
-            SwitchTab(2);
+            SwitchTab(3);
             await CaptureCurrentViewAsync(System.IO.Path.Combine(_demoCaptureDir, "screen-bridge.png"));
 
-            SwitchTab(3);
+            SwitchTab(4);
             await CaptureCurrentViewAsync(System.IO.Path.Combine(_demoCaptureDir, "screen-settings.png"));
 
             _isQuitting = true;

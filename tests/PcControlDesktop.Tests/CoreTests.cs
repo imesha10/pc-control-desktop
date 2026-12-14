@@ -92,18 +92,29 @@ public sealed class CoreTests
                     new PortForwardRule { Id = "f3", Name = "ComfyUI Redirect", LocalPort = 3000, RemotePort = 8188, Enabled = false }
                 ],
                 AutoReconnect = true
+            },
+            Display = new DisplaySettings
+            {
+                ManageSunshine = true,
+                SyncSunshineOutput = true,
+                SuspendShellInServerMode = true,
+                TrimOverlaysInServerMode = false,
+                RecycleDwmInServerMode = true
             }
         };
 
         string exported = ConfigImportExport.ExportUnifiedJson(original);
         Assert.Contains("\"profile\"", exported);
         Assert.Contains("\"forwards\"", exported);
+        Assert.Contains("\"display\"", exported);
         Assert.Contains("\"useHttps\": true", exported);
         Assert.Contains("\"AMOLED\"", exported);
 
         AppConfig reimported = ConfigImportExport.ImportJson(exported, new AppConfig());
         Assert.Equal("Studio Rig", reimported.Profile.DisplayName);
         Assert.Equal(3, reimported.Bridge.Forwards.Count);
+        Assert.True(reimported.Display.SyncSunshineOutput);
+        Assert.False(reimported.Display.TrimOverlaysInServerMode);
         Assert.Equal(18080, reimported.Bridge.Forwards[0].LocalPort);
         Assert.True(reimported.Bridge.Forwards[0].Enabled);
         Assert.False(reimported.Bridge.Forwards[0].UseHttps);
@@ -318,5 +329,71 @@ public sealed class CoreTests
         Assert.Equal("ssh-ed25519", parsed!.KeyType);
         Assert.Equal("pc-control@mobile", parsed.Comment);
         Assert.StartsWith("SHA256:", parsed.FingerprintSha256);
+    }
+
+    [Fact]
+    public void RemoteDisplayController_ParsesSnapshotInfersAllModesAndFormatsVram()
+    {
+        const string sampleJson = """
+        {
+          "gpuName": "Intel(R) Arc(TM) A770 Graphics",
+          "totalVramMb": 16258,
+          "usedDedicatedVramMb": 295.2,
+          "usedSharedVramMb": 64.1,
+          "vddDetected": true,
+          "vddFriendlyName": "Virtual Display Driver",
+          "vddInstanceId": "ROOT\\DISPLAY\\0000",
+          "vddEnabled": true,
+          "physicalMonitorConnected": false,
+          "explorerRunning": true,
+          "sunshineInstalled": true,
+          "sunshineRunning": true,
+          "sunshineOutputName": "\\\\.\\DISPLAY7",
+          "interactiveSessionActive": true,
+          "activeDisplays": [
+            {"gdiName": "\\\\.\\DISPLAY7", "friendlyName": "VDD by MTT", "isVirtual": true, "active": true, "primary": true, "width": 1920, "height": 1080, "refreshHz": 60}
+          ],
+          "topVramProcesses": [
+            {"pid": 1780, "name": "dwm", "dedicatedMb": 139.4},
+            {"pid": 2456, "name": "explorer", "dedicatedMb": 231.8}
+          ]
+        }
+        """;
+
+        var snap = RemoteDisplayController.ParseDisplaySnapshotJson(sampleJson);
+        Assert.NotNull(snap);
+        Assert.Equal("Intel(R) Arc(TM) A770 Graphics", snap!.GpuName);
+        Assert.Equal(DisplayModePreset.MoonlightVdd, RemoteDisplayController.InferDisplayMode(snap));
+        Assert.Equal("explorer", snap.TopVramProcesses[0].Name); // Sorted descending!
+        Assert.Equal("15.88 GB", RemoteDisplayController.FormatVram(16258));
+        Assert.Equal("14.5 MB", RemoteDisplayController.FormatVram(14.5));
+
+        // Headless Server inference
+        var serverSnap = new RemoteDisplaySnapshot { VddEnabled = false, ExplorerRunning = false, SunshineRunning = false };
+        Assert.Equal(DisplayModePreset.HeadlessServer, RemoteDisplayController.InferDisplayMode(serverSnap));
+
+        // Desk Monitor inference
+        var deskSnap = new RemoteDisplaySnapshot
+        {
+            VddEnabled = false,
+            ExplorerRunning = true,
+            PhysicalMonitorConnected = true,
+            ActiveDisplays = [new RemoteDisplayOutput { GdiName = @"\\.\DISPLAY1", FriendlyName = "27-inch IPS Monitor", IsVirtual = false, Active = true }]
+        };
+        Assert.Equal(DisplayModePreset.DeskMonitor, RemoteDisplayController.InferDisplayMode(deskSnap));
+
+        // Hybrid inference (both physical + VDD active)
+        var hybridSnap = new RemoteDisplaySnapshot
+        {
+            VddEnabled = true,
+            ExplorerRunning = true,
+            PhysicalMonitorConnected = true,
+            ActiveDisplays =
+            [
+                new RemoteDisplayOutput { GdiName = @"\\.\DISPLAY1", IsVirtual = false, Active = true },
+                new RemoteDisplayOutput { GdiName = @"\\.\DISPLAY7", IsVirtual = true, Active = true }
+            ]
+        };
+        Assert.Equal(DisplayModePreset.Hybrid, RemoteDisplayController.InferDisplayMode(hybridSnap));
     }
 }

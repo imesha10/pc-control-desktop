@@ -27,25 +27,30 @@
 
 <table>
   <tr>
-    <td width="25%" align="center" valign="top">
+    <td width="20%" align="center" valign="top">
       <img src="docs/screen-power.png" width="100%" alt="Power Remote Deck" /><br />
       <strong>⚡ Power Deck</strong><br />
-      <sub>Luminous beacon orb, 3-stage WoL boot tracker, S3 Sleep, Restart, S5 Shut Down, pinned services &amp; bridge quick bar</sub>
+      <sub>Luminous beacon orb, 3-stage WoL boot tracker, S3 Sleep, Restart, S5 Shut Down &amp; pinned controls</sub>
     </td>
-    <td width="25%" align="center" valign="top">
+    <td width="20%" align="center" valign="top">
+      <img src="docs/screen-display.png" width="100%" alt="Display Modes and GPU VRAM" /><br />
+      <strong>🖥️ Display &amp; VRAM</strong><br />
+      <sub>Desk Monitor, Moonlight/VDD &amp; Headless Server modes, Sunshine sync &amp; live GPU VRAM monitor</sub>
+    </td>
+    <td width="20%" align="center" valign="top">
       <img src="docs/screen-services.png" width="100%" alt="Services and Local AI Launchers" /><br />
       <strong>🎛️ Services &amp; Apps</strong><br />
-      <sub>Windows services browser + InferZero, SillyTavern &amp; custom script launchers with live model selector &amp; telemetry</sub>
+      <sub>Windows services browser + InferZero, SillyTavern &amp; script launchers with model selector</sub>
     </td>
-    <td width="25%" align="center" valign="top">
+    <td width="20%" align="center" valign="top">
       <img src="docs/screen-bridge.png" width="100%" alt="Loopback SSH Port Bridge" /><br />
-      <strong>🌉 Multi-Port SSH Bridge</strong><br />
-      <sub>Grouped multi-port app sections, auto-detected <code>HTTPS</code>/<code>HTTP</code>/LLM tunnels, custom redirects &amp; non-hardcoded Auto-Scan</sub>
+      <strong>🌉 Multi-Port Bridge</strong><br />
+      <sub>Grouped multi-port app cards, auto-detected <code>HTTPS</code>/<code>HTTP</code>/LLM tunnels &amp; Auto-Scan</sub>
     </td>
-    <td width="25%" align="center" valign="top">
+    <td width="20%" align="center" valign="top">
       <img src="docs/screen-settings.png" width="100%" alt="Settings, Themes and Remote Keys" /><br />
       <strong>⚙️ Settings &amp; Keys</strong><br />
-      <sub>Live theme swatches, SSH MAC auto-detect, remote <code>authorized_keys</code> inspector/revoker &amp; Android JSON sync</sub>
+      <sub>Live theme swatches, SSH MAC auto-detect, remote <code>authorized_keys</code> inspector &amp; JSON sync</sub>
     </td>
   </tr>
 </table>
@@ -86,12 +91,12 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🪟 Windows 11 Craft &amp; Ecosystem</h3>
+      <h3>🪟 Display Modes, GPU VRAM &amp; Windows 11 Craft</h3>
       <ul>
-        <li><strong>Native Windows 11 Fluent UI:</strong> True DWM Mica backdrop, rounded window corners, Per-Monitor V2 DPI scaling, keyboard shortcuts (<code>Ctrl+1..4</code>, <code>F5</code>), and quick <strong>Remote Desktop</strong> launcher.</li>
-        <li><strong>4 Live Theme Palettes:</strong> Switch instantly between <strong>Auto (Windows 11)</strong>, <strong>Dark Mica</strong>, <strong>Midnight OLED</strong>, and <strong>Light Mica</strong>.</li>
-        <li><strong>Remote SSH Key Inspector:</strong> Test SSH login, inspect active <code>authorized_keys</code> / <code>administrators_authorized_keys</code> with SHA-256 fingerprints, verify <code>PasswordAuthentication</code>, and revoke stale device keys.</li>
-        <li><strong>Seamless Config Sync:</strong> Export/Import unified JSON compatible with the <a href="https://github.com/imesha10/pc-control"><strong>PC Control Android app</strong></a>, plus legacy <em>Wake and Sleep Console</em> and <em>LoopBridge</em> configs.</li>
+        <li><strong>3 One-Click Display Modes:</strong> Switch seamlessly between <strong>Desk Monitor Only</strong> (disables Virtual Display Driver, restores desktop &amp; wakes physical screen), <strong>Moonlight / Sunshine (VDD)</strong> (enables VDD, isolates virtual display, auto-syncs <code>sunshine.conf</code> <code>output_name</code> &amp; starts streaming), and <strong>Headless Server</strong> (disables VDD, powers off monitor, suspends Explorer/overlays &amp; recycles DWM to cut idle VRAM from ~300 MB down to ~20 MB).</li>
+        <li><strong>Live GPU VRAM Monitor (<code>htop</code>-Style):</strong> Inspect total/used GPU VRAM and top per-process VRAM consumers over SSH, plus one-click <strong>Wake Screen</strong>, <strong>Monitor Off</strong>, and <strong>Restore Desktop</strong> tools.</li>
+        <li><strong>Native Windows 11 Fluent UI &amp; 4 Themes:</strong> True DWM Mica backdrop, rounded window corners, keyboard shortcuts (<code>Ctrl+1..5</code>, <code>F5</code>), and <strong>Auto</strong>, <strong>Dark Mica</strong>, <strong>Midnight OLED</strong>, and <strong>Light Mica</strong> themes.</li>
+        <li><strong>Remote SSH Key Inspector &amp; JSON Sync:</strong> Inspect/revoke remote <code>authorized_keys</code> with SHA-256 fingerprints and export/import unified JSON compatible with <a href="https://github.com/imesha10/pc-control"><strong>PC Control Android</strong></a>, <em>Wake and Sleep Console</em>, and <em>LoopBridge</em>.</li>
       </ul>
     </td>
   </tr>
@@ -209,24 +214,24 @@ Every push to `main` or version tag (`v*`) triggers [`.github/workflows/release-
 pc-control-desktop/
 ├── .github/workflows/release-windows.yml  # Automated tests, 3x Windows 11 packages & per-version Releases
 ├── installer/PcControlDesktop.iss         # Inno Setup 6 Windows 11 per-user installer script
-├── docs/                                  # Hero banner, app icon, 4-tab screenshots & tray showcase
+├── docs/                                  # Hero banner, app icon, 5-tab screenshots & tray showcase
 ├── config.example.json                    # Safe starter config template
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (19 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (20 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
     ├── Dialogs/                           # PortForwardDialog, ScriptEditorDialog & JsonImportDialog (Mica chrome)
     ├── Interop/                           # DWM Mica/OLED backdrop, Kernel Job Object, TCP PID verifier
-    ├── Models/                            # Unified profile, services, script launchers & bridge models
-    ├── Services/                          # PowerController, RemoteServicesController, SshTunnelService,
-    │                                      # EndpointMonitorService, ConfigService, SshConfigService,
-    │                                      # StartupService, TrayIconRenderer & TrayIconManager
+    ├── Models/                            # Unified profile, display, services, script launchers & bridge models
+    ├── Services/                          # PowerController, RemoteDisplayController, RemoteServicesController,
+    │                                      # SshTunnelService, EndpointMonitorService, ConfigService,
+    │                                      # SshConfigService, StartupService, TrayIconRenderer & TrayIconManager
     ├── App.xaml / .cs                     # Single-instance mutex, CLI flags & live OS theme sync
     ├── ThemeManager.cs                    # Auto, Dark Mica, Midnight OLED & Light Mica palettes
     ├── TrayMenuWindow.xaml / .cs          # Native Windows 11 Fluent tray flyout menu
-    └── MainWindow.xaml / .cs              # 4-tab Fluent command center (Power, Services, Bridge, Settings)
+    └── MainWindow.xaml / .cs              # 5-tab Fluent command center (Power, Display, Services, Bridge, Settings)
 ```
 
 </details>
