@@ -497,6 +497,116 @@ ConvertTo-Json -InputObject $snap -Depth 5 -Compress
         }
     }
 
+    /// <summary>
+    /// Fast lightweight GPU VRAM & process telemetry query (~0.4s, zero Session 1 tasks,
+    /// zero C# compilation, never wakes sleeping monitors) designed for 5-second live polling.
+    /// </summary>
+    public async Task<DisplayQueryResult> QueryGpuVramFastAsync(
+        PcProfile profile,
+        DisplaySettings settings,
+        RemoteDisplaySnapshot? previous,
+        CancellationToken ct)
+    {
+        string prefEsc = PowerController.EscapePsSingleQuoted(settings.PreferredVddInstanceId?.Trim() ?? string.Empty);
+        string ps = $@"
+$ProgressPreference = 'SilentlyContinue'
+$usedDed = 0.0
+$usedShr = 0.0
+$topProcs = @()
+try {{
+    $allSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+    $byPid = @{{}}
+    foreach ($s in $allSamples) {{
+        if ($s.CookedValue -le 0) {{ continue }}
+        if ($s.Path -like '*\gpu adapter memory(*)\dedicated usage') {{
+            $usedDed += ([double]$s.CookedValue / 1MB)
+        }} elseif ($s.Path -like '*\gpu adapter memory(*)\shared usage') {{
+            $usedShr += ([double]$s.CookedValue / 1MB)
+        }} elseif ($s.Path -like '*\gpu process memory(*)\dedicated usage' -and $s.InstanceName -match 'pid_(\d+)_') {{
+            $p = [int]$Matches[1]
+            if (-not $byPid.ContainsKey($p)) {{ $byPid[$p] = 0L }}
+            $byPid[$p] += [long]$s.CookedValue
+        }}
+    }}
+    if ($byPid.Count -gt 0) {{
+        $procMap = @{{}}
+        Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
+        $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
+            $mb = [Math]::Round($_.Value / 1MB, 1)
+            if ($mb -ge 0.1) {{
+                [PSCustomObject]@{{
+                    pid         = [int]$_.Key
+                    name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
+                    dedicatedMb = $mb
+                }}
+            }}
+        }})
+    }}
+}} catch {{}}
+
+$prefVdd = '{prefEsc}'
+$vdd = $null
+$allDisp = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
+if (-not [string]::IsNullOrWhiteSpace($prefVdd)) {{
+    $vdd = $allDisp | Where-Object {{ $_.InstanceId -ieq $prefVdd }} | Select-Object -First 1
+}}
+if (-not $vdd) {{
+    $vdd = $allDisp | Where-Object {{
+        $_.InstanceId -match '^ROOT\\(DISPLAY|MTTVDD|IDD|PARSEC|SUDO)' -or
+        $_.FriendlyName -match 'Virtual Display|VDD|Indirect Display|IddSample|Parsec Virtual|Apollo|SudoMaker|Amyuni' -or
+        $_.Manufacturer -match 'MikeTheTech|Parsec|Amyuni|SudoMaker'
+    }} | Select-Object -First 1
+}}
+
+$sunSvc = Get-Service -Name 'SunshineService' -ErrorAction SilentlyContinue
+$expRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Count -gt 0
+
+[PSCustomObject]@{{
+    usedDedicatedVramMb = [Math]::Round($usedDed, 1)
+    usedSharedVramMb    = [Math]::Round($usedShr, 1)
+    vddDetected         = ($null -ne $vdd)
+    vddFriendlyName     = if ($vdd) {{ [string]$vdd.FriendlyName }} else {{ '' }}
+    vddInstanceId       = if ($vdd) {{ [string]$vdd.InstanceId }} else {{ '' }}
+    vddEnabled          = ($null -ne $vdd -and $vdd.Status -eq 'OK')
+    explorerRunning     = $expRunning
+    sunshineInstalled   = ($null -ne $sunSvc)
+    sunshineRunning     = ($null -ne $sunSvc -and $sunSvc.Status -eq 'Running')
+    topVramProcesses    = @($topProcs)
+}} | ConvertTo-Json -Depth 4 -Compress
+";
+
+        var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 10, ct);
+        if (!ok)
+            return new DisplayQueryResult(false, err, null);
+
+        try
+        {
+            var fast = ParseDisplaySnapshotJson(stdOut);
+            if (fast is null)
+                return new DisplayQueryResult(false, "Empty VRAM response.", null);
+
+            if (previous is not null)
+            {
+                fast.GpuName = previous.GpuName;
+                fast.TotalVramMb = previous.TotalVramMb;
+                fast.PhysicalMonitorConnected = previous.PhysicalMonitorConnected;
+                fast.PhysicalMonitorName = previous.PhysicalMonitorName;
+                fast.SunshineOutputName = previous.SunshineOutputName;
+                fast.InteractiveSessionActive = previous.InteractiveSessionActive;
+                // Keep active displays list unless we know VDD was turned off and shell suspended
+                fast.ActiveDisplays = (!fast.VddEnabled && !fast.ExplorerRunning)
+                    ? []
+                    : previous.ActiveDisplays.Where(d => !d.IsVirtual || fast.VddEnabled).ToList();
+            }
+
+            return new DisplayQueryResult(true, "Live GPU VRAM updated.", fast);
+        }
+        catch (Exception ex)
+        {
+            return new DisplayQueryResult(false, $"Could not parse live VRAM: {ex.Message}", null);
+        }
+    }
+
     public async Task<DisplayQueryResult> SwitchDisplayModeAsync(
         PcProfile profile,
         DisplayModePreset targetMode,

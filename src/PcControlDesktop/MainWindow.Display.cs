@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using PcControlDesktop.Models;
 using PcControlDesktop.Services;
 
@@ -35,6 +36,96 @@ public partial class MainWindow
 
     private async void OnRefreshDisplayClick(object sender, RoutedEventArgs e)
         => await RefreshDisplayStatusAsync(quiet: false);
+
+    private void OnToggleDisplayLivePollClick(object sender, RoutedEventArgs e)
+    {
+        _displayLiveEnabled = !_displayLiveEnabled;
+        UpdateDisplayPollingState();
+        if (_displayLiveEnabled && !_demoMode)
+            _ = OnDisplayLivePollTickAsync();
+    }
+
+    private void UpdateDisplayPollingState()
+    {
+        bool shouldRun = !_demoMode
+            && _displayLiveEnabled
+            && _activeTab == 1
+            && IsVisible
+            && WindowState != WindowState.Minimized
+            && _config.Profile.IsSshConfigured;
+
+        if (shouldRun)
+        {
+            if (!_displayPollTimer.IsEnabled) _displayPollTimer.Start();
+        }
+        else
+        {
+            if (_displayPollTimer.IsEnabled) _displayPollTimer.Stop();
+        }
+
+        UpdateLivePollPillVisual();
+    }
+
+    private void UpdateLivePollPillVisual()
+    {
+        if (_displayLiveEnabled)
+        {
+            DisplayLiveDot.Fill = GetBrush("OnlineAccentBrush");
+            DisplayLiveText.Text = "Live · 5s";
+            DisplayLiveText.Foreground = GetBrush("OnlineAccentBrush");
+            DisplayLivePillBtn.BorderBrush = GetBrush("OnlineBorderBrush");
+        }
+        else
+        {
+            DisplayLiveDot.Fill = GetBrush("TextMutedBrush");
+            DisplayLiveText.Text = "Paused";
+            DisplayLiveText.Foreground = GetBrush("TextSecondaryBrush");
+            DisplayLivePillBtn.BorderBrush = GetBrush("SecondaryBtnBorderBrush");
+        }
+    }
+
+    private void PulseLiveDot()
+    {
+        var pulse = new DoubleAnimation(1.0, 0.25, TimeSpan.FromMilliseconds(220))
+        {
+            AutoReverse = true,
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+        };
+        DisplayLiveDot.BeginAnimation(OpacityProperty, pulse);
+    }
+
+    private async Task OnDisplayLivePollTickAsync()
+    {
+        if (_demoMode || !_displayLiveEnabled || _activeTab != 1 || !IsVisible || WindowState == WindowState.Minimized)
+            return;
+        if (_isDisplayBusy || _isDisplayLivePolling || _pcState != PcState.Online || !_config.Profile.IsSshConfigured)
+            return;
+
+        // First scan does full display topology + GPU info; subsequent 5s ticks use ultra-fast VRAM poll
+        if (_displaySnapshot is null)
+        {
+            await RefreshDisplayStatusAsync(quiet: true);
+            return;
+        }
+
+        _isDisplayLivePolling = true;
+        try
+        {
+            var res = await _displayController.QueryGpuVramFastAsync(
+                _config.Profile, _config.Display, _displaySnapshot, _windowCts.Token);
+            if (res.Success && res.Snapshot is not null)
+            {
+                _displaySnapshot = res.Snapshot;
+                RenderDisplayUi();
+                PulseLiveDot();
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isDisplayLivePolling = false;
+        }
+    }
 
     private async Task RefreshDisplayStatusAsync(bool quiet)
     {
@@ -231,7 +322,9 @@ public partial class MainWindow
             DisplayVramSummaryText.Text = "Reads live VRAM usage, Virtual Display Driver, Explorer & Sunshine over SSH";
             DisplayVramPctText.Text = "—";
             DisplayVramBar.Value = 0;
+            DisplayVramUpdatedText.Text = "Dedicated · Sorted";
             DisplayHardwareChipsPanel.Children.Clear();
+            UpdateLivePollPillVisual();
             DisplayOutputsPanel.Children.Clear();
             DisplayOutputsPanel.Children.Add(new TextBlock
             {
@@ -264,6 +357,10 @@ public partial class MainWindow
         DisplayVramBar.Foreground = snap.UsedDedicatedVramMb < 85
             ? GetBrush("OnlineAccentBrush")
             : (pct > 70 ? GetBrush("BootingAccentBrush") : GetBrush("ChipTextBrush"));
+        DisplayVramUpdatedText.Text = _displayLiveEnabled
+            ? $"Live · {snap.CapturedAt:h:mm:ss tt}"
+            : $"Snapshot · {snap.CapturedAt:h:mm:ss tt}";
+        UpdateLivePollPillVisual();
 
         // Hardware Status Chips
         DisplayHardwareChipsPanel.Children.Clear();

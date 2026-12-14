@@ -131,32 +131,8 @@
             </Grid>
         </Border>
 
-        <!-- ROW 2: Shared Dismissible Feedback Banner -->
-        <Border x:Name="FeedbackBanner"
-                Grid.Row="2"
-                Visibility="Collapsed"
-                Margin="16,0,16,8"
-                Padding="12,8"
-                CornerRadius="10"
-                Background="{DynamicResource OnlineBgBrush}"
-                BorderBrush="{DynamicResource OnlineBorderBrush}"
-                BorderThickness="1">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Ellipse x:Name="BannerDot" Grid.Column="0" Width="7" Height="7" Fill="{DynamicResource OnlineAccentBrush}" VerticalAlignment="Center" Margin="0,0,9,0" />
-                <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock x:Name="BannerTitleText" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
-                    <TextBlock x:Name="BannerDetailText" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,1,0,0" />
-                </StackPanel>
-                <Button Grid.Column="2" Style="{StaticResource SubtleButton}" Padding="6,3" Margin="6,0,0,0" Click="OnDismissBannerClick" ToolTip="Dismiss">
-                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE711;" FontSize="10" />
-                </Button>
-            </Grid>
-        </Border>
+        <!-- ROW 2: Reserved spacer (notifications now float over content with zero layout shift) -->
+        <Grid Grid.Row="2" Visibility="Collapsed" />
 
         <!-- ROW 3: Page Content Host -->
         <ScrollViewer x:Name="MainScrollViewer"
@@ -490,16 +466,28 @@
                 <!-- ========================================================= -->
                 <StackPanel x:Name="DisplayPage" Visibility="Collapsed">
                     <Grid Margin="2,0,2,10">
-                        <StackPanel VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
                             <TextBlock Text="Display &amp; GPU Modes" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            <TextBlock Text="Switch physical monitor, Virtual Display (VDD), Sunshine &amp; headless VRAM" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,1,0,0" />
+                            <TextBlock Text="Physical monitor, Virtual Display (VDD), Sunshine &amp; live VRAM" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,1,0,0" TextTrimming="CharacterEllipsis" />
                         </StackPanel>
-                        <Button x:Name="RefreshDisplayBtn" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource SecondaryButton}" Padding="10,6" Click="OnRefreshDisplayClick">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <TextBlock Text="Refresh" FontSize="12" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="DisplayLivePillBtn" Style="{StaticResource SecondaryButton}" Padding="8,5" Margin="0,0,6,0" Click="OnToggleDisplayLivePollClick" ToolTip="Live GPU VRAM polling every 5s while this tab is open — click to pause or resume">
+                                <StackPanel Orientation="Horizontal">
+                                    <Ellipse x:Name="DisplayLiveDot" Width="6.5" Height="6.5" Fill="{DynamicResource OnlineAccentBrush}" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                    <TextBlock x:Name="DisplayLiveText" Text="Live · 5s" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource OnlineAccentBrush}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="RefreshDisplayBtn" Style="{StaticResource SecondaryButton}" Padding="9,5" Click="OnRefreshDisplayClick" ToolTip="Run full display topology &amp; VRAM refresh (F5)">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                    <TextBlock Text="Refresh" FontSize="11.5" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
                     </Grid>
 
                     <!-- Live GPU VRAM & Mode Status Hero Card -->
@@ -654,7 +642,7 @@
                         <StackPanel>
                             <Grid Margin="0,0,0,8">
                                 <TextBlock Text="GPU VRAM BY PROCESS" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
-                                <TextBlock Text="Dedicated · Sorted" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                <TextBlock x:Name="DisplayVramUpdatedText" Text="Dedicated · Sorted" FontFamily="Cascadia Mono, Consolas" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                             </Grid>
                             <StackPanel x:Name="DisplayVramProcsPanel" />
                         </StackPanel>
@@ -1332,6 +1320,109 @@
                 </StackPanel>
             </Grid>
         </ScrollViewer>
+
+        <!-- Floating Fluent Glass Toast Overlay (Zero Layout Shift · Hover-to-Pause · Auto-Dismiss) -->
+        <Grid Grid.Row="3"
+              Panel.ZIndex="60"
+              VerticalAlignment="Bottom"
+              HorizontalAlignment="Stretch"
+              Margin="16,0,16,12"
+              IsHitTestVisible="True">
+            <Border x:Name="FeedbackBanner"
+                    Visibility="Collapsed"
+                    Opacity="0"
+                    CornerRadius="12"
+                    Background="{DynamicResource MenuBackgroundBrush}"
+                    BorderBrush="{DynamicResource OnlineBorderBrush}"
+                    BorderThickness="1"
+                    Cursor="Hand"
+                    MouseEnter="OnToastMouseEnter"
+                    MouseLeave="OnToastMouseLeave"
+                    MouseLeftButtonUp="OnToastSurfaceClick">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="ToastSlideTransform" Y="12" />
+                </Border.RenderTransform>
+                <Border.Effect>
+                    <DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="6" Opacity="0.46" Direction="270" />
+                </Border.Effect>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="2.5" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Soft semantic tint wash inside toast -->
+                    <Border x:Name="ToastTintOverlay" Grid.RowSpan="2" CornerRadius="11" Background="{DynamicResource OnlineBgBrush}" Opacity="0.42" IsHitTestVisible="False" />
+
+                    <Grid Grid.Row="0" Margin="11,9,9,9">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Semantic Fluent Icon Medallion -->
+                        <Border x:Name="ToastIconBg"
+                                Grid.Column="0"
+                                Width="26" Height="26"
+                                CornerRadius="8"
+                                Background="{DynamicResource OnlineBgBrush}"
+                                BorderBrush="{DynamicResource OnlineBorderBrush}"
+                                BorderThickness="1"
+                                VerticalAlignment="Center"
+                                Margin="0,0,10,0">
+                            <TextBlock x:Name="ToastIconGlyph"
+                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                       Text="&#xE73E;"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource OnlineAccentBrush}"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center" />
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,6,0">
+                            <TextBlock x:Name="BannerTitleText" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="BannerDetailText" FontSize="10.8" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,1.5,0,0" />
+                        </StackPanel>
+
+                        <Button x:Name="ToastCopyBtn"
+                                Grid.Column="2"
+                                Visibility="Collapsed"
+                                Style="{StaticResource SubtleButton}"
+                                Padding="6,4"
+                                VerticalAlignment="Center"
+                                Margin="0,0,2,0"
+                                Click="OnCopyToastClick"
+                                ToolTip="Copy message to clipboard">
+                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8C8;" FontSize="11" />
+                        </Button>
+
+                        <Button Grid.Column="3"
+                                Style="{StaticResource SubtleButton}"
+                                Padding="6,4"
+                                VerticalAlignment="Center"
+                                Click="OnDismissBannerClick"
+                                ToolTip="Dismiss (Esc)">
+                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE711;" FontSize="9.5" />
+                        </Button>
+                    </Grid>
+
+                    <!-- Smooth Auto-Dismiss Countdown Hairline -->
+                    <Border Grid.Row="1" Margin="6,0,6,0" CornerRadius="1.5" ClipToBounds="True" IsHitTestVisible="False">
+                        <Border x:Name="ToastProgressBar"
+                                Height="2.5"
+                                CornerRadius="1.5"
+                                Background="{DynamicResource OnlineAccentBrush}"
+                                RenderTransformOrigin="0,0.5">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="ToastProgressScale" ScaleX="1" />
+                            </Border.RenderTransform>
+                        </Border>
+                    </Border>
+                </Grid>
+            </Border>
+        </Grid>
 
         <!-- ROW 4: Slim Persistent Footer Bar -->
         <Border Grid.Row="4"

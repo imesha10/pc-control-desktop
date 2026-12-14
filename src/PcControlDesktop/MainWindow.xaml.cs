@@ -25,11 +25,19 @@ public partial class MainWindow : Window
     private readonly SshTunnelService _tunnel = new();
     private readonly TrayIconManager _tray;
     private readonly DispatcherTimer _pollTimer;
+    private readonly DispatcherTimer _displayPollTimer;
     private readonly DispatcherTimer _uptimeTimer;
+    private readonly DispatcherTimer _toastTimer;
     private readonly Storyboard _powerOrbitStoryboard;
     private readonly Storyboard _bridgeSpinStoryboard;
     private readonly List<LogEntry> _logs = [];
     private readonly CancellationTokenSource _windowCts = new();
+    private DateTime _toastDeadlineUtc;
+    private TimeSpan _toastRemaining = TimeSpan.Zero;
+    private bool _toastPersistent;
+    private bool _toastHovered;
+    private string _toastCopyText = string.Empty;
+    private int _toastVersion;
 
     private AppConfig _config;
     private PcState _pcState = PcState.Checking;
@@ -38,6 +46,8 @@ public partial class MainWindow : Window
     private bool _isPowerBusy;
     private bool _isServicesBusy;
     private bool _isDisplayBusy;
+    private bool _isDisplayLivePolling;
+    private bool _displayLiveEnabled = true;
     private bool _isQuitting;
     private bool _suppressInputEvents = true;
     private bool _isLogExpanded;
@@ -101,8 +111,20 @@ public partial class MainWindow : Window
                 await RefreshPowerStatusAsync(quiet: true, alsoRefreshServices: false);
         };
 
+        _displayPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _displayPollTimer.Tick += async (_, _) => await OnDisplayLivePollTickAsync();
+
         _uptimeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _uptimeTimer.Tick += (_, _) => UpdateBridgeUptimeText();
+
+        _toastTimer = new DispatcherTimer();
+        _toastTimer.Tick += (_, _) =>
+        {
+            _toastTimer.Stop();
+            HideToastAnimated();
+        };
+
+        StateChanged += (_, _) => UpdateDisplayPollingState();
 
         PopulateSettingsInputs();
         PopulateBridgeInputs();
@@ -202,6 +224,7 @@ public partial class MainWindow : Window
         Focus();
 
         _pollTimer.Interval = TimeSpan.FromSeconds(5);
+        UpdateDisplayPollingState();
         if (!_isPowerBusy && !_demoMode)
             _ = RefreshPowerStatusAsync(quiet: true, alsoRefreshServices: false);
     }
@@ -211,6 +234,7 @@ public partial class MainWindow : Window
         _tunnel.SetWindowVisible(false);
         Hide();
         _pollTimer.Interval = TimeSpan.FromSeconds(8);
+        UpdateDisplayPollingState();
 
         if (!_config.Bridge.HasShownTrayHint && !_demoMode)
         {
@@ -237,7 +261,9 @@ public partial class MainWindow : Window
         _isQuitting = true;
 
         _pollTimer.Stop();
+        _displayPollTimer.Stop();
         _uptimeTimer.Stop();
+        _toastTimer.Stop();
         _powerActionCts?.Cancel();
         _windowCts.Cancel();
         await _tunnel.DisconnectAllAsync("App shutting down.");
@@ -262,6 +288,11 @@ public partial class MainWindow : Window
             else if (e.Key == Key.D3) { SwitchTab(2); e.Handled = true; }
             else if (e.Key == Key.D4) { SwitchTab(3); e.Handled = true; }
             else if (e.Key == Key.D5) { SwitchTab(4); e.Handled = true; }
+        }
+        else if (e.Key == Key.Escape && FeedbackBanner.Visibility == Visibility.Visible)
+        {
+            e.Handled = true;
+            HideToastAnimated();
         }
         else if (e.Key == Key.F5)
         {
@@ -293,6 +324,7 @@ public partial class MainWindow : Window
 
         MainScrollViewer.ScrollToTop();
         UpdateNavTabStyles();
+        UpdateDisplayPollingState();
 
         if (index == 1 && !_displayLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsSshConfigured)
         {
@@ -882,18 +914,29 @@ public partial class MainWindow : Window
 
     private void ShowBanner(BannerKind kind, string title, string detail = "")
     {
-        var (bgKey, borderKey, dotKey) = kind switch
+        _toastVersion++;
+        _toastTimer.Stop();
+        _toastHovered = false;
+
+        var (bgKey, borderKey, fgKey, glyph, durationSec) = kind switch
         {
-            BannerKind.Success => ("OnlineBgBrush", "OnlineBorderBrush", "OnlineAccentBrush"),
-            BannerKind.Warning => ("BootingBgBrush", "BootingBorderBrush", "BootingAccentBrush"),
-            BannerKind.Error => ("DangerBgBrush", "DangerBorderBrush", "DangerAccentBrush"),
-            _ => ("ChipFillBrush", "NavPillActiveBorderBrush", "ChipTextBrush")
+            BannerKind.Success => ("OnlineBgBrush", "OnlineBorderBrush", "OnlineAccentBrush", "\uE73E", 3.6),
+            BannerKind.Warning => ("BootingBgBrush", "BootingBorderBrush", "BootingAccentBrush", "\uE7BA", 5.5),
+            BannerKind.Error => ("DangerBgBrush", "DangerBorderBrush", "DangerAccentBrush", "\uEA39", 0.0),
+            _ => ("ChipFillBrush", "NavPillActiveBorderBrush", "ChipTextBrush", "\uE946", 4.0)
         };
 
-        FeedbackBanner.Background = GetBrush(bgKey);
         FeedbackBanner.BorderBrush = GetBrush(borderKey);
-        BannerDot.Fill = GetBrush(dotKey);
+        ToastTintOverlay.Background = GetBrush(bgKey);
+        ToastIconBg.Background = GetBrush(bgKey);
+        ToastIconBg.BorderBrush = GetBrush(borderKey);
+        ToastIconGlyph.Text = glyph;
+        ToastIconGlyph.Foreground = GetBrush(fgKey);
+        ToastProgressBar.Background = GetBrush(fgKey);
+
         BannerTitleText.Text = title;
+        _toastCopyText = string.IsNullOrWhiteSpace(detail) ? title : $"{title}: {detail}";
+        ToastCopyBtn.Visibility = kind == BannerKind.Error ? Visibility.Visible : Visibility.Collapsed;
 
         if (!string.IsNullOrWhiteSpace(detail))
         {
@@ -906,9 +949,113 @@ public partial class MainWindow : Window
         }
 
         FeedbackBanner.Visibility = Visibility.Visible;
+        FeedbackBanner.IsHitTestVisible = true;
+
+        // Smooth Fluent entrance glide + fade
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        FeedbackBanner.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+        ToastSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12.0, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = ease });
+
+        _toastPersistent = durationSec <= 0;
+        if (_toastPersistent)
+        {
+            ToastProgressBar.Visibility = Visibility.Collapsed;
+            ToastProgressScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            ToastProgressScale.ScaleX = 1.0;
+        }
+        else
+        {
+            ToastProgressBar.Visibility = Visibility.Visible;
+            StartToastCountdown(TimeSpan.FromSeconds(durationSec));
+        }
     }
 
-    private void OnDismissBannerClick(object sender, RoutedEventArgs e) => FeedbackBanner.Visibility = Visibility.Collapsed;
+    private void StartToastCountdown(TimeSpan duration)
+    {
+        _toastRemaining = duration;
+        _toastDeadlineUtc = DateTime.UtcNow + duration;
+        _toastTimer.Interval = duration;
+        _toastTimer.Start();
+
+        ToastProgressScale.BeginAnimation(
+            ScaleTransform.ScaleXProperty,
+            new DoubleAnimation(1.0, 0.0, duration));
+    }
+
+    private void HideToastAnimated()
+    {
+        _toastTimer.Stop();
+        if (FeedbackBanner.Visibility != Visibility.Visible) return;
+
+        int capturedVersion = _toastVersion;
+        FeedbackBanner.IsHitTestVisible = false;
+        ToastProgressScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+
+        var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(160))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        fadeOut.Completed += (_, _) =>
+        {
+            if (_toastVersion == capturedVersion)
+                FeedbackBanner.Visibility = Visibility.Collapsed;
+        };
+        FeedbackBanner.BeginAnimation(OpacityProperty, fadeOut);
+        ToastSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(8.0, TimeSpan.FromMilliseconds(160)));
+    }
+
+    private void OnToastMouseEnter(object sender, MouseEventArgs e)
+    {
+        if (_toastPersistent || FeedbackBanner.Visibility != Visibility.Visible) return;
+        _toastHovered = true;
+        _toastTimer.Stop();
+        TimeSpan left = _toastDeadlineUtc - DateTime.UtcNow;
+        _toastRemaining = left > TimeSpan.FromMilliseconds(250) ? left : TimeSpan.FromMilliseconds(250);
+        double frozenScale = ToastProgressScale.ScaleX;
+        ToastProgressScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        ToastProgressScale.ScaleX = frozenScale;
+    }
+
+    private void OnToastMouseLeave(object sender, MouseEventArgs e)
+    {
+        if (_toastPersistent || !_toastHovered || FeedbackBanner.Visibility != Visibility.Visible) return;
+        _toastHovered = false;
+        _toastDeadlineUtc = DateTime.UtcNow + _toastRemaining;
+        _toastTimer.Interval = _toastRemaining;
+        _toastTimer.Start();
+        ToastProgressScale.BeginAnimation(
+            ScaleTransform.ScaleXProperty,
+            new DoubleAnimation(ToastProgressScale.ScaleX, 0.0, _toastRemaining));
+    }
+
+    private void OnToastSurfaceClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject dep && IsInsideButton(dep)) return;
+        HideToastAnimated();
+    }
+
+    private static bool IsInsideButton(DependencyObject? dep)
+    {
+        while (dep is not null)
+        {
+            if (dep is Button) return true;
+            dep = VisualTreeHelper.GetParent(dep);
+        }
+        return false;
+    }
+
+    private void OnCopyToastClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (!string.IsNullOrWhiteSpace(_toastCopyText))
+            CopyToClipboard(_toastCopyText, ToastCopyBtn);
+    }
+
+    private void OnDismissBannerClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        HideToastAnimated();
+    }
 
     private void UpdateTraySnapshot()
     {
