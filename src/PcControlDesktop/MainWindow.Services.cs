@@ -939,6 +939,7 @@ public partial class MainWindow
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var iconTile = new Border
         {
@@ -987,6 +988,25 @@ public partial class MainWindow
         Grid.SetColumn(info, 1);
         top.Children.Add(info);
 
+        var logBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            IsEnabled = sshReady,
+            ToolTip = "View captured launcher stdout / stderr log",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE7C3",
+                FontSize = 12,
+                Foreground = GetBrush("TextSecondaryBrush")
+            }
+        };
+        var capturedForLog = sc;
+        logBtn.Click += async (_, _) => await ShowScriptLogViewerAsync(capturedForLog);
+        Grid.SetColumn(logBtn, 2);
+        top.Children.Add(logBtn);
+
         var pinBtn = new Button
         {
             Style = (Style)Application.Current.Resources["SubtleButton"],
@@ -1007,7 +1027,7 @@ public partial class MainWindow
             RenderPinnedServicesOnHome();
             RenderScriptServiceCards();
         };
-        Grid.SetColumn(pinBtn, 2);
+        Grid.SetColumn(pinBtn, 3);
         top.Children.Add(pinBtn);
 
         var editBtn = new Button
@@ -1023,7 +1043,7 @@ public partial class MainWindow
             }
         };
         editBtn.Click += (_, _) => OpenScriptEditor(sc, isEdit: true);
-        Grid.SetColumn(editBtn, 3);
+        Grid.SetColumn(editBtn, 4);
         top.Children.Add(editBtn);
 
         var delBtn = new Button
@@ -1046,7 +1066,7 @@ public partial class MainWindow
             RenderPinnedServicesOnHome();
             RenderScriptServiceCards();
         };
-        Grid.SetColumn(delBtn, 4);
+        Grid.SetColumn(delBtn, 5);
         top.Children.Add(delBtn);
 
         root.Children.Add(top);
@@ -1197,8 +1217,9 @@ public partial class MainWindow
             root.Children.Add(variantContainer);
         }
 
-        // Start / Stop / Restart + Optional Quick Bridge Port Link
-        int? detectedPort = RemoteServicesController.TryExtractLocalPort(sc.LocalHealthUrl)
+        // Start / Stop / Restart + Optional Quick Bridge Port Link (uses live listening port OR configured health/props port)
+        int? detectedPort = (live is { ListeningPort: > 0 } ? live.ListeningPort : (int?)null)
+            ?? RemoteServicesController.TryExtractLocalPort(sc.LocalHealthUrl)
             ?? RemoteServicesController.TryExtractLocalPort(sc.LocalPropsUrl);
 
         var actions = new Grid { Margin = new Thickness(0, 10, 0, 0) };
@@ -1298,6 +1319,78 @@ public partial class MainWindow
         root.Children.Add(actions);
         card.Child = root;
         return card;
+    }
+
+    private async Task ShowScriptLogViewerAsync(ManagedScriptService sc)
+    {
+        if (!_config.Profile.IsSshConfigured || _demoMode) return;
+
+        var res = await _servicesController.GetScriptLogTailAsync(_config.Profile, sc, 80, _windowCts.Token);
+        if (!res.Success)
+        {
+            ShowBanner(BannerKind.Error, $"Could not read log for {sc.DisplayName}", res.Message);
+            return;
+        }
+
+        var win = new Window
+        {
+            Title = $"{sc.DisplayName} — Launcher Output Log",
+            Owner = this,
+            Width = 640,
+            Height = 440,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = GetBrush("MenuBackgroundBrush"),
+            Foreground = GetBrush("TextPrimaryBrush"),
+            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI")
+        };
+
+        var root = new Grid { Margin = new Thickness(14) };
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var logBox = new TextBox
+        {
+            Text = res.Message,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11,
+            Background = GetBrush("LogBgBrush"),
+            Foreground = GetBrush("TextPrimaryBrush"),
+            BorderBrush = GetBrush("DividerBrush"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10),
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Grid.SetRow(logBox, 0);
+        root.Children.Add(logBox);
+
+        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
+        var refreshBtn = new Button { Content = "Refresh", Style = (Style)Application.Current.Resources["SecondaryButton"], Margin = new Thickness(0, 0, 8, 0) };
+        refreshBtn.Click += async (_, _) =>
+        {
+            refreshBtn.IsEnabled = false;
+            var fresh = await _servicesController.GetScriptLogTailAsync(_config.Profile, sc, 80, _windowCts.Token);
+            logBox.Text = fresh.Success ? fresh.Message : $"Error: {fresh.Message}";
+            logBox.ScrollToEnd();
+            refreshBtn.IsEnabled = true;
+        };
+        var copyBtn = new Button { Content = "Copy", Style = (Style)Application.Current.Resources["SecondaryButton"], Margin = new Thickness(0, 0, 8, 0) };
+        copyBtn.Click += (_, _) => CopyToClipboard(logBox.Text, copyBtn);
+        var closeBtn = new Button { Content = "Close", Style = (Style)Application.Current.Resources["PrimaryGradientButton"], Padding = new Thickness(14, 6, 14, 6) };
+        closeBtn.Click += (_, _) => win.Close();
+
+        footer.Children.Add(refreshBtn);
+        footer.Children.Add(copyBtn);
+        footer.Children.Add(closeBtn);
+        Grid.SetRow(footer, 1);
+        root.Children.Add(footer);
+
+        win.Content = root;
+        win.Loaded += (_, _) => logBox.ScrollToEnd();
+        win.ShowDialog();
     }
 
     private async Task OpenOrAddScriptBridgePortAsync(ManagedScriptService sc, int remotePort, bool useHttps)

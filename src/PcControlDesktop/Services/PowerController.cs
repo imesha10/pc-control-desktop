@@ -5,6 +5,8 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using PcControlDesktop.Models;
 
 namespace PcControlDesktop.Services;
@@ -422,7 +424,7 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
 
             string detail = string.IsNullOrWhiteSpace(stdErr)
                 ? $"SSH exited with code {proc.ExitCode}."
-                : FirstMeaningfulErrorLine(stdErr);
+                : FormatRemoteError(stdErr);
             return (false, stdOut, detail);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -466,19 +468,72 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         return start >= 0 && end > start ? raw[start..(end + 1)] : "{}";
     }
 
-    private static string FirstMeaningfulErrorLine(string stdErr)
+    internal static string FormatRemoteError(string stdErr)
     {
-        foreach (string raw in stdErr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        if (string.IsNullOrWhiteSpace(stdErr))
+            return "Remote command failed.";
+
+        string text = stdErr.Trim();
+
+        // Decode PowerShell CLIXML stderr payloads (<Objs ...><S S="Error">...</S></Objs>) into clean plain text
+        int objsIdx = text.IndexOf("<Objs", StringComparison.OrdinalIgnoreCase);
+        if (objsIdx >= 0)
+        {
+            string xmlPart = text[objsIdx..];
+            var extracted = new List<string>();
+            try
+            {
+                var doc = XDocument.Parse(xmlPart);
+                foreach (var el in doc.Descendants().Where(e =>
+                    e.Name.LocalName == "S" &&
+                    string.Equals((string?)e.Attribute("S"), "Error", StringComparison.OrdinalIgnoreCase)))
+                {
+                    string chunk = DecodeCliXmlEscapes(el.Value);
+                    if (!string.IsNullOrWhiteSpace(chunk))
+                        extracted.Add(chunk);
+                }
+            }
+            catch
+            {
+                foreach (Match m in Regex.Matches(xmlPart, @"<S\s+S=""Error"">([^<]+)</S>", RegexOptions.IgnoreCase))
+                {
+                    string chunk = DecodeCliXmlEscapes(WebUtility.HtmlDecode(m.Groups[1].Value));
+                    if (!string.IsNullOrWhiteSpace(chunk))
+                        extracted.Add(chunk);
+                }
+            }
+
+            if (extracted.Count > 0)
+                text = string.Concat(extracted);
+        }
+
+        // Filter out PowerShell boilerplate stack-trace noise and pick the clearest human-readable line(s)
+        var meaningful = new List<string>();
+        foreach (string raw in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             string line = raw.Trim();
-            if (!line.StartsWith("#< CLIXML", StringComparison.OrdinalIgnoreCase) &&
-                !line.StartsWith("Pseudo-terminal will not be allocated", StringComparison.OrdinalIgnoreCase))
-            {
-                return line;
-            }
+            if (line.Length == 0) continue;
+            if (line.StartsWith("#< CLIXML", StringComparison.OrdinalIgnoreCase)) continue;
+            if (line.StartsWith("Pseudo-terminal will not be allocated", StringComparison.OrdinalIgnoreCase)) continue;
+            if (line.StartsWith("At line:", StringComparison.OrdinalIgnoreCase)) break;
+            if (line.StartsWith("+ ")) continue;
+            if (line.StartsWith("CategoryInfo", StringComparison.OrdinalIgnoreCase)) continue;
+            if (line.StartsWith("FullyQualifiedErrorId", StringComparison.OrdinalIgnoreCase)) continue;
+
+            meaningful.Add(line);
+            if (meaningful.Count >= 2) break;
         }
-        return stdErr;
+
+        string result = meaningful.Count > 0 ? string.Join(" ", meaningful) : text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return result.Length > 260 ? result[..257].TrimEnd() + "…" : result;
     }
+
+    private static string DecodeCliXmlEscapes(string value)
+        => value
+            .Replace("_x000D__x000A_", "\n", StringComparison.Ordinal)
+            .Replace("_x000A_", "\n", StringComparison.Ordinal)
+            .Replace("_x000D_", "\r", StringComparison.Ordinal)
+            .Replace("_x0009_", " ", StringComparison.Ordinal);
 
     private static async Task<(bool Ok, long? LatencyMs)> CanConnectTcpAsync(string host, int port, int timeoutMs, CancellationToken ct)
     {

@@ -255,6 +255,13 @@ function Resolve-UserPath([string]$p) {{
     return $expanded
 }}
 $allProcs = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
+$listenByPid = @{{}}
+Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.OwningProcess -gt 4 -and $_.LocalPort -lt 49152 }} |
+    Sort-Object LocalPort | ForEach-Object {{
+        $op = [int]$_.OwningProcess
+        if (-not $listenByPid.ContainsKey($op)) {{ $listenByPid[$op] = [int]$_.LocalPort }}
+    }}
 $specs = @(
 {specBlocks}
 )
@@ -272,19 +279,33 @@ $results = foreach ($spec in $specs) {{
     }})
     $pids = @($matched | ForEach-Object {{ [int]$_.ProcessId }})
     $running = ($pids.Count -gt 0)
+    $listenPort = 0
+    foreach ($pidItem in $pids) {{
+        if ($listenByPid.ContainsKey($pidItem)) {{ $listenPort = $listenByPid[$pidItem]; break }}
+    }}
     $healthOk = $null
     $loadedModel = ''
     $ctxLen = 0
     $detail = ''
 
-    if ($running -and -not [string]::IsNullOrWhiteSpace($spec.healthUrl)) {{
+    $effectiveHealthUrl = $spec.healthUrl
+    if ([string]::IsNullOrWhiteSpace($effectiveHealthUrl) -and $listenPort -gt 0) {{
+        $effectiveHealthUrl = ""http://127.0.0.1:$listenPort""
+    }}
+
+    if ($running -and -not [string]::IsNullOrWhiteSpace($effectiveHealthUrl)) {{
         try {{
-            $h = Invoke-RestMethod -Uri $spec.healthUrl -Method Get -TimeoutSec 2 -ErrorAction Stop
+            $h = Invoke-RestMethod -Uri $effectiveHealthUrl -Method Get -TimeoutSec 2 -ErrorAction Stop
             $healthOk = $true
             if ($h -and $h.status) {{ $detail = ""Health: $($h.status)"" }}
         }} catch {{
-            $healthOk = $false
-            $detail = 'Process running (endpoint warming up)'
+            try {{
+                $wr = Invoke-WebRequest -Uri $effectiveHealthUrl -Method Get -TimeoutSec 1 -UseBasicParsing -ErrorAction Stop
+                if ($wr.StatusCode -lt 500) {{ $healthOk = $true }}
+            }} catch {{
+                $healthOk = $false
+                $detail = 'Process running (warming up)'
+            }}
         }}
     }}
     if ($running -and -not [string]::IsNullOrWhiteSpace($spec.propsUrl)) {{
@@ -307,6 +328,7 @@ $results = foreach ($spec in $specs) {{
         id                = $spec.id
         running           = $running
         pids              = $pids
+        listeningPort     = $listenPort
         healthOk          = $healthOk
         loadedModel       = $loadedModel
         contextLength     = $ctxLen
@@ -333,6 +355,12 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         }
     }
 
+    private static string SanitizeSafeFileToken(string raw)
+    {
+        string cleaned = Regex.Replace(raw ?? "script", @"[^A-Za-z0-9._\-]", "_");
+        return string.IsNullOrWhiteSpace(cleaned) ? "script" : cleaned;
+    }
+
     public Task<CommandResult> StartScriptServiceAsync(
         PcProfile profile,
         ManagedScriptService service,
@@ -342,7 +370,14 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         string effectiveCommand = ResolveEffectiveScriptCommand(service, overrideScriptFile);
         string workDirEsc = PowerController.EscapePsSingleQuoted(service.WorkingDirectory);
         string cmdEsc = PowerController.EscapePsSingleQuoted(effectiveCommand);
+        string safeId = SanitizeSafeFileToken(service.Id);
+        string labelEsc = PowerController.EscapePsSingleQuoted(service.DisplayName);
 
+        // Launches via a clean per-launcher .cmd wrapper inside a one-shot user Scheduled Task
+        // (Interactive if user session is logged on, S4U fallback if pre-login).
+        // This avoids WMI Win32_Process.Create's Session-0 / WmiPrvSE reparse-point sandbox
+        // ([WinError 448] untrusted mount point on Python .venv / PyTorch XPU / CUDA) AND avoids
+        // cmd.exe /c nested quote stripping on filenames with spaces.
         string ps = $@"
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -359,18 +394,49 @@ $dir = Resolve-UserPath '{workDirEsc}'
 if (-not (Test-Path -LiteralPath $dir)) {{
     throw ""Working directory not found: $dir""
 }}
-$cmd = '{cmdEsc}'
-$shellCmd = ""cmd.exe /c `""cd /d `""$dir`"" && $cmd`""""
-$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{
-    CommandLine      = $shellCmd
-    CurrentDirectory = $dir
+
+$logDir = Join-Path $env:TEMP 'pccontrol-logs'
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+$wrapCmd = Join-Path $logDir '{safeId}.cmd'
+$logFile = Join-Path $logDir '{safeId}.log'
+Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+
+$cmdLine = '{cmdEsc}'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$batContent = @(
+    '@echo off'
+    ""cd /d `""$dir`""""
+    $cmdLine
+) -join ""`r`n""
+[System.IO.File]::WriteAllText($wrapCmd, $batContent + ""`r`n"", $utf8NoBom)
+
+$hasInteractive = $false
+try {{
+    $q = (& quser.exe 2>$null) -join ""`n""
+    $hasInteractive = ($q -match 'console' -and $q -match 'Active')
+}} catch {{}}
+
+$tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$taskName = ""PcControlLaunch_{safeId}_$tag""
+$curUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$q = [string][char]34
+$cmdArg = '/d /s /c ' + $q + $q + $wrapCmd + $q + ' > ' + $q + $logFile + $q + ' 2>&1' + $q
+$psRun = 'Start-Process -FilePath cmd.exe -ArgumentList ' + $q + $cmdArg.Replace($q, '`' + $q) + $q + ' -WorkingDirectory ' + $q + $dir + $q + ' -WindowStyle Hidden'
+$psRunB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psRun))
+$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ""-NoProfile -WindowStyle Hidden -EncodedCommand $psRunB64"" -WorkingDirectory $dir
+$logonType = if ($hasInteractive) {{ 'Interactive' }} else {{ 'S4U' }}
+$prin = New-ScheduledTaskPrincipal -UserId $curUser -LogonType $logonType -RunLevel Highest
+$sett = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0)
+Register-ScheduledTask -TaskName $taskName -Action $act -Principal $prin -Settings $sett -Force | Out-Null
+try {{
+    Start-ScheduledTask -TaskName $taskName
+    Start-Sleep -Milliseconds 900
+}} finally {{
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 }}
-if ($r.ReturnValue -ne 0) {{
-    throw ""Win32_Process.Create failed with code $($r.ReturnValue)""
-}}
-Write-Output ""Started {PowerController.EscapePsSingleQuoted(service.DisplayName)} detached (PID $($r.ProcessId)).""
+Write-Output ""Started {labelEsc} in user session ($logonType).""
 ";
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 16, $"Started {service.DisplayName}.", ct);
+        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 22, $"Started {service.DisplayName}.", ct);
     }
 
     public Task<CommandResult> StopScriptServiceAsync(
@@ -378,19 +444,22 @@ Write-Output ""Started {PowerController.EscapePsSingleQuoted(service.DisplayName
         ManagedScriptService service,
         CancellationToken ct)
     {
+        string safeId = SanitizeSafeFileToken(service.Id);
+        string labelEsc = PowerController.EscapePsSingleQuoted(service.DisplayName);
         string ps;
         if (!string.IsNullOrWhiteSpace(service.StopCommand))
         {
             string workDirEsc = PowerController.EscapePsSingleQuoted(service.WorkingDirectory);
             string stopEsc = PowerController.EscapePsSingleQuoted(service.StopCommand);
             ps = $@"
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $dir = [Environment]::ExpandEnvironmentVariables('{workDirEsc}')
 if ($dir.StartsWith('~/') -or $dir.StartsWith('~\')) {{ $dir = Join-Path $env:USERPROFILE $dir.Substring(2) }}
 if (Test-Path -LiteralPath $dir) {{ Set-Location -LiteralPath $dir }}
-& cmd.exe /c '{stopEsc}'
-Write-Output ""Stopped {PowerController.EscapePsSingleQuoted(service.DisplayName)}.""
+& cmd.exe /d /c '{stopEsc}' 2>&1 | Out-Null
+$global:LASTEXITCODE = 0
+Write-Output ""Stopped {labelEsc}.""
 ";
         }
         else
@@ -398,30 +467,64 @@ Write-Output ""Stopped {PowerController.EscapePsSingleQuoted(service.DisplayName
             string procEsc = PowerController.EscapePsSingleQuoted(service.ProcessName.Trim());
             string matchEsc = PowerController.EscapePsSingleQuoted(service.ProcessCommandMatch.Trim());
             ps = $@"
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $target = '{procEsc}'
-if (-not $target.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {{ $target = ""$target.exe"" }}
+if ($target -and -not $target.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {{ $target = ""$target.exe"" }}
 $cmdMatch = '{matchEsc}'
-$procs = @(Get-CimInstance -ClassName Win32_Process | Where-Object {{
-    $_.Name -ieq $target -and (
+$wrapMarker = '{safeId}.cmd'
+
+$allProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+$procs = @($allProcs | Where-Object {{
+    ($target -and $_.Name -ieq $target -and (
         [string]::IsNullOrWhiteSpace($cmdMatch) -or
         ($_.CommandLine -and $_.CommandLine.IndexOf($cmdMatch, [StringComparison]::OrdinalIgnoreCase) -ge 0)
-    )
+    )) -or ($_.CommandLine -and $_.CommandLine.IndexOf($wrapMarker, [StringComparison]::OrdinalIgnoreCase) -ge 0)
 }})
+
 if ($procs.Count -eq 0) {{
-    Write-Output ""{PowerController.EscapePsSingleQuoted(service.DisplayName)} is already stopped.""
+    Write-Output ""{labelEsc} is already stopped.""
 }} else {{
-    foreach ($p in $procs) {{
-        & taskkill.exe /T /F /PID $p.ProcessId 2>$null | Out-Null
-        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    $targetPids = @($procs | ForEach-Object {{ [int]$_.ProcessId }} | Sort-Object -Unique)
+    foreach ($pidVal in $targetPids) {{
+        try {{ & taskkill.exe /T /F /PID $pidVal 2>&1 | Out-Null }} catch {{}}
+        Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
     }}
-    Write-Output ""Stopped $($procs.Count) process(es) for {PowerController.EscapePsSingleQuoted(service.DisplayName)}.""
+    $global:LASTEXITCODE = 0
+    Start-Sleep -Milliseconds 400
+    $survivors = @($targetPids | Where-Object {{ Get-Process -Id $_ -ErrorAction SilentlyContinue }})
+    if ($survivors.Count -gt 0) {{
+        throw ""Could not stop {labelEsc} (PID $($survivors -join ', ') is protected or access denied).""
+    }}
+    Write-Output ""Stopped $($targetPids.Count) process(es) for {labelEsc}.""
 }}
 ";
         }
 
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 16, $"Stopped {service.DisplayName}.", ct);
+        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 18, $"Stopped {service.DisplayName}.", ct);
+    }
+
+    public async Task<CommandResult> GetScriptLogTailAsync(
+        PcProfile profile,
+        ManagedScriptService service,
+        int tailLines,
+        CancellationToken ct)
+    {
+        string safeId = SanitizeSafeFileToken(service.Id);
+        int lines = Math.Clamp(tailLines, 10, 200);
+        string ps = $@"
+$ProgressPreference = 'SilentlyContinue'
+$logFile = Join-Path (Join-Path $env:TEMP 'pccontrol-logs') '{safeId}.log'
+if (-not (Test-Path -LiteralPath $logFile)) {{
+    Write-Output '(No log output captured yet. Click Start on this launcher to capture stdout & stderr.)'
+}} else {{
+    Get-Content -LiteralPath $logFile -Tail {lines} -ErrorAction SilentlyContinue
+}}
+";
+        var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 12, ct);
+        return ok
+            ? new CommandResult(true, string.IsNullOrWhiteSpace(stdOut) ? "(Log file is currently empty.)" : stdOut)
+            : new CommandResult(false, err);
     }
 
     // -------------------------------------------------------------------------

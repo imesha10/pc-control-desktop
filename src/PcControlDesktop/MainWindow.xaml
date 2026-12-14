@@ -1432,8 +1432,8 @@
                         </Border>
 
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,6,0">
-                            <TextBlock x:Name="BannerTitleText" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
-                            <TextBlock x:Name="BannerDetailText" FontSize="10.8" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,1.5,0,0" />
+                            <TextBlock x:Name="BannerTitleText" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" MaxHeight="40" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="BannerDetailText" FontSize="10.8" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" MaxHeight="74" TextTrimming="CharacterEllipsis" Visibility="Collapsed" Margin="0,1.5,0,0" />
                         </StackPanel>
 
                         <Button x:Name="ToastCopyBtn"

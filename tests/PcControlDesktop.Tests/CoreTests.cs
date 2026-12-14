@@ -451,4 +451,20 @@ public sealed class CoreTests
         Assert.Equal(47990, RemoteServicesController.TryExtractLocalPort("https://127.0.0.1:47990/"));
         Assert.Null(RemoteServicesController.TryExtractLocalPort("not-a-url"));
     }
+
+    [Fact]
+    public void PowerController_FormatsCliXmlStdErrIntoCleanHumanReadableMessage()
+    {
+        const string rawCliXml = """
+        #< CLIXML
+        <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">taskkill.exe : ERROR: The process with PID 13376 (child process of PID 8644) could not be terminated._x000D__x000A_</S><S S="Error">At line:17 char:9_x000D__x000A_</S><S S="Error">+ &amp; taskkill.exe /T /F /PID $p.ProcessId 2&gt;$null | Out-Null_x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : NativeCommandError_x000D__x000A_</S></Objs>
+        """;
+
+        string clean = PowerController.FormatRemoteError(rawCliXml);
+        Assert.DoesNotContain("<Objs", clean);
+        Assert.DoesNotContain("_x000D_", clean);
+        Assert.DoesNotContain("At line:", clean);
+        Assert.Contains("PID 13376", clean);
+        Assert.Contains("could not be terminated", clean);
+    }
 }

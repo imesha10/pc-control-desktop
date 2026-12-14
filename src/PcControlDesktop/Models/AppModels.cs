@@ -324,6 +324,7 @@ public sealed class RemoteScriptServiceStatus
     public string Id { get; set; } = string.Empty;
     public bool Running { get; set; }
     public List<int> Pids { get; set; } = [];
+    public int ListeningPort { get; set; }
     public bool? HealthOk { get; set; }
     public string LoadedModel { get; set; } = string.Empty;
     public int ContextLength { get; set; }
