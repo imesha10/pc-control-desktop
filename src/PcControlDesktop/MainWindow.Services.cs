@@ -681,18 +681,206 @@ public partial class MainWindow
     // Apps & Background Script Servers (InferZero, SillyTavern, Custom Scripts)
     // -------------------------------------------------------------------------
 
+    private void OnScriptTemplatesMenuClick(object sender, RoutedEventArgs e)
+        => ScriptTemplatesPopup.IsOpen = !ScriptTemplatesPopup.IsOpen;
+
     private void OnAddInferZeroTemplateClick(object sender, RoutedEventArgs e)
-        => OpenScriptEditor(ConfigImportExport.InferZeroTemplate(), isEdit: false);
+    {
+        ScriptTemplatesPopup.IsOpen = false;
+        OpenScriptEditor(ConfigImportExport.InferZeroTemplate(), isEdit: false);
+    }
 
     private void OnAddSillyTavernTemplateClick(object sender, RoutedEventArgs e)
-        => OpenScriptEditor(ConfigImportExport.SillyTavernTemplate(), isEdit: false);
+    {
+        ScriptTemplatesPopup.IsOpen = false;
+        OpenScriptEditor(ConfigImportExport.SillyTavernTemplate(), isEdit: false);
+    }
+
+    private void OnAddManualBlankScriptClick(object sender, RoutedEventArgs e)
+    {
+        ScriptTemplatesPopup.IsOpen = false;
+        OpenScriptEditor(ConfigImportExport.CustomScriptTemplate(), isEdit: false, openFileBrowserOnLoad: false);
+    }
 
     private void OnAddCustomScriptTemplateClick(object sender, RoutedEventArgs e)
-        => OpenScriptEditor(ConfigImportExport.CustomScriptTemplate(), isEdit: false);
-
-    private void OpenScriptEditor(ManagedScriptService template, bool isEdit)
     {
-        var dlg = new ScriptEditorDialog(template, isEdit) { Owner = this };
+        ScriptTemplatesPopup.IsOpen = false;
+        var blank = new ManagedScriptService
+        {
+            Id = $"script-{Guid.NewGuid():N}"[..15],
+            DisplayName = "",
+            WorkingDirectory = "~",
+            StartCommand = "",
+            ProcessName = "",
+            PinnedToHome = false
+        };
+        OpenScriptEditor(blank, isEdit: false, openFileBrowserOnLoad: _config.Profile.IsSshConfigured && !_demoMode);
+    }
+
+    private async void OnDetectRunningAppsClick(object sender, RoutedEventArgs e)
+    {
+        if (RunningAppsDrawerPanel.Visibility == Visibility.Visible && _detectedRunningApps.Count > 0 && !_isScanningRunningApps)
+        {
+            RunningAppsDrawerPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        RunningAppsDrawerPanel.Visibility = Visibility.Visible;
+        await ScanRunningUserAppsAsync();
+    }
+
+    private async void OnRescanRunningAppsClick(object sender, RoutedEventArgs e)
+        => await ScanRunningUserAppsAsync();
+
+    private void OnHideRunningAppsClick(object sender, RoutedEventArgs e)
+        => RunningAppsDrawerPanel.Visibility = Visibility.Collapsed;
+
+    private async Task ScanRunningUserAppsAsync()
+    {
+        if (_isScanningRunningApps || _demoMode) return;
+        if (!_config.Profile.IsSshConfigured)
+        {
+            ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings before detecting running apps.");
+            return;
+        }
+
+        _isScanningRunningApps = true;
+        DetectRunningAppsBtn.IsEnabled = false;
+        RunningAppsTitleText.Text = "Scanning live user apps over SSH…";
+        RunningAppsResultsPanel.Children.Clear();
+        RunningAppsResultsPanel.Children.Add(new TextBlock
+        {
+            Text = "Inspecting non-OS processes, scripts, working folders & listening ports…",
+            FontSize = 11,
+            Foreground = GetBrush("TextSecondaryBrush"),
+            Margin = new Thickness(2, 4, 2, 4)
+        });
+
+        try
+        {
+            var res = await _servicesController.DetectRunningUserAppsAsync(_config.Profile, _windowCts.Token);
+            if (!res.Success)
+            {
+                RunningAppsTitleText.Text = "Detection Failed";
+                RunningAppsResultsPanel.Children.Clear();
+                ShowBanner(BannerKind.Error, "Could not detect running apps", res.Message);
+                return;
+            }
+
+            _detectedRunningApps = res.Apps;
+            RunningAppsTitleText.Text = $"Running User Apps ({_detectedRunningApps.Count})";
+            RenderRunningAppsResults();
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isScanningRunningApps = false;
+            DetectRunningAppsBtn.IsEnabled = true;
+        }
+    }
+
+    private void RenderRunningAppsResults()
+    {
+        RunningAppsResultsPanel.Children.Clear();
+        if (_detectedRunningApps.Count == 0)
+        {
+            RunningAppsResultsPanel.Children.Add(new TextBlock
+            {
+                Text = "No running user apps or script servers detected right now. Start your app on the remote PC and click Rescan, or click Browse Script to pick a file.",
+                FontSize = 11,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 4, 2, 2)
+            });
+            return;
+        }
+
+        foreach (var app in _detectedRunningApps)
+        {
+            var rowBox = new Border
+            {
+                Background = GetBrush("SubtleSurfaceBrush"),
+                BorderBrush = GetBrush("DividerBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(10, 7, 8, 7),
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            head.Children.Add(new TextBlock
+            {
+                Text = app.DisplayName,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetBrush("TextPrimaryBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            if (app.Port > 0)
+            {
+                head.Children.Add(CreateStatusPill(GetBrush("OnlineBgBrush"), GetBrush("OnlineAccentBrush"), $":{app.Port}", marginLeft: 7));
+            }
+            stack.Children.Add(head);
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = $"{app.Detail} · {app.WorkingDirectory}",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 10,
+                Foreground = GetBrush("TextSecondaryBrush"),
+                Margin = new Thickness(0, 2, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            Grid.SetColumn(stack, 0);
+            g.Children.Add(stack);
+
+            var addBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["SecondaryButton"],
+                Padding = new Thickness(9, 4, 9, 4),
+                Content = "+ Add",
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var captured = app;
+            addBtn.Click += (_, _) =>
+            {
+                var template = new ManagedScriptService
+                {
+                    Id = $"script-{Guid.NewGuid():N}"[..15],
+                    DisplayName = captured.DisplayName,
+                    WorkingDirectory = captured.WorkingDirectory,
+                    StartCommand = captured.StartCommand,
+                    ProcessName = captured.ProcessName,
+                    ProcessCommandMatch = captured.ProcessCommandMatch,
+                    LocalHealthUrl = captured.LocalHealthUrl,
+                    LocalPropsUrl = captured.LocalPropsUrl,
+                    PinnedToHome = false
+                };
+                OpenScriptEditor(template, isEdit: false, openFileBrowserOnLoad: false);
+            };
+            Grid.SetColumn(addBtn, 1);
+            g.Children.Add(addBtn);
+
+            rowBox.Child = g;
+            RunningAppsResultsPanel.Children.Add(rowBox);
+        }
+    }
+
+    private void OpenScriptEditor(ManagedScriptService template, bool isEdit, bool openFileBrowserOnLoad = false)
+    {
+        var dlg = new ScriptEditorDialog(
+            template,
+            isEdit,
+            _demoMode ? null : _config.Profile,
+            _demoMode ? null : _servicesController,
+            openFileBrowserOnLoad) { Owner = this };
+
         if (dlg.ShowDialog() == true && dlg.Result is ManagedScriptService saved)
         {
             int idx = _config.ScriptServices.FindIndex(s => s.Id == saved.Id);
@@ -717,7 +905,7 @@ public partial class MainWindow
         {
             ScriptServicesCardsPanel.Children.Add(CreateEmptyCard(
                 "No App / Script launchers added yet.",
-                "Pick InferZero LLM, SillyTavern, or Custom Script above. Processes and local 127.0.0.1 /health endpoints are probed over SSH — zero exposed ports."));
+                "Click Browse Script to navigate your remote PC's folders & auto-detect settings, click Detect Running to capture live servers, or pick a starter Template."));
             return;
         }
 
@@ -1009,13 +1197,21 @@ public partial class MainWindow
             root.Children.Add(variantContainer);
         }
 
-        // Start / Stop / Restart Row
+        // Start / Stop / Restart + Optional Quick Bridge Port Link
+        int? detectedPort = RemoteServicesController.TryExtractLocalPort(sc.LocalHealthUrl)
+            ?? RemoteServicesController.TryExtractLocalPort(sc.LocalPropsUrl);
+
         var actions = new Grid { Margin = new Thickness(0, 10, 0, 0) };
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        if (detectedPort.HasValue)
+        {
+            actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+            actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        }
 
         var startBtn = new Button
         {
@@ -1046,7 +1242,7 @@ public partial class MainWindow
         var restartBtn = new Button
         {
             Style = (Style)Application.Current.Resources["SecondaryButton"],
-            Padding = new Thickness(11, 7, 11, 7),
+            Padding = new Thickness(10, 7, 10, 7),
             Content = "Restart",
             IsEnabled = sshReady
         };
@@ -1054,9 +1250,84 @@ public partial class MainWindow
         Grid.SetColumn(restartBtn, 4);
         actions.Children.Add(restartBtn);
 
+        if (detectedPort.HasValue)
+        {
+            int portVal = detectedPort.Value;
+            bool alreadyBridged = _config.Bridge.Forwards.Any(f => f.RemotePort == portVal);
+            bool useHttps = (sc.LocalHealthUrl ?? string.Empty).StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+            var bridgeBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["ChipButton"],
+                Padding = new Thickness(9, 7, 9, 7),
+                BorderBrush = GetBrush("NavPillActiveBorderBrush"),
+                BorderThickness = new Thickness(1),
+                ToolTip = alreadyBridged
+                    ? $"Open Bridge tab (:{portVal} is already configured)"
+                    : $"Add 127.0.0.1:{portVal} forward to Bridge tab",
+                Content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                            Text = "\uE71B",
+                            FontSize = 11,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(0, 0, 4, 0)
+                        },
+                        new TextBlock
+                        {
+                            Text = alreadyBridged ? $":{portVal}" : $"+ :{portVal}",
+                            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                            FontSize = 11,
+                            FontWeight = FontWeights.SemiBold,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+                    }
+                }
+            };
+            var capturedSc = sc;
+            bridgeBtn.Click += async (_, _) => await OpenOrAddScriptBridgePortAsync(capturedSc, portVal, useHttps);
+            Grid.SetColumn(bridgeBtn, 6);
+            actions.Children.Add(bridgeBtn);
+        }
+
         root.Children.Add(actions);
         card.Child = root;
         return card;
+    }
+
+    private async Task OpenOrAddScriptBridgePortAsync(ManagedScriptService sc, int remotePort, bool useHttps)
+    {
+        if (!_config.Bridge.Forwards.Any(f => f.RemotePort == remotePort))
+        {
+            int localPort = remotePort >= 1024 && SshTunnelService.FindLocalPortConflict(_config.Bridge.Forwards, remotePort) is null
+                ? remotePort
+                : SuggestNextFreePort(Math.Max(1024, remotePort));
+
+            var rule = new PortForwardRule
+            {
+                Name = sc.DisplayName,
+                LocalPort = localPort,
+                RemotePort = remotePort,
+                UseHttps = useHttps,
+                Enabled = true
+            };
+            _config.Bridge.Forwards.Add(rule);
+            SaveConfigSafe();
+            RefreshBridgeUi();
+            RenderScriptServiceCards();
+
+            if (!_demoMode && _tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
+                await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
+
+            ShowBanner(BannerKind.Success, $"Added '{rule.Name}' to SSH Bridge", rule.RouteLabel);
+        }
+
+        SwitchTab(3);
     }
 
     private async Task StartScriptAsync(ManagedScriptService sc)

@@ -772,29 +772,79 @@
 
                     <!-- Sub-Tab 1: Apps & Background Script Servers -->
                     <StackPanel x:Name="ScriptServicesSubPanel" Visibility="Collapsed">
-                        <Border Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="12,11" Margin="0,0,0,12">
+                        <!-- Smart Add Action Bar: Browse Remote Script | Detect Running | Templates -->
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="7" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="7" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <Button Grid.Column="0" Style="{StaticResource ChipButton}" BorderBrush="{DynamicResource NavPillActiveBorderBrush}" BorderThickness="1" Padding="11,8" Click="OnAddCustomScriptTemplateClick" ToolTip="Browse folders &amp; files on your remote PC and auto-detect script settings">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8B7;" FontSize="12.5" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="Browse Script" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="DetectRunningAppsBtn" Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="10,8" Click="OnDetectRunningAppsClick" ToolTip="Scan currently running non-system apps &amp; servers on your remote PC">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE721;" FontSize="12" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="DetectRunningAppsBtnText" Text="Detect Running" FontSize="11.5" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Grid Grid.Column="4">
+                                <Button x:Name="ScriptTemplatesBtn" Style="{StaticResource SecondaryButton}" Padding="10,8" Click="OnScriptTemplatesMenuClick" ToolTip="Quick starter templates or manual entry">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="Templates" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE70D;" FontSize="9" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Popup x:Name="ScriptTemplatesPopup" PlacementTarget="{Binding ElementName=ScriptTemplatesBtn}" Placement="Bottom" StaysOpen="False" AllowsTransparency="True">
+                                    <Border Background="{DynamicResource MenuBackgroundBrush}" BorderBrush="{DynamicResource MenuBorderBrush}" BorderThickness="1" CornerRadius="10" Padding="5" MinWidth="176" Margin="0,4,0,0">
+                                        <StackPanel>
+                                            <Button Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnAddInferZeroTemplateClick">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE734;" FontSize="11.5" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                    <TextBlock Text="InferZero LLM" FontSize="12" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnAddSillyTavernTemplateClick">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE756;" FontSize="11.5" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                    <TextBlock Text="SillyTavern" FontSize="12" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="4,4" />
+                                            <Button Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnAddManualBlankScriptClick">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE710;" FontSize="11.5" Foreground="{DynamicResource SleepAccentBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                    <TextBlock Text="Blank Manual Entry" FontSize="12" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                        </StackPanel>
+                                    </Border>
+                                </Popup>
+                            </Grid>
+                        </Grid>
+
+                        <!-- Collapsible Detect Running Apps Drawer -->
+                        <Border x:Name="RunningAppsDrawerPanel" Visibility="Collapsed" Margin="0,0,0,12" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource OnlineBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="12">
                             <StackPanel>
-                                <TextBlock Text="ADD LAUNCHER TEMPLATE" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
-                                <WrapPanel Orientation="Horizontal">
-                                    <Button Style="{StaticResource ChipButton}" Background="{DynamicResource OnlineBgBrush}" Foreground="{DynamicResource OnlineAccentBrush}" BorderBrush="{DynamicResource OnlineBorderBrush}" BorderThickness="1" Padding="10,6" Margin="0,0,7,4" Click="OnAddInferZeroTemplateClick">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE734;" FontSize="11.5" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="InferZero LLM" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Style="{StaticResource ChipButton}" BorderBrush="{DynamicResource NavPillActiveBorderBrush}" BorderThickness="1" Padding="10,6" Margin="0,0,7,4" Click="OnAddSillyTavernTemplateClick">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE756;" FontSize="11.5" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="SillyTavern" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Style="{StaticResource ChipButton}" Background="{DynamicResource SleepBgBrush}" Foreground="{DynamicResource SleepAccentBrush}" BorderBrush="{DynamicResource SleepBorderBrush}" BorderThickness="1" Padding="10,6" Margin="0,0,0,4" Click="OnAddCustomScriptTemplateClick">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE710;" FontSize="11.5" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="Custom Script" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                </WrapPanel>
+                                <Grid Margin="0,0,0,7">
+                                    <TextBlock x:Name="RunningAppsTitleText" Text="Running User Apps &amp; Servers" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Content="Rescan" Style="{StaticResource SubtleButton}" Padding="7,3" Click="OnRescanRunningAppsClick" />
+                                        <Button Style="{StaticResource SubtleButton}" Padding="6,3" Click="OnHideRunningAppsClick" ToolTip="Close">
+                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE711;" FontSize="10" />
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock Text="Live non-OS processes &amp; servers over SSH — click + Add to pre-fill launcher" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
+                                <StackPanel x:Name="RunningAppsResultsPanel" />
                             </StackPanel>
                         </Border>
 

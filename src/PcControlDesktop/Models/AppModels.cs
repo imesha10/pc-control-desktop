@@ -346,6 +346,57 @@ public sealed class DiscoveredRemotePort
     public string ExecutablePath { get; set; } = string.Empty;
 }
 
+public sealed class RemoteFsEntry
+{
+    public string Name { get; set; } = string.Empty;
+    public string FullPath { get; set; } = string.Empty;
+    public bool IsDirectory { get; set; }
+    public string Extension { get; set; } = string.Empty;
+    public long SizeBytes { get; set; }
+    public string Modified { get; set; } = string.Empty;
+}
+
+public sealed class RemoteDirectoryListing
+{
+    public string CurrentPath { get; set; } = string.Empty;
+    public string DisplayPath { get; set; } = string.Empty;
+    public string ParentPath { get; set; } = string.Empty;
+    public string UserHome { get; set; } = string.Empty;
+    public List<string> Drives { get; set; } = [];
+    public List<RemoteFsEntry> Entries { get; set; } = [];
+}
+
+public sealed class ScriptAutoDetectResult
+{
+    public string DisplayName { get; set; } = string.Empty;
+    public string WorkingDirectory { get; set; } = "~";
+    public string StartCommand { get; set; } = string.Empty;
+    public string ProcessName { get; set; } = string.Empty;
+    public string ProcessCommandMatch { get; set; } = string.Empty;
+    public string ScriptGlob { get; set; } = string.Empty;
+    public string SelectedScript { get; set; } = string.Empty;
+    public int MatchingScriptCount { get; set; }
+    public string LocalHealthUrl { get; set; } = string.Empty;
+    public string LocalPropsUrl { get; set; } = string.Empty;
+    public int DetectedPort { get; set; }
+    public string Summary { get; set; } = string.Empty;
+}
+
+public sealed class DiscoveredRunningApp
+{
+    public int Pid { get; set; }
+    public string DisplayName { get; set; } = string.Empty;
+    public string ProcessName { get; set; } = string.Empty;
+    public string ProcessCommandMatch { get; set; } = string.Empty;
+    public string WorkingDirectory { get; set; } = "~";
+    public string StartCommand { get; set; } = string.Empty;
+    public string ExecutablePath { get; set; } = string.Empty;
+    public int Port { get; set; }
+    public string LocalHealthUrl { get; set; } = string.Empty;
+    public string LocalPropsUrl { get; set; } = string.Empty;
+    public string Detail { get; set; } = string.Empty;
+}
+
 public sealed record RemoteAuthorizedKeyEntry(
     string KeyType,
     string KeyBase64,

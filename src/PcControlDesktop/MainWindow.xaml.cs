@@ -63,6 +63,8 @@ public partial class MainWindow : Window
     private Dictionary<string, RemoteServiceStatus> _winStatuses = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, RemoteScriptServiceStatus> _scriptStatuses = new(StringComparer.OrdinalIgnoreCase);
     private List<RemoteServiceStatus> _allRemoteServices = [];
+    private List<DiscoveredRunningApp> _detectedRunningApps = [];
+    private bool _isScanningRunningApps;
     private List<DiscoveredRemotePort> _scannedRemotePorts = [];
     private bool _isScanningPorts;
     private readonly HashSet<string> _collapsedForwardGroups = new(StringComparer.OrdinalIgnoreCase);

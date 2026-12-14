@@ -9,6 +9,9 @@ public sealed record ServicesQueryResult(bool Success, string Message, List<Remo
 public sealed record ScriptServicesQueryResult(bool Success, string Message, List<RemoteScriptServiceStatus> Scripts);
 public sealed record AuthorizedKeysQueryResult(bool Success, string Message, RemoteSshdInfo? Info);
 public sealed record PortScanQueryResult(bool Success, string Message, List<DiscoveredRemotePort> Ports);
+public sealed record RemoteDirectoryResult(bool Success, string Message, RemoteDirectoryListing? Listing);
+public sealed record ScriptAnalyzeQueryResult(bool Success, string Message, ScriptAutoDetectResult? Analysis);
+public sealed record RunningAppsQueryResult(bool Success, string Message, List<DiscoveredRunningApp> Apps);
 
 public sealed partial class RemoteServicesController
 {
@@ -410,6 +413,7 @@ if ($procs.Count -eq 0) {{
     Write-Output ""{PowerController.EscapePsSingleQuoted(service.DisplayName)} is already stopped.""
 }} else {{
     foreach ($p in $procs) {{
+        & taskkill.exe /T /F /PID $p.ProcessId 2>$null | Out-Null
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }}
     Write-Output ""Stopped $($procs.Count) process(es) for {PowerController.EscapePsSingleQuoted(service.DisplayName)}.""
@@ -875,5 +879,593 @@ ConvertTo-Json -InputObject @($results) -Depth 3 -Compress
             .OrderBy(p => p.Protocol switch { "LLM API" => 0, "HTTPS" => 1, "HTTP" => 2, _ => 3 })
             .ThenBy(p => p.Port)
             .ToList();
+    }
+
+    // -------------------------------------------------------------------------
+    // Remote File & Folder Explorer over SSH (for Apps & Scripts picker)
+    // -------------------------------------------------------------------------
+
+    public async Task<RemoteDirectoryResult> BrowseRemoteDirectoryAsync(
+        PcProfile profile,
+        string? targetPath,
+        CancellationToken ct)
+    {
+        string pathEsc = PowerController.EscapePsSingleQuoted(targetPath?.Trim() ?? "~");
+        string ps = $@"
+$ProgressPreference = 'SilentlyContinue'
+function Resolve-UserPath([string]$p) {{
+    if ([string]::IsNullOrWhiteSpace($p)) {{ return $env:USERPROFILE }}
+    $expanded = [Environment]::ExpandEnvironmentVariables($p.Trim())
+    if ($expanded -eq '~') {{ return $env:USERPROFILE }}
+    if ($expanded.StartsWith('~/') -or $expanded.StartsWith('~\')) {{
+        return Join-Path $env:USERPROFILE $expanded.Substring(2)
+    }}
+    return $expanded
+}}
+function To-DisplayPath([string]$full) {{
+    $homeDir = $env:USERPROFILE.TrimEnd('\')
+    if ($full -ieq $homeDir) {{ return '~' }}
+    if ($full.StartsWith($homeDir + '\', [StringComparison]::OrdinalIgnoreCase)) {{
+        return '~/' + $full.Substring($homeDir.Length + 1).Replace('\', '/')
+    }}
+    return $full
+}}
+
+$req = Resolve-UserPath '{pathEsc}'
+if ((Test-Path -LiteralPath $req -PathType Leaf)) {{
+    $req = Split-Path -Path $req -Parent
+}}
+while ($req -and -not (Test-Path -LiteralPath $req -PathType Container)) {{
+    $parent = Split-Path -Path $req -Parent
+    if (-not $parent -or $parent -eq $req) {{ $req = $env:USERPROFILE; break }}
+    $req = $parent
+}}
+$curItem = Get-Item -LiteralPath $req -Force -ErrorAction SilentlyContinue
+$curPath = if ($curItem) {{ $curItem.FullName }} else {{ $env:USERPROFILE }}
+$parentPath = Split-Path -Path $curPath -Parent
+if ($parentPath -eq $curPath) {{ $parentPath = '' }}
+
+$drives = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.Root -match '^[A-Za-z]:\\$' }} |
+    Sort-Object Name |
+    ForEach-Object {{ $_.Root }})
+
+$skipNames = @('$Recycle.Bin', 'System Volume Information', 'Recovery', 'Config.Msi', 'MSOCache', 'hiberfil.sys', 'pagefile.sys', 'swapfile.sys', 'DumpStack.log.tmp')
+$rawItems = @(Get-ChildItem -LiteralPath $curPath -ErrorAction SilentlyContinue |
+    Where-Object {{ $skipNames -notcontains $_.Name }})
+
+$dirs = @($rawItems | Where-Object {{ $_.PSIsContainer }} | Sort-Object Name)
+$files = @($rawItems | Where-Object {{ -not $_.PSIsContainer }} | Sort-Object Name)
+$entries = @()
+foreach ($it in ($dirs + $files | Select-Object -First 320)) {{
+    $entries += [PSCustomObject]@{{
+        name        = $it.Name
+        fullPath    = $it.FullName
+        isDirectory = [bool]$it.PSIsContainer
+        extension   = if ($it.PSIsContainer) {{ '' }} else {{ $it.Extension.ToLowerInvariant() }}
+        sizeBytes   = if ($it.PSIsContainer) {{ 0L }} else {{ [long]$it.Length }}
+        modified    = $it.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+    }}
+}}
+
+[PSCustomObject]@{{
+    currentPath = $curPath
+    displayPath = To-DisplayPath $curPath
+    parentPath  = [string]$parentPath
+    userHome    = $env:USERPROFILE
+    drives      = $drives
+    entries     = $entries
+}} | ConvertTo-Json -Depth 4 -Compress
+";
+
+        var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 18, ct);
+        if (!ok)
+            return new RemoteDirectoryResult(false, err, null);
+
+        try
+        {
+            var listing = ParseRemoteDirectoryJson(stdOut);
+            return listing is null
+                ? new RemoteDirectoryResult(false, "Empty remote directory response.", null)
+                : new RemoteDirectoryResult(true, $"Loaded {listing.Entries.Count} item(s).", listing);
+        }
+        catch (Exception ex)
+        {
+            return new RemoteDirectoryResult(false, $"Could not parse remote folder listing: {ex.Message}", null);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Smart Remote Script / App Auto-Detection (Static + Live Correlation)
+    // -------------------------------------------------------------------------
+
+    public async Task<ScriptAnalyzeQueryResult> AnalyzeRemoteScriptAsync(
+        PcProfile profile,
+        string selectedPath,
+        CancellationToken ct)
+    {
+        string pathEsc = PowerController.EscapePsSingleQuoted(selectedPath.Trim());
+        string ps = $@"
+$ProgressPreference = 'SilentlyContinue'
+[System.Net.ServicePointManager]::ServerCertificateValidationCallback = {{ $true }}
+try {{ [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor 3072 }} catch {{}}
+
+function Resolve-UserPath([string]$p) {{
+    if ([string]::IsNullOrWhiteSpace($p)) {{ return $env:USERPROFILE }}
+    $expanded = [Environment]::ExpandEnvironmentVariables($p.Trim())
+    if ($expanded -eq '~') {{ return $env:USERPROFILE }}
+    if ($expanded.StartsWith('~/') -or $expanded.StartsWith('~\')) {{
+        return Join-Path $env:USERPROFILE $expanded.Substring(2)
+    }}
+    return $expanded
+}}
+function To-PortableDir([string]$full) {{
+    $homeDir = $env:USERPROFILE.TrimEnd('\')
+    if ($full -ieq $homeDir) {{ return '~' }}
+    if ($full.StartsWith($homeDir + '\', [StringComparison]::OrdinalIgnoreCase)) {{
+        return '~/' + $full.Substring($homeDir.Length + 1).Replace('\', '/')
+    }}
+    return $full
+}}
+function Clean-FriendlyName([string]$raw) {{
+    $n = ($raw -replace '[-_]+', ' ').Trim()
+    if ($n.Length -gt 0) {{ return $n }}
+    return 'Custom App'
+}}
+
+$target = Resolve-UserPath '{pathEsc}'
+if (-not (Test-Path -LiteralPath $target)) {{
+    throw ""Path not found on remote PC: $target""
+}}
+
+$extraArgs = ''
+$workDirFull = ''
+$fileFull = ''
+
+if (Test-Path -LiteralPath $target -PathType Container) {{
+    $workDirFull = (Get-Item -LiteralPath $target).FullName
+    # Pick the most likely launcher file in the selected folder
+    $cand = Get-ChildItem -LiteralPath $workDirFull -File -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.Extension -match '^\.(ps1|bat|cmd|py|js|mjs|exe|lnk)$' }} |
+        Sort-Object @{{ Expression = {{
+            $n = $_.Name.ToLowerInvariant()
+            if ($n -match '^(start|run|launch).*(\.ps1|\.bat|\.cmd)$') {{ 0 }}
+            elseif ($n -match '\.(ps1|bat|cmd)$') {{ 1 }}
+            elseif ($n -match '^(main|server|app|index)\.(py|js|mjs)$') {{ 2 }}
+            elseif ($n -match '\.exe$') {{ 3 }}
+            else {{ 4 }}
+        }} }}, Name | Select-Object -First 1
+    if ($cand) {{ $fileFull = $cand.FullName }}
+}} else {{
+    $fileFull = (Get-Item -LiteralPath $target).FullName
+    $workDirFull = Split-Path -Path $fileFull -Parent
+}}
+
+# Resolve Windows .lnk shortcuts automatically
+if ($fileFull -and [System.IO.Path]::GetExtension($fileFull) -ieq '.lnk') {{
+    try {{
+        $ws = New-Object -ComObject WScript.Shell
+        $sc = $ws.CreateShortcut($fileFull)
+        if ($sc.TargetPath -and (Test-Path -LiteralPath $sc.TargetPath)) {{
+            $fileFull = $sc.TargetPath
+            $extraArgs = [string]$sc.Arguments
+            if ($sc.WorkingDirectory -and (Test-Path -LiteralPath $sc.WorkingDirectory -PathType Container)) {{
+                $workDirFull = $sc.WorkingDirectory
+            }} else {{
+                $workDirFull = Split-Path -Path $fileFull -Parent
+            }}
+        }}
+    }} catch {{}}
+}}
+
+$fileName = if ($fileFull) {{ Split-Path -Path $fileFull -Leaf }} else {{ '' }}
+$fileStem = if ($fileName) {{ [System.IO.Path]::GetFileNameWithoutExtension($fileName) }} else {{ '' }}
+$ext = if ($fileName) {{ [System.IO.Path]::GetExtension($fileName).ToLowerInvariant() }} else {{ '' }}
+$folderName = Split-Path -Path $workDirFull -Leaf
+$hasPwsh = [bool](Get-Command pwsh -ErrorAction SilentlyContinue)
+$psExe = if ($hasPwsh) {{ 'pwsh' }} else {{ 'powershell.exe' }}
+
+# Detect sibling multi-script pattern (e.g. start-*.ps1 or run-*.bat)
+$scriptGlob = ''
+$selectedScript = ''
+$matchCount = 0
+if ($ext -match '^\.(ps1|bat|cmd|sh)$' -and $fileStem -match '^([A-Za-z0-9]+[-_]).+$') {{
+    $prefix = $Matches[1]
+    $globCand = ""$prefix*$ext""
+    $siblings = @(Get-ChildItem -LiteralPath $workDirFull -Filter $globCand -File -ErrorAction SilentlyContinue)
+    if ($siblings.Count -ge 2) {{
+        $scriptGlob = $globCand
+        $selectedScript = $fileName
+        $matchCount = $siblings.Count
+    }}
+}}
+
+$scriptToken = if ($scriptGlob) {{ '{{script}}' }} else {{ $fileName }}
+$startCmd = ''
+$procName = ''
+$cmdMatch = ''
+
+switch ($ext) {{
+    '.ps1' {{
+        $startCmd = ""$psExe -NoProfile -ExecutionPolicy Bypass -File `""$scriptToken`""""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+    }}
+    '.bat' {{
+        $startCmd = ""cmd.exe /c `""$scriptToken`""""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+    }}
+    '.cmd' {{
+        $startCmd = ""cmd.exe /c `""$scriptToken`""""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+    }}
+    '.py' {{
+        $pyExe = 'python'
+        foreach ($v in @('venv\Scripts\python.exe', '.venv\Scripts\python.exe', 'python_embeded\python.exe', '..\python_embeded\python.exe')) {{
+            $candPy = Join-Path $workDirFull $v
+            if (Test-Path -LiteralPath $candPy) {{ $pyExe = "".\$v""; break }}
+        }}
+        $startCmd = ""$pyExe `""$fileName`""""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+        $procName = 'python'
+        $cmdMatch = $fileName
+    }}
+    '.js' {{
+        $startCmd = ""node `""$fileName`""""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+        $procName = 'node'
+        $cmdMatch = $fileName
+    }}
+    '.mjs' {{
+        $startCmd = ""node `""$fileName`""""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+        $procName = 'node'
+        $cmdMatch = $fileName
+    }}
+    '.exe' {{
+        $startCmd = "".\$fileName""
+        if ($extraArgs) {{ $startCmd += "" $extraArgs"" }}
+        $procName = $fileStem
+    }}
+    default {{
+        if ($fileName) {{ $startCmd = ""$psExe -NoProfile -ExecutionPolicy Bypass -File `""$fileName`"""" }}
+    }}
+}}
+
+# Inspect script text (up to 16 KB) for launched process, command filter, port & LLM signals
+$detectedPort = 0
+$looksLikeLlm = $false
+$ignoredExes = @('pwsh','powershell','cmd','conhost','where','taskkill','chcp','setx','git','pip','pip3','npm','npx','yarn','pnpm','winget','curl','wget','robocopy','xcopy','timeout','findstr','sc','net','netsh','reg','icacls','explorer','notepad','code','wt','start')
+
+if ($fileFull -and $ext -match '^\.(ps1|bat|cmd|py|js|mjs|sh)$') {{
+    try {{
+        $rawLines = Get-Content -LiteralPath $fileFull -TotalCount 250 -ErrorAction SilentlyContinue
+        $activeLines = @($rawLines | Where-Object {{
+            $t = $_.Trim()
+            $t.Length -gt 0 -and -not $t.StartsWith('#') -and -not $t.StartsWith('::') -and -not ($t -match '^REM\b')
+        }})
+        $joined = $activeLines -join ""`n""
+        if ($joined.Length -gt 16384) {{ $joined = $joined.Substring(0, 16384) }}
+
+        if ($joined -match '(--ctx-size|--n-gpu-layers|/props|/v1/models|llama-server|serverz|ollama|vllm|\.gguf\b)') {{
+            $looksLikeLlm = $true
+        }}
+
+        # Find port flag or loopback URL inside script
+        if ($joined -match '(?:--port|--listen-port|-p)\s*[=\s]\s*(\d{{2,5}})\b') {{
+            $detectedPort = [int]$Matches[1]
+        }} elseif ($joined -match '(?:PORT|LISTEN_PORT|SERVER_PORT)\s*=\s*[''""]?(\d{{2,5}})\b') {{
+            $detectedPort = [int]$Matches[1]
+        }} elseif ($joined -match '(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d{{2,5}})\b') {{
+            $detectedPort = [int]$Matches[1]
+        }}
+        if ($detectedPort -lt 1 -or $detectedPort -gt 65535) {{ $detectedPort = 0 }}
+
+        # Infer real process launched by wrapper scripts (.ps1 / .bat / .cmd)
+        if (-not $procName) {{
+            # 1. Explicit runtime invocation (python/node/uvicorn/java/dotnet/bun/deno)
+            if ($joined -match '(?:^|[\s&""''])((?:python3?|pythonw|node|bun|deno|uvicorn|gunicorn|java|javaw|dotnet)(?:\.exe)?)[""'']?\s+([^\r\n]+)') {{
+                $rt = [System.IO.Path]::GetFileNameWithoutExtension($Matches[1]).ToLowerInvariant()
+                $rtArgs = $Matches[2]
+                $procName = if ($rt -eq 'python3') {{ 'python' }} else {{ $rt }}
+                if ($rtArgs -match '([^\s""''\\\/]+\.(?:py|js|mjs|cjs|ts|jar|dll))') {{
+                    $cmdMatch = $Matches[1]
+                }} elseif ($rtArgs -match '-m\s+([A-Za-z0-9_.\-]+)') {{
+                    $cmdMatch = $Matches[1]
+                }}
+            }} elseif ($joined -match '\bnpm\s+(?:run\s+)?(start|dev|serve)\b') {{
+                $procName = 'node'
+                if ($folderName) {{ $cmdMatch = $folderName }}
+            }}
+
+            # 2. Explicit binary .exe invocation (e.g. .\serverz.exe, llama-server.exe, comfyui.exe)
+            if (-not $procName) {{
+                $exeMatches = [regex]::Matches($joined, '([A-Za-z0-9_.\-]+\.exe)\b', 'IgnoreCase')
+                foreach ($m in $exeMatches) {{
+                    $stem = [System.IO.Path]::GetFileNameWithoutExtension($m.Groups[1].Value)
+                    if ($ignoredExes -notcontains $stem.ToLowerInvariant()) {{
+                        $procName = $stem
+                        break
+                    }}
+                }}
+            }}
+        }}
+    }} catch {{}}
+}}
+
+if (-not $procName) {{
+    $procName = if ($ext -eq '.ps1') {{ $psExe }} elseif ($ext -match '^\.(bat|cmd)$') {{ 'cmd' }} else {{ $fileStem }}
+}}
+
+# Cross-reference live running processes & listening ports to verify real port & endpoints!
+$livePort = 0
+try {{
+    $targetExe = if ($procName.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {{ $procName }} else {{ ""$procName.exe"" }}
+    $matchedPids = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
+        $_.Name -ieq $targetExe -and (
+            [string]::IsNullOrWhiteSpace($cmdMatch) -or
+            ($_.CommandLine -and $_.CommandLine.IndexOf($cmdMatch, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        )
+    }} | ForEach-Object {{ [int]$_.ProcessId }})
+    if ($matchedPids.Count -gt 0) {{
+        $conn = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+            Where-Object {{ $matchedPids -contains [int]$_.OwningProcess -and $_.LocalPort -lt 49152 }} |
+            Sort-Object LocalPort | Select-Object -First 1
+        if ($conn) {{ $livePort = [int]$conn.LocalPort }}
+    }}
+}} catch {{}}
+
+$finalPort = if ($livePort -gt 0) {{ $livePort }} else {{ $detectedPort }}
+$healthUrl = ''
+$propsUrl = ''
+
+if ($finalPort -gt 0) {{
+    $scheme = 'http'
+    $probeHealth = $false
+    $probeProps = $false
+    if ($livePort -gt 0) {{
+        # Live endpoint verification
+        try {{
+            $r = Invoke-WebRequest -Uri ""http://127.0.0.1:$finalPort/health"" -TimeoutSec 1 -UseBasicParsing -ErrorAction Stop
+            if ($r.StatusCode -lt 500) {{ $probeHealth = $true }}
+        }} catch {{
+            try {{
+                $rs = Invoke-WebRequest -Uri ""https://127.0.0.1:$finalPort/"" -TimeoutSec 1 -UseBasicParsing -ErrorAction Stop
+                if ($rs.StatusCode -lt 500) {{ $scheme = 'https' }}
+            }} catch [System.Net.WebException] {{
+                if ($_.Exception.Response) {{ $scheme = 'https' }}
+            }}
+        }}
+        try {{
+            $pr = Invoke-RestMethod -Uri ""$($scheme)://127.0.0.1:$finalPort/props"" -TimeoutSec 1 -ErrorAction Stop
+            if ($pr -and ($pr.model -or $pr.engine -or $pr.n_ctx)) {{ $probeProps = $true }}
+        }} catch {{}}
+    }}
+
+    if ($probeProps -or $looksLikeLlm) {{
+        $healthUrl = ""$($scheme)://127.0.0.1:$finalPort/health""
+        $propsUrl = ""$($scheme)://127.0.0.1:$finalPort/props""
+    }} elseif ($probeHealth) {{
+        $healthUrl = ""$($scheme)://127.0.0.1:$finalPort/health""
+    }} else {{
+        $healthUrl = ""$($scheme)://127.0.0.1:$finalPort""
+    }}
+}}
+
+# Choose a clean Display Name
+$genericFile = $fileStem -match '^(start|run|launch|main|server|index|app|boot|webui)([-_].*)?$'
+$displayName = if ($genericFile -and $folderName -and $folderName -notmatch '^(Desktop|Documents|Downloads|shortcuts|scripts|bin|Users)$') {{
+    Clean-FriendlyName $folderName
+}} elseif ($fileStem) {{
+    Clean-FriendlyName $fileStem
+}} else {{
+    Clean-FriendlyName $folderName
+}}
+
+$parts = @()
+if ($procName) {{ $parts += ""Process: $procName"" + $(if ($cmdMatch) {{ "" ($cmdMatch)"" }} else {{ '' }}) }}
+if ($finalPort -gt 0) {{ $parts += ""Port :$finalPort"" + $(if ($livePort -gt 0) {{ ' (live)' }} else {{ '' }}) }}
+if ($scriptGlob) {{ $parts += ""$matchCount scripts ($scriptGlob)"" }}
+
+[PSCustomObject]@{{
+    displayName         = $displayName
+    workingDirectory    = To-PortableDir $workDirFull
+    startCommand        = $startCmd
+    processName         = $procName
+    processCommandMatch = $cmdMatch
+    scriptGlob          = $scriptGlob
+    selectedScript      = $selectedScript
+    matchingScriptCount = $matchCount
+    localHealthUrl      = $healthUrl
+    localPropsUrl       = $propsUrl
+    detectedPort        = $finalPort
+    summary             = ($parts -join ' · ')
+}} | ConvertTo-Json -Depth 3 -Compress
+";
+
+        var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 22, ct);
+        if (!ok)
+            return new ScriptAnalyzeQueryResult(false, err, null);
+
+        try
+        {
+            var analysis = ParseScriptAutoDetectJson(stdOut);
+            return analysis is null
+                ? new ScriptAnalyzeQueryResult(false, "Auto-detect returned empty result.", null)
+                : new ScriptAnalyzeQueryResult(true, string.IsNullOrWhiteSpace(analysis.Summary) ? "Auto-detected launcher settings." : analysis.Summary, analysis);
+        }
+        catch (Exception ex)
+        {
+            return new ScriptAnalyzeQueryResult(false, $"Could not parse auto-detect output: {ex.Message}", null);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Detect Live Running User Apps / Servers on Remote PC
+    // -------------------------------------------------------------------------
+
+    public async Task<RunningAppsQueryResult> DetectRunningUserAppsAsync(PcProfile profile, CancellationToken ct)
+    {
+        const string ps = """
+$ProgressPreference = 'SilentlyContinue'
+$winRoot = [Environment]::GetFolderPath('Windows').TrimEnd('\')
+$homeDir = $env:USERPROFILE.TrimEnd('\')
+function To-PortableDir([string]$full) {
+    if (-not $full) { return '~' }
+    if ($full -ieq $homeDir) { return '~' }
+    if ($full.StartsWith($homeDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        return '~/' + $full.Substring($homeDir.Length + 1).Replace('\', '/')
+    }
+    return $full
+}
+
+$ignoreProcs = @('explorer','dwm','csrss','svchost','lsass','services','wininit','sshd','ssh','conhost','cmd','powershell','pwsh','wt','OpenConsole','chrome','msedge','firefox','brave','opera','Code','devenv','Discord','Spotify','Steam','steamwebhelper','obs64','PowerToys','SearchHost','StartMenuExperienceHost','ShellExperienceHost','TextInputHost','LockApp','ApplicationFrameHost','WUDFHost','RuntimeBroker','System','Registry','Idle','htop','btop','Taskmgr','notepad','msedgewebview2')
+$runtimes = @('python','python3','pythonw','node','bun','deno','java','javaw','uvicorn','gunicorn','dotnet','ruby','php')
+$infraPorts = @(22, 135, 139, 445, 3389, 5040, 5354, 5357, 7680)
+
+$portByPid = @{}
+Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $_.OwningProcess -gt 4 -and $_.LocalPort -lt 49152 -and ($infraPorts -notcontains [int]$_.LocalPort) } |
+    Sort-Object LocalPort | ForEach-Object {
+        $p = [int]$_.OwningProcess
+        if (-not $portByPid.ContainsKey($p)) { $portByPid[$p] = [int]$_.LocalPort }
+    }
+
+$sysSvcPids = @{}
+Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -gt 0 } |
+    ForEach-Object { $sysSvcPids[[int]$_.ProcessId] = $true }
+
+$seen = @{}
+$results = @()
+$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+foreach ($p in $procs) {
+    $pidVal = [int]$p.ProcessId
+    if ($pidVal -le 4 -or $sysSvcPids.ContainsKey($pidVal)) { continue }
+    $exe = [string]$p.ExecutablePath
+    if (-not $exe) { continue }
+    if ($exe.StartsWith($winRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+    if ($exe.IndexOf('\WindowsApps\', [StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }
+    if ($exe.IndexOf('\ProgramData\Microsoft\', [StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }
+
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension([string]$p.Name)
+    $stemLower = $stem.ToLowerInvariant()
+    if ($ignoreProcs -contains $stem -or $stem -like 'PowerToys.*' -or $stem -like 'IntelGraphics*') { continue }
+
+    $port = if ($portByPid.ContainsKey($pidVal)) { $portByPid[$pidVal] } else { 0 }
+    $isRuntime = $runtimes -contains $stemLower
+    if ($port -eq 0 -and -not $isRuntime) { continue }
+
+    $cmd = [string]$p.CommandLine
+    $workDir = Split-Path -Path $exe -Parent
+    $cmdMatch = ''
+    $displayName = $stem
+    $startCmd = "`"$exe`""
+
+    if ($isRuntime -and $cmd) {
+        $m = [regex]::Match($cmd, '"([^"]+\.(?:py|js|mjs|cjs|ts|jar|rb|php))"|([^\s"]+\.(?:py|js|mjs|cjs|ts|jar|rb|php))', 'IgnoreCase')
+        if ($m.Success) {
+            $scriptFile = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+            $fName = Split-Path -Path $scriptFile -Leaf
+            $cmdMatch = $fName
+            $sDir = Split-Path -Path $scriptFile -Parent
+            if ($sDir -and (Test-Path -LiteralPath $sDir -PathType Container)) {
+                $workDir = $sDir
+                $leaf = Split-Path -Path $sDir -Leaf
+                if ($leaf -and $leaf -notmatch '^(src|app|bin|dist|scripts|server)$') { $displayName = $leaf }
+                else { $displayName = [System.IO.Path]::GetFileNameWithoutExtension($fName) }
+            } else {
+                $displayName = [System.IO.Path]::GetFileNameWithoutExtension($fName)
+            }
+            $startCmd = $cmd.Trim()
+        } elseif ($cmd -match '-m\s+([A-Za-z0-9_.\-]+)') {
+            $cmdMatch = $Matches[1]
+            $displayName = $Matches[1]
+            $startCmd = $cmd.Trim()
+        } else {
+            if ($port -eq 0) { continue }
+            $startCmd = $cmd.Trim()
+        }
+    } else {
+        $parentLeaf = Split-Path -Path $workDir -Leaf
+        if ($parentLeaf -and $parentLeaf -notmatch '^(bin|x64|Release|Debug|Program Files|Program Files \(x86\))$' -and $parentLeaf -ine $stem) {
+            $displayName = $parentLeaf
+        }
+        if ($cmd) { $startCmd = $cmd.Trim() }
+    }
+
+    $dedupeKey = ($stemLower + '|' + $cmdMatch.ToLowerInvariant() + '|' + $workDir.ToLowerInvariant())
+    if ($seen.ContainsKey($dedupeKey)) { continue }
+    $seen[$dedupeKey] = $true
+
+    $healthUrl = ''
+    $propsUrl = ''
+    if ($port -gt 0) {
+        $healthUrl = "http://127.0.0.1:$port"
+        try {
+            $pr = Invoke-RestMethod -Uri "http://127.0.0.1:$port/props" -TimeoutSec 1 -ErrorAction Stop
+            if ($pr -and ($pr.model -or $pr.engine -or $pr.n_ctx)) {
+                $healthUrl = "http://127.0.0.1:$port/health"
+                $propsUrl = "http://127.0.0.1:$port/props"
+                if ($pr.engine) { $displayName = [string]$pr.engine }
+            }
+        } catch {}
+    }
+
+    $detail = if ($port -gt 0) { ":$port · $($p.Name) · PID $pidVal" } else { "$($p.Name) · PID $pidVal" }
+    $results += [PSCustomObject]@{
+        pid                 = $pidVal
+        displayName         = $displayName
+        processName         = $stem
+        processCommandMatch = $cmdMatch
+        workingDirectory    = To-PortableDir $workDir
+        startCommand        = $startCmd
+        executablePath      = $exe
+        port                = $port
+        localHealthUrl      = $healthUrl
+        localPropsUrl       = $propsUrl
+        detail              = $detail
+    }
+}
+ConvertTo-Json -InputObject @($results | Sort-Object @{Expression={$_.port -eq 0}}, DisplayName) -Depth 3 -Compress
+""";
+
+        var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 22, ct);
+        if (!ok)
+            return new RunningAppsQueryResult(false, err, []);
+
+        try
+        {
+            var apps = ParseRunningAppsJson(stdOut);
+            return new RunningAppsQueryResult(true, $"Found {apps.Count} running user app(s).", apps);
+        }
+        catch (Exception ex)
+        {
+            return new RunningAppsQueryResult(false, $"Could not parse running apps: {ex.Message}", []);
+        }
+    }
+
+    public static RemoteDirectoryListing? ParseRemoteDirectoryJson(string rawStdOut)
+    {
+        var listing = JsonSerializer.Deserialize<RemoteDirectoryListing>(
+            PowerController.ExtractJsonObject(rawStdOut), JsonOptions);
+        if (listing is null) return null;
+        listing.Drives ??= [];
+        listing.Entries ??= [];
+        return listing;
+    }
+
+    public static ScriptAutoDetectResult? ParseScriptAutoDetectJson(string rawStdOut)
+        => JsonSerializer.Deserialize<ScriptAutoDetectResult>(
+            PowerController.ExtractJsonObject(rawStdOut), JsonOptions);
+
+    public static List<DiscoveredRunningApp> ParseRunningAppsJson(string rawStdOut)
+        => JsonSerializer.Deserialize<List<DiscoveredRunningApp>>(
+            PowerController.ExtractJsonArray(rawStdOut), JsonOptions) ?? [];
+
+    public static int? TryExtractLocalPort(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri) && uri.Port is >= 1 and <= 65535)
+            return uri.Port;
+        return null;
     }
 }

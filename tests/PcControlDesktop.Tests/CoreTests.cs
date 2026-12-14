@@ -398,4 +398,57 @@ public sealed class CoreTests
         };
         Assert.Equal(DisplayModePreset.Hybrid, RemoteDisplayController.InferDisplayMode(hybridSnap));
     }
+
+    [Fact]
+    public void RemoteServicesController_ParsesDirectoryListingAutoDetectAndLocalPorts()
+    {
+        const string dirJson = """
+        {
+          "currentPath": "C:\\Users\\demo\\Apps",
+          "displayPath": "~/Apps",
+          "parentPath": "C:\\Users\\demo",
+          "userHome": "C:\\Users\\demo",
+          "drives": ["C:\\", "D:\\"],
+          "entries": [
+            {"name": "ComfyUI", "fullPath": "C:\\Users\\demo\\Apps\\ComfyUI", "isDirectory": true, "extension": "", "sizeBytes": 0, "modified": "2026-12-13 18:00"},
+            {"name": "start-app.ps1", "fullPath": "C:\\Users\\demo\\Apps\\start-app.ps1", "isDirectory": false, "extension": ".ps1", "sizeBytes": 512, "modified": "2026-12-13 18:05"}
+          ]
+        }
+        """;
+
+        var listing = RemoteServicesController.ParseRemoteDirectoryJson(dirJson);
+        Assert.NotNull(listing);
+        Assert.Equal("~/Apps", listing!.DisplayPath);
+        Assert.Equal(2, listing.Drives.Count);
+        Assert.Equal(2, listing.Entries.Count);
+        Assert.True(listing.Entries[0].IsDirectory);
+
+        const string detectJson = """
+        {
+          "displayName": "ComfyUI",
+          "workingDirectory": "~/Apps/ComfyUI",
+          "startCommand": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+          "processName": "python",
+          "processCommandMatch": "main.py",
+          "scriptGlob": "start-*.ps1",
+          "selectedScript": "start-fp16.ps1",
+          "matchingScriptCount": 3,
+          "localHealthUrl": "http://127.0.0.1:8188",
+          "localPropsUrl": "",
+          "detectedPort": 8188,
+          "summary": "Process: python (main.py) · Port :8188 · 3 scripts (start-*.ps1)"
+        }
+        """;
+
+        var det = RemoteServicesController.ParseScriptAutoDetectJson(detectJson);
+        Assert.NotNull(det);
+        Assert.Equal("ComfyUI", det!.DisplayName);
+        Assert.Equal("python", det.ProcessName);
+        Assert.Equal("start-*.ps1", det.ScriptGlob);
+        Assert.Equal(8188, det.DetectedPort);
+
+        Assert.Equal(8188, RemoteServicesController.TryExtractLocalPort("http://127.0.0.1:8188/health"));
+        Assert.Equal(47990, RemoteServicesController.TryExtractLocalPort("https://127.0.0.1:47990/"));
+        Assert.Null(RemoteServicesController.TryExtractLocalPort("not-a-url"));
+    }
 }
