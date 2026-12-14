@@ -355,10 +355,26 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         }
     }
 
-    private static string SanitizeSafeFileToken(string raw)
+    internal static string SanitizeSafeFileToken(string raw)
     {
         string cleaned = Regex.Replace(raw ?? "script", @"[^A-Za-z0-9._\-]", "_");
         return string.IsNullOrWhiteSpace(cleaned) ? "script" : cleaned;
+    }
+
+    public static string BuildScriptWrapperBatContent(string workingDirectory, string commandLine)
+    {
+        // Set PYTHONUNBUFFERED=1 and PYTHONIOENCODING=utf-8 so Python-based apps (ComfyUI,
+        // FastAPI, uvicorn, Gradio, PyTorch scripts) flush stdout line-by-line in real time
+        // when redirected to the PC Control captured log instead of block-buffering 8 KB chunks.
+        return string.Join("\r\n",
+        [
+            "@echo off",
+            "set \"PYTHONUNBUFFERED=1\"",
+            "set \"PYTHONIOENCODING=utf-8\"",
+            $"cd /d \"{workingDirectory}\"",
+            commandLine,
+            string.Empty
+        ]);
     }
 
     public Task<CommandResult> StartScriptServiceAsync(
@@ -405,6 +421,8 @@ $cmdLine = '{cmdEsc}'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $batContent = @(
     '@echo off'
+    'set ""PYTHONUNBUFFERED=1""'
+    'set ""PYTHONIOENCODING=utf-8""'
     ""cd /d `""$dir`""""
     $cmdLine
 ) -join ""`r`n""

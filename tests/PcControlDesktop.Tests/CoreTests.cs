@@ -467,4 +467,100 @@ public sealed class CoreTests
         Assert.Contains("PID 13376", clean);
         Assert.Contains("could not be terminated", clean);
     }
+
+    [Fact]
+    public void RemoteConsoleStreamService_ParsesAndStripsAnsiColorAndControlSequences()
+    {
+        string raw = "\x1B]0;ComfyUI Server\x07\x1B[1;32mREADY\x1B[0m \x1B[38;2;56;189;248mhttp://127.0.0.1:8188\x1B[0m\x1B[?25h";
+        string plain = RemoteConsoleStreamService.StripAnsiCodes(raw);
+        Assert.Equal("READY http://127.0.0.1:8188", plain);
+
+        var segs = RemoteConsoleStreamService.ParseAnsiLine(raw);
+        Assert.Equal(3, segs.Count);
+        Assert.Equal("READY", segs[0].Text);
+        Assert.Equal("#34D399", segs[0].ForegroundHex);
+        Assert.True(segs[0].IsBold);
+        Assert.Equal(" ", segs[1].Text);
+        Assert.Null(segs[1].ForegroundHex);
+        Assert.Equal("http://127.0.0.1:8188", segs[2].Text);
+        Assert.Equal("#38BDF8", segs[2].ForegroundHex);
+    }
+
+    [Fact]
+    public void RemoteConsoleStreamService_ComputeConsoleDeltaHandlesGrowthScrollAndProgressOverwrite()
+    {
+        // Initial load
+        var init = RemoteConsoleStreamService.ComputeConsoleDelta([], ["line 1", "line 2", "progress 10%"]);
+        Assert.Equal(3, init.Count);
+        Assert.All(init, op => Assert.Equal(ConsoleDeltaKind.Append, op.Kind));
+
+        // In-place \r progress overwrite + 1 new line
+        var grow = RemoteConsoleStreamService.ComputeConsoleDelta(
+            ["line 1", "line 2", "progress 10%"],
+            ["line 1", "line 2", "progress 100%", "done"]);
+        Assert.Equal(2, grow.Count);
+        Assert.Equal(new ConsoleDeltaOp(ConsoleDeltaKind.ReplaceLast, "progress 100%"), grow[0]);
+        Assert.Equal(new ConsoleDeltaOp(ConsoleDeltaKind.Append, "done"), grow[1]);
+
+        // Windows Terminal ConPTY fixed-height scroll up by 2 lines (no Clear, only new lines!)
+        var scrolled = RemoteConsoleStreamService.ComputeConsoleDelta(
+            ["L1", "L2", "L3", "L4", "L5"],
+            ["L3", "L4", "L5", "L6", "L7"]);
+        Assert.Equal(2, scrolled.Count);
+        Assert.Equal(new ConsoleDeltaOp(ConsoleDeltaKind.Append, "L6"), scrolled[0]);
+        Assert.Equal(new ConsoleDeltaOp(ConsoleDeltaKind.Append, "L7"), scrolled[1]);
+
+        // Full screen clear (cls)
+        var cleared = RemoteConsoleStreamService.ComputeConsoleDelta(
+            ["old 1", "old 2", "old 3"],
+            ["fresh start"]);
+        Assert.Equal(2, cleared.Count);
+        Assert.Equal(ConsoleDeltaKind.Clear, cleared[0].Kind);
+        Assert.Equal(new ConsoleDeltaOp(ConsoleDeltaKind.Append, "fresh start"), cleared[1]);
+    }
+
+    [Fact]
+    public void ConsoleChunkLineSplitter_HandlesSplitCrLfAndInPlaceProgressBars()
+    {
+        var splitter = new ConsoleChunkLineSplitter();
+
+        var ops1 = splitter.PushChunk("Booting...\r\nStep 10%\rStep 50%\r");
+        Assert.Equal(ConsoleDeltaKind.Append, ops1[0].Kind);
+        Assert.Equal("Booting...", ops1[0].Text);
+        Assert.Contains(ops1, o => o.Kind == ConsoleDeltaKind.ReplaceLast && o.Text == "Step 50%");
+
+        var ops2 = splitter.PushChunk("Step 100%\r\nReady!\n");
+        Assert.Contains(ops2, o => o.Kind == ConsoleDeltaKind.ReplaceLast && o.Text == "Step 100%");
+        Assert.Contains(ops2, o => o.Kind == ConsoleDeltaKind.Append && o.Text == "Ready!");
+    }
+
+    [Fact]
+    public void RemoteConsoleStreamService_ParsesConsoleSourceJsonAndWrapperHasUnbufferedPython()
+    {
+        const string json = """
+        {
+          "sourceKind": "LiveConsole",
+          "isRunning": true,
+          "targetPid": 12964,
+          "targetSessionId": 1,
+          "currentSessionId": 0,
+          "interactiveSessionActive": true,
+          "logFilePath": "",
+          "fallbackLogPath": "C:\\Apps\\ComfyUI\\user\\comfyui.log",
+          "serviceName": "",
+          "detail": "Attached to live remote console buffer (PID 12964 · Session 1)"
+        }
+        """;
+
+        var src = RemoteConsoleStreamService.ParseConsoleSourceJson(json);
+        Assert.NotNull(src);
+        Assert.Equal(ConsoleSourceKind.LiveConsole, src!.Kind);
+        Assert.True(src.IsRunning);
+        Assert.Equal(12964, src.TargetPid);
+        Assert.Equal(1, src.TargetSessionId);
+
+        string bat = RemoteServicesController.BuildScriptWrapperBatContent(@"C:\Apps\ComfyUI", "cmd.exe /c \"run.bat\"");
+        Assert.Contains("PYTHONUNBUFFERED=1", bat);
+        Assert.Contains("PYTHONIOENCODING=utf-8", bat);
+    }
 }

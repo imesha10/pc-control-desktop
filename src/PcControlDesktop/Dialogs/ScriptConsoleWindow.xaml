@@ -1,0 +1,339 @@
+<Window x:Class="PcControlDesktop.Dialogs.ScriptConsoleWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Remote Console"
+        Width="800"
+        Height="510"
+        MinWidth="540"
+        MinHeight="380"
+        WindowStartupLocation="CenterOwner"
+        Background="Transparent"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
+        UseLayoutRounding="True">
+
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="40" GlassFrameThickness="-1" CornerRadius="10" ResizeBorderThickness="6" UseAeroCaptionButtons="True" />
+    </WindowChrome.WindowChrome>
+
+    <Grid Background="{DynamicResource WindowTintBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Row 0: Custom Fluent Title Bar -->
+        <Grid Grid.Row="0" Margin="14,0,145,0">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Width="24" Height="24" CornerRadius="6" Background="{DynamicResource ChipFillBrush}" Margin="0,0,9,0" VerticalAlignment="Center">
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               Text="&#xE756;"
+                               FontSize="12"
+                               Foreground="{DynamicResource ChipTextBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                </Border>
+                <TextBlock x:Name="TitleAppText"
+                           Text="Remote Console"
+                           FontFamily="Segoe UI Variable Display, Segoe UI"
+                           FontSize="13.5"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimaryBrush}"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"
+                           MaxWidth="260" />
+
+                <!-- Live Source Badge Pill -->
+                <Border x:Name="SourcePill"
+                        Background="{DynamicResource ChipFillBrush}"
+                        CornerRadius="9"
+                        Padding="8,2.5"
+                        Margin="10,0,0,0"
+                        VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="SourceDot" Width="6" Height="6" Fill="{DynamicResource ChipTextBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="SourcePillText"
+                                   Text="Connecting…"
+                                   FontSize="10.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource ChipTextBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+
+                <!-- PID Pill -->
+                <Border x:Name="PidPill"
+                        Visibility="Collapsed"
+                        Background="{DynamicResource SubtleSurfaceBrush}"
+                        BorderBrush="{DynamicResource DividerBrush}"
+                        BorderThickness="1"
+                        CornerRadius="8"
+                        Padding="7,2"
+                        Margin="7,0,0,0"
+                        VerticalAlignment="Center">
+                    <TextBlock x:Name="PidPillText"
+                               Text="PID 0"
+                               FontFamily="Cascadia Mono, Consolas"
+                               FontSize="10"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- Row 1: Compact Terminal Toolbar -->
+        <Border Grid.Row="1"
+                Margin="12,2,12,8"
+                Background="{DynamicResource CardFillBrush}"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="8,6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Search / Filter -->
+                <Grid Grid.Column="0" Margin="0,0,10,0" MaxWidth="290" HorizontalAlignment="Left" MinWidth="160">
+                    <TextBox x:Name="FilterBox"
+                             Style="{StaticResource ModernTextBox}"
+                             Padding="28,4.5,24,4.5"
+                             FontSize="11.5"
+                             TextChanged="OnFilterTextChanged"
+                             ToolTip="Filter console lines in real time" />
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               Text="&#xE721;"
+                               FontSize="11"
+                               Foreground="{DynamicResource TextMutedBrush}"
+                               VerticalAlignment="Center"
+                               HorizontalAlignment="Left"
+                               Margin="9,0,0,0"
+                               IsHitTestVisible="False" />
+                    <TextBlock x:Name="FilterPlaceholder"
+                               Text="Filter output…"
+                               FontSize="11"
+                               Foreground="{DynamicResource TextMutedBrush}"
+                               VerticalAlignment="Center"
+                               Margin="28,0,0,0"
+                               IsHitTestVisible="False" />
+                    <Button x:Name="ClearFilterBtn"
+                            Visibility="Collapsed"
+                            Style="{StaticResource SubtleButton}"
+                            Padding="4,2"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Margin="0,0,3,0"
+                            Click="OnClearFilterClick"
+                            ToolTip="Clear filter">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE711;" FontSize="9" />
+                    </Button>
+                </Grid>
+
+                <!-- Action Controls -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="PauseBtn" Style="{StaticResource SecondaryButton}" Padding="9,5" Margin="0,0,5,0" Click="OnPauseToggleClick" ToolTip="Pause or resume incoming display updates (remote app keeps running)">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock x:Name="PauseIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE769;" FontSize="11" Margin="0,0,5,0" VerticalAlignment="Center" />
+                            <TextBlock x:Name="PauseText" Text="Pause" FontSize="11" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="WrapBtn" Style="{StaticResource SecondaryButton}" Padding="8,5" Margin="0,0,5,0" Click="OnWrapToggleClick" ToolTip="Toggle line wrapping">
+                        <TextBlock x:Name="WrapText" Text="Wrap: On" FontSize="11" VerticalAlignment="Center" />
+                    </Button>
+
+                    <Button x:Name="PinBtn" Style="{StaticResource SecondaryButton}" Padding="7,5" Margin="0,0,5,0" Click="OnPinToggleClick" ToolTip="Keep console window on top">
+                        <TextBlock x:Name="PinIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE718;" FontSize="11.5" />
+                    </Button>
+
+                    <Button x:Name="ReconnectBtn" Style="{StaticResource SecondaryButton}" Padding="7,5" Margin="0,0,5,0" Click="OnReconnectClick" ToolTip="Re-detect console source &amp; reconnect stream">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="11.5" />
+                    </Button>
+
+                    <Button x:Name="CopyBtn" Style="{StaticResource SecondaryButton}" Padding="8,5" Margin="0,0,5,0" Click="OnCopyClick" ToolTip="Copy console output to clipboard">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8C8;" FontSize="11" Margin="0,0,4,0" VerticalAlignment="Center" />
+                            <TextBlock x:Name="CopyText" Text="Copy" FontSize="11" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClearBtn" Style="{StaticResource SecondaryButton}" Padding="7,5" Click="OnClearClick" ToolTip="Clear terminal view (does not delete remote log)">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE74D;" FontSize="11.5" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Row 2: OLED Terminal Output Surface -->
+        <Border Grid.Row="2"
+                Margin="12,0,12,0"
+                Background="#FF090D16"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="12"
+                ClipToBounds="True">
+            <Grid>
+                <RichTextBox x:Name="ConsoleBox"
+                             IsReadOnly="True"
+                             IsDocumentEnabled="False"
+                             Background="Transparent"
+                             Foreground="#FFE2E8F0"
+                             BorderThickness="0"
+                             Padding="12,10,12,10"
+                             FontFamily="Cascadia Mono, Consolas, Courier New"
+                             FontSize="12"
+                             SelectionBrush="#5538BDF8"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Auto"
+                             ScrollViewer.ScrollChanged="OnConsoleScrollChanged">
+                    <FlowDocument x:Name="ConsoleDoc" PagePadding="0" LineHeight="18" />
+                </RichTextBox>
+
+                <!-- Floating "Jump to Live" Pill when scrolled up -->
+                <Button x:Name="JumpLiveBtn"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Bottom"
+                        Margin="0,0,22,14"
+                        Style="{StaticResource PrimaryGradientButton}"
+                        Padding="11,6"
+                        FontSize="11"
+                        Click="OnJumpToLiveClick">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE74B;" FontSize="10.5" Margin="0,0,5,0" VerticalAlignment="Center" />
+                        <TextBlock Text="Jump to Live" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <!-- Loading / Connecting Overlay -->
+                <Border x:Name="ConnectingOverlay"
+                        Visibility="Visible"
+                        Background="#D8090D16">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                   Text="&#xE756;"
+                                   FontSize="26"
+                                   Foreground="#FF38BDF8"
+                                   HorizontalAlignment="Center"
+                                   Margin="0,0,0,10" />
+                        <TextBlock x:Name="ConnectingTitleText"
+                                   Text="Probing remote console over SSH…"
+                                   FontSize="13.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="#FFF8FAFC"
+                                   HorizontalAlignment="Center" />
+                        <TextBlock x:Name="ConnectingSubText"
+                                   Text="Checking captured logs, redirected stdout/stderr handles, and active console buffers."
+                                   FontSize="11.5"
+                                   Foreground="#FF94A3B8"
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   Margin="0,6,0,0" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Unavailable / Helpful Guidance Card -->
+                <Border x:Name="UnavailableOverlay"
+                        Visibility="Collapsed"
+                        Background="#EB090D16"
+                        Padding="24">
+                    <Border Background="#FF111827"
+                            BorderBrush="#2EFFFFFF"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="20,18"
+                            MaxWidth="470"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Border Width="30" Height="30" CornerRadius="8" Background="#24F59E0B" Margin="0,0,10,0">
+                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7BA;" FontSize="14" Foreground="#FFFBBF24" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <TextBlock x:Name="UnavailableTitleText"
+                                           Text="No live console or log file detected"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="#FFF8FAFC"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock x:Name="UnavailableBodyText"
+                                       Text="This app is running externally without a console window or redirected log file."
+                                       FontSize="12"
+                                       Foreground="#FFCBD5E1"
+                                       TextWrapping="Wrap"
+                                       LineHeight="18" />
+                            <TextBlock x:Name="UnavailableHintText"
+                                       Text="When launched through PC Control Desktop, all stdout &amp; stderr output is automatically captured unbuffered for live streaming."
+                                       FontSize="11"
+                                       Foreground="#FF94A3B8"
+                                       TextWrapping="Wrap"
+                                       Margin="0,8,0,0" />
+                            <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                <Button x:Name="RestartViaPcControlBtn"
+                                        Visibility="Collapsed"
+                                        Style="{StaticResource PrimaryGradientButton}"
+                                        Padding="13,7"
+                                        FontSize="12"
+                                        Margin="0,0,8,0"
+                                        Click="OnRestartViaPcControlClick"
+                                        Content="Restart via PC Control to Stream Live" />
+                                <Button Style="{StaticResource SecondaryButton}"
+                                        Padding="11,7"
+                                        FontSize="12"
+                                        Click="OnReconnectClick"
+                                        Content="Retry Probe" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- Row 3: Reassurance & Live Telemetry Footer -->
+        <Grid Grid.Row="3" Margin="14,7,14,9">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <TextBlock x:Name="FooterStatusText"
+                       Grid.Column="0"
+                       Text="Preparing stream…"
+                       FontFamily="Cascadia Mono, Consolas"
+                       FontSize="10.5"
+                       Foreground="{DynamicResource TextSecondaryBrush}"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center"
+                       Margin="0,0,12,0" />
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock x:Name="LineCountText"
+                           Text="0 lines"
+                           FontFamily="Cascadia Mono, Consolas"
+                           FontSize="10.5"
+                           Foreground="{DynamicResource TextMutedBrush}"
+                           VerticalAlignment="Center"
+                           Margin="0,0,10,0" />
+                <Border Background="{DynamicResource OnlineBgBrush}"
+                        BorderBrush="{DynamicResource OnlineBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="7"
+                        Padding="7,2">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72E;" FontSize="9.5" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,4,0" VerticalAlignment="Center" />
+                        <TextBlock Text="Closing window will not stop the remote app"
+                                   FontSize="10"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource OnlineAccentBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

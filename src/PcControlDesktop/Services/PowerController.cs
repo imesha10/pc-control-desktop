@@ -308,6 +308,54 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         return ($"powershell -NoProfile -NonInteractive -EncodedCommand {loaderB64}", payloadUtf8B64);
     }
 
+    internal static (ProcessStartInfo? Psi, string? StdInLine, string Error) CreateStreamingPowerShellStartInfo(
+        PcProfile profile,
+        string psScript)
+    {
+        string target = profile.EffectiveSshTarget;
+        if (string.IsNullOrWhiteSpace(target))
+            return (null, null, "Configure an SSH host alias or IP + username in Settings first.");
+
+        var (remoteCommand, stdInLine) = BuildRemotePowerShellInvocation(psScript);
+        string sshExe = ResolveSshExecutable();
+        var psi = new ProcessStartInfo
+        {
+            FileName = sshExe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = stdInLine is not null,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add("-T");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RemoteCommand=none");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RequestTTY=no");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("BatchMode=yes");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ConnectTimeout=8");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("StrictHostKeyChecking=accept-new");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ServerAliveInterval=15");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ServerAliveCountMax=3");
+
+        if (string.IsNullOrWhiteSpace(profile.SshHost) && profile.SshPort is > 0 and not 22)
+        {
+            psi.ArgumentList.Add("-p");
+            psi.ArgumentList.Add(profile.SshPort.ToString());
+        }
+
+        psi.ArgumentList.Add(target);
+        psi.ArgumentList.Add(remoteCommand);
+        return (psi, stdInLine, string.Empty);
+    }
+
     internal static Task<(bool Success, string StdOut, string Error)> RunRemotePowerShellAsync(
         PcProfile profile,
         string psScript,

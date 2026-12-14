@@ -76,7 +76,7 @@
         <li><strong>Pinned Quick Glance on Home:</strong> Pin favorite Windows services (e.g. <strong>Sunshine</strong>) and background servers (e.g. <strong>InferZero LLM</strong>) directly to the Power tab for one-click Start/Stop toggles.</li>
         <li><strong>Windows Services Browser:</strong> One-click <strong>Enable &amp; Start</strong>, <strong>Stop &amp; Disable</strong>, and <strong>Restart</strong>, plus a searchable <strong>Browse PC Services</strong> picker for every service on the remote PC.</li>
         <li><strong>Remote File Explorer &amp; Smart Script Auto-Detect:</strong> Click <strong>Browse Script</strong> to navigate drives &amp; folders on your remote PC over SSH and pick any <code>.ps1</code>, <code>.bat</code>, <code>.cmd</code>, <code>.py</code>, <code>.js</code>, <code>.exe</code>, or <code>.lnk</code> file — PC Control Desktop automatically resolves shortcuts, detects <code>.venv</code>/<code>pwsh</code>, discovers sibling multi-script globs (<code>start-*.ps1</code>), extracts the real child process &amp; port, and fills <code>/health</code>/<code>/props</code> URLs.</li>
-        <li><strong>Detect Running Apps &amp; One-Click Bridge Link:</strong> Click <strong>Detect Running</strong> to turn any live user server into a managed launcher, and click <strong><code>:PORT</code></strong> on any script card to jump to or create its SSH Bridge forward.</li>
+        <li><strong>Detect Running Apps, Live Popup Terminal &amp; Bridge Link:</strong> Click <strong>Detect Running</strong> to capture any live user server, click <strong><code>&gt;_</code></strong> on any App, Running Process, or Windows Service to open a non-modal <strong>Live Popup Console</strong> (streams PC Control logs unbuffered, inspects redirected stdout/stderr handles, attaches directly to external <code>conhost</code> &amp; Windows Terminal buffers, or auto-tails app logs — closing the terminal never stops the remote app), and click <strong><code>:PORT</code></strong> to bridge its port.</li>
       </ul>
     </td>
   </tr>
@@ -219,14 +219,14 @@ pc-control-desktop/
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (21 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (26 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
-    ├── Dialogs/                           # RemoteFileBrowserDialog, ScriptEditorDialog, PortForwardDialog & JsonImportDialog
+    ├── Dialogs/                           # ScriptConsoleWindow, RemoteFileBrowserDialog, ScriptEditorDialog, PortForwardDialog & JsonImportDialog
     ├── Interop/                           # DWM Mica/OLED backdrop, Kernel Job Object, TCP PID verifier
     ├── Models/                            # Unified profile, display, services, script launchers & bridge models
     ├── Services/                          # PowerController, RemoteDisplayController, RemoteServicesController,
-    │                                      # SshTunnelService, EndpointMonitorService, ConfigService,
+    │                                      # RemoteConsoleStreamService, SshTunnelService, EndpointMonitorService, ConfigService,
     │                                      # SshConfigService, StartupService, TrayIconRenderer & TrayIconManager
     ├── App.xaml / .cs                     # Single-instance mutex, CLI flags & live OS theme sync
     ├── ThemeManager.cs                    # Auto, Dark Mica, Midnight OLED & Light Mica palettes

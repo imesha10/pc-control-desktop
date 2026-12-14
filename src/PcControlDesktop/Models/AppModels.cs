@@ -465,3 +465,43 @@ public enum LogLevel
 }
 
 public sealed record LogEntry(DateTime Timestamp, LogLevel Level, string Category, string Message);
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ConsoleSourceKind
+{
+    Unavailable,
+    CapturedLog,
+    RedirectedLog,
+    LiveConsole,
+    AppLogFile,
+    ServiceEventLog
+}
+
+public sealed record ConsoleTargetRequest(
+    string Key,
+    string DisplayName,
+    ManagedScriptService? ScriptService = null,
+    string? WindowsServiceName = null,
+    int? TargetPid = null,
+    string ProcessName = "",
+    string ProcessCommandMatch = "",
+    string WorkingDirectory = "");
+
+public sealed class RemoteConsoleSource
+{
+    public string SourceKind { get; set; } = "Unavailable";
+    public bool IsRunning { get; set; }
+    public int TargetPid { get; set; }
+    public int TargetSessionId { get; set; }
+    public int CurrentSessionId { get; set; }
+    public bool InteractiveSessionActive { get; set; }
+    public string LogFilePath { get; set; } = string.Empty;
+    public string FallbackLogPath { get; set; } = string.Empty;
+    public string ServiceName { get; set; } = string.Empty;
+    public string Detail { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public ConsoleSourceKind Kind => Enum.TryParse<ConsoleSourceKind>(SourceKind, ignoreCase: true, out var parsed)
+        ? parsed
+        : ConsoleSourceKind.Unavailable;
+}

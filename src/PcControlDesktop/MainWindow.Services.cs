@@ -158,7 +158,11 @@ public partial class MainWindow
                 pillText: pillText,
                 isRunning: running,
                 enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured,
-                onToggle: () => _ = ToggleWindowsServiceAsync(svc, enable: !running)));
+                onToggle: () => _ = ToggleWindowsServiceAsync(svc, enable: !running),
+                onOpenConsole: () => OpenConsolePopup(new ConsoleTargetRequest(
+                    Key: $"svc:{svc.ServiceName}",
+                    DisplayName: svc.EffectiveLabel,
+                    WindowsServiceName: svc.ServiceName))));
 
             idx++;
             if (idx < total) PinnedServicesListPanel.Children.Add(CreateRowDivider());
@@ -194,7 +198,14 @@ public partial class MainWindow
                 pillText: pillText,
                 isRunning: running,
                 enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured,
-                onToggle: () => _ = (running ? StopScriptAsync(sc) : StartScriptAsync(sc))));
+                onToggle: () => _ = (running ? StopScriptAsync(sc) : StartScriptAsync(sc)),
+                onOpenConsole: () => OpenConsolePopup(new ConsoleTargetRequest(
+                    Key: $"script:{sc.Id}",
+                    DisplayName: sc.DisplayName,
+                    ScriptService: sc,
+                    ProcessName: sc.ProcessName,
+                    ProcessCommandMatch: sc.ProcessCommandMatch,
+                    WorkingDirectory: sc.WorkingDirectory))));
 
             idx++;
             if (idx < total) PinnedServicesListPanel.Children.Add(CreateRowDivider());
@@ -210,11 +221,13 @@ public partial class MainWindow
         string pillText,
         bool isRunning,
         bool enabled,
-        Action onToggle)
+        Action onToggle,
+        Action onOpenConsole)
     {
         var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var iconBox = new Border
@@ -263,6 +276,26 @@ public partial class MainWindow
         Grid.SetColumn(textStack, 1);
         row.Children.Add(textStack);
 
+        var consoleBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = enabled,
+            ToolTip = "Open live console popup (closing does not stop the app)",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE756",
+                FontSize = 11.5,
+                Foreground = isRunning ? GetBrush("ChipTextBrush") : GetBrush("TextSecondaryBrush")
+            }
+        };
+        consoleBtn.Click += (_, _) => onOpenConsole();
+        Grid.SetColumn(consoleBtn, 2);
+        row.Children.Add(consoleBtn);
+
         var actionBtn = new Button
         {
             Style = (Style)Application.Current.Resources["SecondaryButton"],
@@ -275,7 +308,7 @@ public partial class MainWindow
             Content = isRunning ? "Stop" : "Start"
         };
         actionBtn.Click += (_, _) => onToggle();
-        Grid.SetColumn(actionBtn, 2);
+        Grid.SetColumn(actionBtn, 3);
         row.Children.Add(actionBtn);
 
         return row;
@@ -330,6 +363,7 @@ public partial class MainWindow
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var iconTile = new Border
         {
@@ -378,6 +412,28 @@ public partial class MainWindow
         Grid.SetColumn(info, 1);
         top.Children.Add(info);
 
+        var svcConsoleBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources["SubtleButton"],
+            Padding = new Thickness(6, 5, 6, 5),
+            IsEnabled = sshReady,
+            ToolTip = "Open live service log popup (closing does not stop the service)",
+            Content = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE756",
+                FontSize = 12,
+                Foreground = isRunning ? GetBrush("ChipTextBrush") : GetBrush("TextSecondaryBrush")
+            }
+        };
+        var capturedSvc = entry;
+        svcConsoleBtn.Click += (_, _) => OpenConsolePopup(new ConsoleTargetRequest(
+            Key: $"svc:{capturedSvc.ServiceName}",
+            DisplayName: capturedSvc.EffectiveLabel,
+            WindowsServiceName: capturedSvc.ServiceName));
+        Grid.SetColumn(svcConsoleBtn, 2);
+        top.Children.Add(svcConsoleBtn);
+
         var pinBtn = new Button
         {
             Style = (Style)Application.Current.Resources["SubtleButton"],
@@ -398,7 +454,7 @@ public partial class MainWindow
             RenderPinnedServicesOnHome();
             RenderWindowsServiceCards();
         };
-        Grid.SetColumn(pinBtn, 2);
+        Grid.SetColumn(pinBtn, 3);
         top.Children.Add(pinBtn);
 
         var removeBtn = new Button
@@ -421,7 +477,7 @@ public partial class MainWindow
             RenderPinnedServicesOnHome();
             RenderWindowsServiceCards();
         };
-        Grid.SetColumn(removeBtn, 3);
+        Grid.SetColumn(removeBtn, 4);
         top.Children.Add(removeBtn);
 
         root.Children.Add(top);
@@ -840,6 +896,32 @@ public partial class MainWindow
             Grid.SetColumn(stack, 0);
             g.Children.Add(stack);
 
+            var rowActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var captured = app;
+
+            var consoleBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["SecondaryButton"],
+                Padding = new Thickness(7, 4, 7, 4),
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = "Open live console popup for this running process (closing does not stop it)",
+                Content = new TextBlock
+                {
+                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    Text = "\uE756",
+                    FontSize = 11.5,
+                    Foreground = GetBrush("ChipTextBrush")
+                }
+            };
+            consoleBtn.Click += (_, _) => OpenConsolePopup(new ConsoleTargetRequest(
+                Key: $"pid:{captured.Pid}",
+                DisplayName: captured.DisplayName,
+                TargetPid: captured.Pid,
+                ProcessName: captured.ProcessName,
+                ProcessCommandMatch: captured.ProcessCommandMatch,
+                WorkingDirectory: captured.WorkingDirectory));
+            rowActions.Children.Add(consoleBtn);
+
             var addBtn = new Button
             {
                 Style = (Style)Application.Current.Resources["SecondaryButton"],
@@ -847,7 +929,6 @@ public partial class MainWindow
                 Content = "+ Add",
                 VerticalAlignment = VerticalAlignment.Center
             };
-            var captured = app;
             addBtn.Click += (_, _) =>
             {
                 var template = new ManagedScriptService
@@ -864,8 +945,10 @@ public partial class MainWindow
                 };
                 OpenScriptEditor(template, isEdit: false, openFileBrowserOnLoad: false);
             };
-            Grid.SetColumn(addBtn, 1);
-            g.Children.Add(addBtn);
+            rowActions.Children.Add(addBtn);
+
+            Grid.SetColumn(rowActions, 1);
+            g.Children.Add(rowActions);
 
             rowBox.Child = g;
             RunningAppsResultsPanel.Children.Add(rowBox);
@@ -940,6 +1023,7 @@ public partial class MainWindow
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var iconTile = new Border
         {
@@ -993,17 +1077,23 @@ public partial class MainWindow
             Style = (Style)Application.Current.Resources["SubtleButton"],
             Padding = new Thickness(6, 5, 6, 5),
             IsEnabled = sshReady,
-            ToolTip = "View captured launcher stdout / stderr log",
+            ToolTip = "Open live console popup (works for PC Control & external apps; closing does not stop the app)",
             Content = new TextBlock
             {
                 FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
-                Text = "\uE7C3",
+                Text = "\uE756",
                 FontSize = 12,
-                Foreground = GetBrush("TextSecondaryBrush")
+                Foreground = running ? GetBrush("ChipTextBrush") : GetBrush("TextSecondaryBrush")
             }
         };
         var capturedForLog = sc;
-        logBtn.Click += async (_, _) => await ShowScriptLogViewerAsync(capturedForLog);
+        logBtn.Click += (_, _) => OpenConsolePopup(new ConsoleTargetRequest(
+            Key: $"script:{capturedForLog.Id}",
+            DisplayName: capturedForLog.DisplayName,
+            ScriptService: capturedForLog,
+            ProcessName: capturedForLog.ProcessName,
+            ProcessCommandMatch: capturedForLog.ProcessCommandMatch,
+            WorkingDirectory: capturedForLog.WorkingDirectory));
         Grid.SetColumn(logBtn, 2);
         top.Children.Add(logBtn);
 
@@ -1321,76 +1411,74 @@ public partial class MainWindow
         return card;
     }
 
-    private async Task ShowScriptLogViewerAsync(ManagedScriptService sc)
+    private void OpenConsolePopup(ConsoleTargetRequest target)
     {
-        if (!_config.Profile.IsSshConfigured || _demoMode) return;
-
-        var res = await _servicesController.GetScriptLogTailAsync(_config.Profile, sc, 80, _windowCts.Token);
-        if (!res.Success)
+        if (!_config.Profile.IsSshConfigured || _demoMode)
         {
-            ShowBanner(BannerKind.Error, $"Could not read log for {sc.DisplayName}", res.Message);
+            if (!_demoMode)
+                ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings first.");
             return;
         }
 
-        var win = new Window
+        if (_openConsoleWindows.TryGetValue(target.Key, out var existing))
         {
-            Title = $"{sc.DisplayName} — Launcher Output Log",
-            Owner = this,
-            Width = 640,
-            Height = 440,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = GetBrush("MenuBackgroundBrush"),
-            Foreground = GetBrush("TextPrimaryBrush"),
-            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI")
-        };
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            existing.Focus();
+            return;
+        }
 
-        var root = new Grid { Margin = new Thickness(14) };
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var win = new ScriptConsoleWindow(
+            _config.Profile,
+            target,
+            _consoleStreamService,
+            RestartScriptForConsoleAsync);
 
-        var logBox = new TextBox
+        // Cascade cleanly beside/offset from MainWindow without binding Owner,
+        // so hiding MainWindow to tray keeps open popup terminals visible!
+        int offset = (_openConsoleWindows.Count % 5) * 28;
+        win.WindowStartupLocation = WindowStartupLocation.Manual;
+        win.Left = Math.Max(40, Left + 48 + offset);
+        win.Top = Math.Max(40, Top + 42 + offset);
+
+        _openConsoleWindows[target.Key] = win;
+        win.Closed += (_, _) => _openConsoleWindows.Remove(target.Key);
+        win.Show();
+    }
+
+    private async Task<bool> RestartScriptForConsoleAsync(ManagedScriptService sc, bool wasRunning)
+    {
+        if (_isServicesBusy) return false;
+        _isServicesBusy = true;
+        RenderPinnedServicesOnHome();
+        RenderScriptServiceCards();
+
+        try
         {
-            Text = res.Message,
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-            FontSize = 11,
-            Background = GetBrush("LogBgBrush"),
-            Foreground = GetBrush("TextPrimaryBrush"),
-            BorderBrush = GetBrush("DividerBrush"),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10),
-            TextWrapping = TextWrapping.NoWrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
-        };
-        Grid.SetRow(logBox, 0);
-        root.Children.Add(logBox);
+            if (wasRunning)
+            {
+                await _servicesController.StopScriptServiceAsync(_config.Profile, sc, _windowCts.Token);
+                await Task.Delay(800, _windowCts.Token);
+            }
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
-        var refreshBtn = new Button { Content = "Refresh", Style = (Style)Application.Current.Resources["SecondaryButton"], Margin = new Thickness(0, 0, 8, 0) };
-        refreshBtn.Click += async (_, _) =>
+            CommandResult res = await _servicesController.StartScriptServiceAsync(
+                _config.Profile, sc, sc.SelectedScript, _windowCts.Token);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error,
+                res.Success ? (wasRunning ? $"Restarted {sc.DisplayName} via PC Control." : $"Started {sc.DisplayName}.") : res.Message);
+            if (res.Success) await Task.Delay(1200, _windowCts.Token);
+            return res.Success;
+        }
+        catch (OperationCanceledException)
         {
-            refreshBtn.IsEnabled = false;
-            var fresh = await _servicesController.GetScriptLogTailAsync(_config.Profile, sc, 80, _windowCts.Token);
-            logBox.Text = fresh.Success ? fresh.Message : $"Error: {fresh.Message}";
-            logBox.ScrollToEnd();
-            refreshBtn.IsEnabled = true;
-        };
-        var copyBtn = new Button { Content = "Copy", Style = (Style)Application.Current.Resources["SecondaryButton"], Margin = new Thickness(0, 0, 8, 0) };
-        copyBtn.Click += (_, _) => CopyToClipboard(logBox.Text, copyBtn);
-        var closeBtn = new Button { Content = "Close", Style = (Style)Application.Current.Resources["PrimaryGradientButton"], Padding = new Thickness(14, 6, 14, 6) };
-        closeBtn.Click += (_, _) => win.Close();
-
-        footer.Children.Add(refreshBtn);
-        footer.Children.Add(copyBtn);
-        footer.Children.Add(closeBtn);
-        Grid.SetRow(footer, 1);
-        root.Children.Add(footer);
-
-        win.Content = root;
-        win.Loaded += (_, _) => logBox.ScrollToEnd();
-        win.ShowDialog();
+            return false;
+        }
+        finally
+        {
+            _isServicesBusy = false;
+            await RefreshAllServicesAsync(quiet: true);
+        }
     }
 
     private async Task OpenOrAddScriptBridgePortAsync(ManagedScriptService sc, int remotePort, bool useHttps)

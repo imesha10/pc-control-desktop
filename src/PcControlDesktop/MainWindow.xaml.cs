@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private readonly ConfigService _configService = new();
     private readonly PowerController _powerController = new();
     private readonly RemoteServicesController _servicesController = new();
+    private readonly RemoteConsoleStreamService _consoleStreamService = new();
     private readonly RemoteDisplayController _displayController = new();
     private readonly SshTunnelService _tunnel = new();
     private readonly TrayIconManager _tray;
@@ -68,6 +69,7 @@ public partial class MainWindow : Window
     private List<DiscoveredRemotePort> _scannedRemotePorts = [];
     private bool _isScanningPorts;
     private readonly HashSet<string> _collapsedForwardGroups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dialogs.ScriptConsoleWindow> _openConsoleWindows = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, TunnelRuntimeState>? _demoTunnelStates;
     private RemoteDisplaySnapshot? _displaySnapshot;
     private RemoteSshdInfo? _remoteSshdInfo;
@@ -180,6 +182,8 @@ public partial class MainWindow : Window
         RenderRemoteKeysPanel();
         RefreshBridgeUi();
         RenderDisplayUi();
+        foreach (var win in _openConsoleWindows.Values.ToList())
+            win.RefreshWindowTheme();
     }
 
     private void ApplyDwmMica()
@@ -268,6 +272,11 @@ public partial class MainWindow : Window
         _toastTimer.Stop();
         _powerActionCts?.Cancel();
         _windowCts.Cancel();
+        foreach (var win in _openConsoleWindows.Values.ToList())
+        {
+            try { win.Close(); } catch { }
+        }
+        _openConsoleWindows.Clear();
         await _tunnel.DisconnectAllAsync("App shutting down.");
         _tunnel.Dispose();
         _tray.Dispose();
