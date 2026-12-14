@@ -509,17 +509,42 @@ if ($procs.Count -eq 0) {{
         Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
     }}
     $global:LASTEXITCODE = 0
-    Start-Sleep -Milliseconds 400
-    $survivors = @($targetPids | Where-Object {{ Get-Process -Id $_ -ErrorAction SilentlyContinue }})
+
+    # Wait up to 8 seconds for heavy GPU/VRAM or venv-child teardown (e.g. PyTorch XPU/CUDA, LLMs)
+    # checking HasExited so a terminating process does not trigger a false error toast.
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    $retried = $false
+    $survivors = @()
+    while ($true) {{
+        $survivors = @($targetPids | Where-Object {{
+            $gp = Get-Process -Id $_ -ErrorAction SilentlyContinue
+            if (-not $gp) {{ $false }}
+            else {{
+                try {{ -not $gp.HasExited }} catch {{ $true }}
+            }}
+        }})
+        if ($survivors.Count -eq 0) {{ break }}
+        if ([DateTime]::UtcNow -ge $deadline) {{ break }}
+        if (-not $retried -and ([DateTime]::UtcNow -ge $deadline.AddSeconds(-5))) {{
+            $retried = $true
+            foreach ($sPid in $survivors) {{
+                try {{ & taskkill.exe /T /F /PID $sPid 2>&1 | Out-Null }} catch {{}}
+                Stop-Process -Id $sPid -Force -ErrorAction SilentlyContinue
+            }}
+            $global:LASTEXITCODE = 0
+        }}
+        Start-Sleep -Milliseconds 250
+    }}
+
     if ($survivors.Count -gt 0) {{
-        throw ""Could not stop {labelEsc} (PID $($survivors -join ', ') is protected or access denied).""
+        throw ""Could not stop {labelEsc} (PID $($survivors -join ', ') did not exit within 8s).""
     }}
     Write-Output ""Stopped $($targetPids.Count) process(es) for {labelEsc}.""
 }}
 ";
         }
 
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 18, $"Stopped {service.DisplayName}.", ct);
+        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 26, $"Stopped {service.DisplayName}.", ct);
     }
 
     public async Task<CommandResult> GetScriptLogTailAsync(

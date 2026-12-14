@@ -734,7 +734,7 @@ while ($true) {{
 
                 if ($len -gt $offset) {{
                     $fs.Seek($offset, [System.IO.SeekOrigin]::Begin) | Out-Null
-                    $toRead = [int][Math]::Min(65536, $len - $offset)
+                    $toRead = [int][Math]::Min(16384, $len - $offset)
                     $buf = New-Object byte[] $toRead
                     $read = $fs.Read($buf, 0, $toRead)
                     if ($read -gt 0) {{
