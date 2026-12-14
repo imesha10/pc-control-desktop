@@ -1325,9 +1325,10 @@ public partial class MainWindow : Window
         _displaySnapshot = new RemoteDisplaySnapshot
         {
             GpuName = "Intel(R) Arc(TM) A770 Graphics",
+            GpuPowerState = "D3",
             TotalVramMb = 16258,
-            UsedDedicatedVramMb = 14.5,
-            UsedSharedVramMb = 18.2,
+            UsedDedicatedVramMb = 0.0,
+            UsedSharedVramMb = 0.0,
             VddDetected = true,
             VddFriendlyName = "Virtual Display Driver",
             VddInstanceId = @"ROOT\DISPLAY\0000",
@@ -1336,15 +1337,10 @@ public partial class MainWindow : Window
             ExplorerRunning = false,
             SunshineInstalled = true,
             SunshineRunning = false,
-            SunshineOutputName = @"\\.\DISPLAY7",
+            SunshineOutputName = @"\\.\DISPLAY8",
             InteractiveSessionActive = true,
             ActiveDisplays = [],
-            TopVramProcesses =
-            [
-                new RemoteGpuVramProcess { Pid = 3796, Name = "dwm", DedicatedMb = 8.0 },
-                new RemoteGpuVramProcess { Pid = 4, Name = "System", DedicatedMb = 4.0 },
-                new RemoteGpuVramProcess { Pid = 1180, Name = "csrss", DedicatedMb = 0.5 }
-            ]
+            TopVramProcesses = []
         };
 
         ApplyProfileToUi();

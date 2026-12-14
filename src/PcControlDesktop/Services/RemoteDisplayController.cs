@@ -387,43 +387,61 @@ function Sync-SunshineOutputName([string]$gdiName) {{
     return $changed
 }}
 
-function Build-DisplaySnapshotObject([object[]]$activeDisplaysOverride = $null) {{
-    $gpu = Get-PrimaryGpuInfo
-    $usedDed = 0.0
-    $usedShr = 0.0
+function Get-PrimaryGpuPowerState([object[]]$displayDevices = $null) {{
     try {{
-        $adpSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction Stop).CounterSamples
-        foreach ($s in $adpSamples) {{
-            if ($s.CookedValue -le 0) {{ continue }}
-            $mb = [double]$s.CookedValue / 1MB
-            if ($s.Path -like '*\dedicated usage') {{ $usedDed += $mb }}
-            elseif ($s.Path -like '*\shared usage') {{ $usedShr += $mb }}
+        $devs = if ($null -ne $displayDevices) {{ $displayDevices }} else {{ @(Get-PnpDevice -Class Display -Status OK -ErrorAction SilentlyContinue) }}
+        $pciGpu = $devs | Where-Object {{ $_.Status -eq 'OK' -and $_.InstanceId -like 'PCI\VEN_*' }} | Select-Object -First 1
+        if (-not $pciGpu) {{ return '' }}
+        $prop = Get-PnpDeviceProperty -InstanceId $pciGpu.InstanceId -KeyName 'DEVPKEY_Device_PowerData' -ErrorAction SilentlyContinue
+        if ($prop -and $prop.Data -and $prop.Data.Length -ge 8) {{
+            $st = [int][BitConverter]::ToUInt32($prop.Data, 4)
+            switch ($st) {{
+                1 {{ return 'D0' }}
+                2 {{ return 'D1' }}
+                3 {{ return 'D2' }}
+                4 {{ return 'D3' }}
+            }}
         }}
     }} catch {{}}
+    return ''
+}}
 
+function Build-DisplaySnapshotObject([object[]]$activeDisplaysOverride = $null) {{
+    $gpu = Get-PrimaryGpuInfo
+    $allDispDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
+    $gpuPower = Get-PrimaryGpuPowerState $allDispDevs
+    $usedDed = 0.0
+    $usedShr = 0.0
     $topProcs = @()
     try {{
-        $samples = (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples | Where-Object {{ $_.CookedValue -gt 0 }}
+        $allSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
         $byPid = @{{}}
-        foreach ($s in $samples) {{
-            if ($s.InstanceName -match 'pid_(\d+)_') {{
+        foreach ($s in $allSamples) {{
+            if ($s.CookedValue -le 0) {{ continue }}
+            if ($s.Path -like '*\gpu adapter memory(*)\dedicated usage') {{
+                $usedDed += ([double]$s.CookedValue / 1MB)
+            }} elseif ($s.Path -like '*\gpu adapter memory(*)\shared usage') {{
+                $usedShr += ([double]$s.CookedValue / 1MB)
+            }} elseif ($s.Path -like '*\gpu process memory(*)\dedicated usage' -and $s.InstanceName -match 'pid_(\d+)_') {{
                 $p = [int]$Matches[1]
                 if (-not $byPid.ContainsKey($p)) {{ $byPid[$p] = 0L }}
                 $byPid[$p] += [long]$s.CookedValue
             }}
         }}
-        $procMap = @{{}}
-        Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
-        $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
-            $mb = [Math]::Round($_.Value / 1MB, 1)
-            if ($mb -ge 0.1) {{
-                [PSCustomObject]@{{
-                    pid         = [int]$_.Key
-                    name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
-                    dedicatedMb = $mb
+        if ($byPid.Count -gt 0) {{
+            $procMap = @{{}}
+            Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
+            $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
+                $mb = [Math]::Round($_.Value / 1MB, 1)
+                if ($mb -ge 0.1) {{
+                    [PSCustomObject]@{{
+                        pid         = [int]$_.Key
+                        name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
+                        dedicatedMb = $mb
+                    }}
                 }}
-            }}
-        }})
+            }})
+        }}
     }} catch {{}}
 
     $vdd = Find-VddDevice
@@ -434,22 +452,25 @@ function Build-DisplaySnapshotObject([object[]]$activeDisplaysOverride = $null) 
         $_.Status -eq 'OK' -and $_.InstanceId -notmatch 'MTT1337|VDD|IDD|PARSEC|SUDO' -and $_.FriendlyName -notmatch 'VDD|Virtual'
     }} | Select-Object -First 1
 
+    $sunSvc = Get-Service -Name 'SunshineService' -ErrorAction SilentlyContinue
+    $sunInstalled = ($null -ne $sunSvc)
+    $sunRunning = ($sunInstalled -and $sunSvc.Status -eq 'Running')
+    $explorerRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Count -gt 0
     $interactive = Test-InteractiveConsoleSession
+
+    # Never spawn a Session 1 display query if the GPU is in D3 sleep or clearly headless (avoids waking D3 -> D0!)
+    $skipSessionProbe = ($gpuPower -eq 'D3') -or (-not $vddEnabled -and $null -eq $physMon -and -not $explorerRunning)
     $activeDisplays = if ($null -ne $activeDisplaysOverride) {{
         @($activeDisplaysOverride)
-    }} elseif ($interactive) {{
+    }} elseif ($interactive -and -not $skipSessionProbe) {{
         @(Invoke-Session1DisplayAction 'query' $true)
     }} else {{
         @()
     }}
 
-    $sunSvc = Get-Service -Name 'SunshineService' -ErrorAction SilentlyContinue
-    $sunInstalled = ($null -ne $sunSvc)
-    $sunRunning = ($sunInstalled -and $sunSvc.Status -eq 'Running')
-    $explorerRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Count -gt 0
-
     return [PSCustomObject]@{{
         gpuName                  = $gpu.Name
+        gpuPowerState            = $gpuPower
         totalVramMb              = [Math]::Round($gpu.TotalMb, 0)
         usedDedicatedVramMb      = [Math]::Round($usedDed, 1)
         usedSharedVramMb         = [Math]::Round($usedShr, 1)
@@ -558,10 +579,23 @@ if (-not $vdd) {{
     }} | Select-Object -First 1
 }}
 
+$pciGpu = $allDisp | Where-Object {{ $_.Status -eq 'OK' -and $_.InstanceId -like 'PCI\VEN_*' }} | Select-Object -First 1
+$gpuPower = ''
+if ($pciGpu) {{
+    try {{
+        $prop = Get-PnpDeviceProperty -InstanceId $pciGpu.InstanceId -KeyName 'DEVPKEY_Device_PowerData' -ErrorAction SilentlyContinue
+        if ($prop -and $prop.Data -and $prop.Data.Length -ge 8) {{
+            $st = [int][BitConverter]::ToUInt32($prop.Data, 4)
+            switch ($st) {{ 1 {{ $gpuPower = 'D0' }}; 2 {{ $gpuPower = 'D1' }}; 3 {{ $gpuPower = 'D2' }}; 4 {{ $gpuPower = 'D3' }} }}
+        }}
+    }} catch {{}}
+}}
+
 $sunSvc = Get-Service -Name 'SunshineService' -ErrorAction SilentlyContinue
 $expRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Count -gt 0
 
 [PSCustomObject]@{{
+    gpuPowerState       = $gpuPower
     usedDedicatedVramMb = [Math]::Round($usedDed, 1)
     usedSharedVramMb    = [Math]::Round($usedShr, 1)
     vddDetected         = ($null -ne $vdd)

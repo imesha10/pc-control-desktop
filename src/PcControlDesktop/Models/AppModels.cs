@@ -238,6 +238,7 @@ public sealed class RemoteGpuVramProcess
 public sealed class RemoteDisplaySnapshot
 {
     public string GpuName { get; set; } = string.Empty;
+    public string GpuPowerState { get; set; } = string.Empty; // "D0", "D3", etc.
     public double TotalVramMb { get; set; }
     public double UsedDedicatedVramMb { get; set; }
     public double UsedSharedVramMb { get; set; }

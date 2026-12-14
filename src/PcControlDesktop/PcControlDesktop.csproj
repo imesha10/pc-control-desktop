@@ -15,9 +15,9 @@
     <Product>PC Control Desktop</Product>
     <Company>imesha10</Company>
     <Description>Unified Windows 11 control hub for Wake-on-LAN, SSH power controls, Windows services, local AI server launchers, and loopback SSH port forwarding.</Description>
-    <Version>1.4.0</Version>
-    <AssemblyVersion>1.4.0.0</AssemblyVersion>
-    <FileVersion>1.4.0.0</FileVersion>
+    <Version>1.4.1</Version>
+    <AssemblyVersion>1.4.1.0</AssemblyVersion>
+    <FileVersion>1.4.1.0</FileVersion>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
     <DefaultItemExcludes>$(DefaultItemExcludes);tools\**;tests\**;dist\**;docs\**;installer\**</DefaultItemExcludes>
   </PropertyGroup>

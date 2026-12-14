@@ -364,11 +364,23 @@ public partial class MainWindow
 
         // Hardware Status Chips
         DisplayHardwareChipsPanel.Children.Clear();
+        bool firstChip = true;
+        if (!string.IsNullOrWhiteSpace(snap.GpuPowerState))
+        {
+            bool isD3 = snap.GpuPowerState.Equals("D3", StringComparison.OrdinalIgnoreCase);
+            DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                isD3 ? GetBrush("OnlineBgBrush") : GetBrush("ChipFillBrush"),
+                isD3 ? GetBrush("OnlineAccentBrush") : GetBrush("ChipTextBrush"),
+                isD3 ? "GPU: D3 Sleep" : $"GPU: {snap.GpuPowerState} Active",
+                marginLeft: 0));
+            firstChip = false;
+        }
+
         string vddLabel = !snap.VddDetected ? "VDD: Not found" : (snap.VddEnabled ? "VDD: Active" : "VDD: Disabled");
         DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
             snap.VddEnabled ? GetBrush("SleepBgBrush") : GetBrush("OfflineBgBrush"),
             snap.VddEnabled ? GetBrush("SleepAccentBrush") : GetBrush("OfflineAccentBrush"),
-            vddLabel, marginLeft: 0));
+            vddLabel, marginLeft: firstChip ? 0 : 6));
 
         DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
             snap.ExplorerRunning ? GetBrush("ChipFillBrush") : GetBrush("OnlineBgBrush"),
@@ -467,12 +479,16 @@ public partial class MainWindow
         DisplayVramProcsPanel.Children.Clear();
         if (snap.TopVramProcesses.Count == 0)
         {
+            bool isD3 = snap.GpuPowerState.Equals("D3", StringComparison.OrdinalIgnoreCase);
             DisplayVramProcsPanel.Children.Add(new TextBlock
             {
-                Text = "0 MB dedicated GPU VRAM in use across processes!",
+                Text = isD3
+                    ? "0 MB VRAM — GPU is in D3 low-power sleep (wakes automatically on demand)"
+                    : "0 MB dedicated GPU VRAM in use across processes!",
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = GetBrush("OnlineAccentBrush")
+                Foreground = GetBrush("OnlineAccentBrush"),
+                TextWrapping = TextWrapping.Wrap
             });
             return;
         }

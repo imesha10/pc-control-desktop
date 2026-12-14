@@ -337,6 +337,7 @@ public sealed class CoreTests
         const string sampleJson = """
         {
           "gpuName": "Intel(R) Arc(TM) A770 Graphics",
+          "gpuPowerState": "D0",
           "totalVramMb": 16258,
           "usedDedicatedVramMb": 295.2,
           "usedSharedVramMb": 64.1,
@@ -363,6 +364,7 @@ public sealed class CoreTests
         var snap = RemoteDisplayController.ParseDisplaySnapshotJson(sampleJson);
         Assert.NotNull(snap);
         Assert.Equal("Intel(R) Arc(TM) A770 Graphics", snap!.GpuName);
+        Assert.Equal("D0", snap.GpuPowerState);
         Assert.Equal(DisplayModePreset.MoonlightVdd, RemoteDisplayController.InferDisplayMode(snap));
         Assert.Equal("explorer", snap.TopVramProcesses[0].Name); // Sorted descending!
         Assert.Equal("15.88 GB", RemoteDisplayController.FormatVram(16258));
