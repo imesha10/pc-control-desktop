@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private readonly RemoteServicesController _servicesController = new();
     private readonly RemoteConsoleStreamService _consoleStreamService = new();
     private readonly RemoteDisplayController _displayController = new();
+    private readonly RemoteKeepAwakeService _keepAwake = new();
     private readonly SshTunnelService _tunnel = new();
     private readonly TrayIconManager _tray;
     private readonly DispatcherTimer _pollTimer;
@@ -72,6 +73,13 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, Dialogs.ScriptConsoleWindow> _openConsoleWindows = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, TunnelRuntimeState>? _demoTunnelStates;
     private RemoteDisplaySnapshot? _displaySnapshot;
+    private RemoteSleepPolicy? _sleepPolicy;
+    private bool _sleepPolicyLoadedOnce;
+    private bool _isSleepPolicyBusy;
+    private bool _manualKeepAwake;
+    private bool _wakeKeepAwake;
+    private bool _bridgeKeepAwakeMuted;
+    private bool _suppressKeepAwakeToggle;
     private RemoteSshdInfo? _remoteSshdInfo;
     private List<SshConfigService.SshHostEntry> _discoveredHosts = [];
 
@@ -105,8 +113,14 @@ public partial class MainWindow : Window
         _tray = new TrayIconManager(_config.Profile.DisplayName, showIcon: !demoMode);
         WireTrayEvents();
 
-        _tunnel.StateChanged += () => Dispatcher.Invoke(RefreshBridgeUi);
+        _tunnel.StateChanged += () => Dispatcher.Invoke(() =>
+        {
+            RefreshBridgeUi();
+            _ = SyncKeepAwakeAsync();
+        });
         _tunnel.LogAdded += entry => Dispatcher.Invoke(() => AppendLog(entry));
+        _keepAwake.StateChanged += () => Dispatcher.Invoke(RenderSleepGuardUi);
+        _keepAwake.LogAdded += entry => Dispatcher.Invoke(() => AppendLog(entry));
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _pollTimer.Tick += async (_, _) =>
@@ -141,6 +155,7 @@ public partial class MainWindow : Window
         UpdateThemeSwatchSelection();
         RefreshBridgeUi();
         RenderDisplayUi();
+        RenderSleepGuardUi();
 
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Info, "App",
             $"PC Control Desktop ready ({_config.Profile.DisplayName})"));
@@ -182,6 +197,7 @@ public partial class MainWindow : Window
         RenderRemoteKeysPanel();
         RefreshBridgeUi();
         RenderDisplayUi();
+        RenderSleepGuardUi();
         foreach (var win in _openConsoleWindows.Values.ToList())
             win.RefreshWindowTheme();
     }
@@ -277,6 +293,8 @@ public partial class MainWindow : Window
             try { win.Close(); } catch { }
         }
         _openConsoleWindows.Clear();
+        await _keepAwake.StopAsync("App shutting down.");
+        _keepAwake.Dispose();
         await _tunnel.DisconnectAllAsync("App shutting down.");
         _tunnel.Dispose();
         _tray.Dispose();
@@ -442,9 +460,20 @@ public partial class MainWindow : Window
                 if (!_config.Profile.IsWakeConfigured)
                     _ = TryAutoFillMacSilentAsync();
 
+                if (!_sleepPolicyLoadedOnce || !quiet)
+                    _ = RefreshSleepPolicyAsync(quiet: true);
+
                 if (alsoRefreshServices && !_isServicesBusy)
                     _ = RefreshAllServicesAsync(quiet: true);
             }
+            else if (probe.State == PcState.Offline)
+            {
+                _wakeKeepAwake = false;
+                _sleepPolicyLoadedOnce = false;
+                if (_keepAwake.IsRequested)
+                    _ = _keepAwake.StopAsync("Remote PC went offline.", releaseRemote: false);
+            }
+            RenderSleepGuardUi();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -503,8 +532,18 @@ public partial class MainWindow : Window
                 if (probe.State == PcState.Online)
                 {
                     UpdateBootTracker(stage: 3, elapsedSec: elapsed, totalSec: timeoutSec);
-                    ShowBanner(BannerKind.Success, $"{_config.Profile.DisplayName} is Online!", $"SSH responded in {elapsed}s ({probe.LatencyMs} ms).");
+                    if (_config.KeepAwake.AutoKeepAwakeOnWake)
+                    {
+                        _wakeKeepAwake = true;
+                        _bridgeKeepAwakeMuted = false;
+                        _ = _keepAwake.StartAsync(_config.Profile, "auto after Wake-on-LAN");
+                    }
+                    string keepNote = _config.KeepAwake.AutoKeepAwakeOnWake
+                        ? $"SSH responded in {elapsed}s ({probe.LatencyMs} ms) · Keep-Awake armed."
+                        : $"SSH responded in {elapsed}s ({probe.LatencyMs} ms).";
+                    ShowBanner(BannerKind.Success, $"{_config.Profile.DisplayName} is Online!", keepNote);
                     AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Power", $"PC awake & SSH ready in {elapsed}s."));
+                    _ = RefreshSleepPolicyAsync(quiet: true);
                     _ = RefreshAllServicesAsync(quiet: true);
                     return;
                 }
@@ -529,6 +568,8 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Sleeping…", showBootTracker: false, async ct =>
         {
+            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before remote Sleep.");
+
             if (_tunnel.AnyRunningOrBusy)
                 await _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Sleep.");
 
@@ -580,6 +621,8 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Shutting down…", showBootTracker: false, async ct =>
         {
+            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before remote Shut Down.");
+
             if (_tunnel.AnyRunningOrBusy)
                 await _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Shut Down.");
 
@@ -631,6 +674,8 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Restarting…", showBootTracker: false, async ct =>
         {
+            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before remote Restart.");
+
             PowerBusyText.Text = $"Sending clean reboot over SSH ({_config.Profile.EffectiveSshTarget})…";
             CommandResult res = await _powerController.RestartAsync(_config.Profile, ct);
             if (!res.Success)
@@ -660,6 +705,7 @@ public partial class MainWindow : Window
                     _lastLatencyMs = probe.LatencyMs;
                     ApplyPowerStateVisuals();
                     ShowBanner(BannerKind.Success, $"{_config.Profile.DisplayName} restarted!", $"Back online in {(int)sw.Elapsed.TotalSeconds}s.");
+                    _ = RefreshSleepPolicyAsync(quiet: true);
                     _ = RefreshAllServicesAsync(quiet: true);
                     return;
                 }
@@ -668,6 +714,244 @@ public partial class MainWindow : Window
 
             ShowBanner(BannerKind.Info, "Restart command sent", "Still waiting for SSH to come back online.");
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Sleep Guard: Live Remote Keep-Awake & Unattended WoL Sleep Timer
+    // -------------------------------------------------------------------------
+
+    private async Task ReleaseKeepAwakeForPowerTransitionAsync(string reason)
+    {
+        _manualKeepAwake = false;
+        _wakeKeepAwake = false;
+        _bridgeKeepAwakeMuted = false;
+        await _keepAwake.StopAsync(reason);
+        RenderSleepGuardUi();
+    }
+
+    private async Task SyncKeepAwakeAsync()
+    {
+        if (_demoMode || _isQuitting) return;
+
+        bool bridgeActive = _tunnel.AnyRunningOrBusy;
+        if (!bridgeActive)
+            _bridgeKeepAwakeMuted = false;
+
+        bool bridgeWants = _config.KeepAwake.AutoKeepAwakeWithBridge && bridgeActive && !_bridgeKeepAwakeMuted;
+        bool shouldHold = _pcState == PcState.Online
+            && _config.Profile.IsSshConfigured
+            && !_isPowerBusy
+            && (_manualKeepAwake || _wakeKeepAwake || bridgeWants);
+
+        if (shouldHold)
+        {
+            string reason = _manualKeepAwake ? "manual toggle"
+                : (bridgeWants ? "active SSH Bridge" : "Wake-on-LAN session");
+            await _keepAwake.StartAsync(_config.Profile, reason);
+        }
+        else if (_keepAwake.IsRequested)
+        {
+            await _keepAwake.StopAsync("Keep-Awake released.");
+        }
+
+        RenderSleepGuardUi();
+    }
+
+    private async void OnKeepAwakeToggleChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressKeepAwakeToggle || _demoMode) return;
+        bool turnOn = KeepAwakeToggle.IsChecked == true;
+
+        if (turnOn)
+        {
+            if (!_config.Profile.IsSshConfigured)
+            {
+                ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings first.");
+                RenderSleepGuardUi();
+                return;
+            }
+            if (_pcState != PcState.Online)
+            {
+                ShowBanner(BannerKind.Info, "Remote PC is offline", "Wake the PC first to hold a live Keep-Awake session.");
+                RenderSleepGuardUi();
+                return;
+            }
+
+            _manualKeepAwake = true;
+            _bridgeKeepAwakeMuted = false;
+            await _keepAwake.StartAsync(_config.Profile, "manual toggle");
+        }
+        else
+        {
+            _manualKeepAwake = false;
+            _wakeKeepAwake = false;
+            if (_tunnel.AnyRunningOrBusy) _bridgeKeepAwakeMuted = true;
+            await _keepAwake.StopAsync("Keep-Awake turned off.");
+        }
+
+        RenderSleepGuardUi();
+    }
+
+    private void OnUnattendTimerMenuClick(object sender, RoutedEventArgs e)
+        => UnattendTimerPopup.IsOpen = !UnattendTimerPopup.IsOpen;
+
+    private async void OnSelectUnattendTimeoutClick(object sender, RoutedEventArgs e)
+    {
+        UnattendTimerPopup.IsOpen = false;
+        if (_demoMode || _isSleepPolicyBusy) return;
+        if (sender is not Button { Tag: string tag } || !int.TryParse(tag, out int seconds)) return;
+        if (!_config.Profile.IsSshConfigured || _pcState != PcState.Online)
+        {
+            ShowBanner(BannerKind.Warning, "Remote PC must be online", "Wake your remote PC to update its Windows unattended sleep timer.");
+            return;
+        }
+
+        _isSleepPolicyBusy = true;
+        RenderSleepGuardUi();
+        try
+        {
+            var res = await _keepAwake.SetUnattendedSleepTimeoutAsync(_config.Profile, seconds, _windowCts.Token);
+            if (res.Success)
+            {
+                if (res.Policy is not null)
+                {
+                    _sleepPolicy = res.Policy;
+                    _sleepPolicyLoadedOnce = true;
+                }
+                ShowBanner(BannerKind.Success, res.Message);
+                AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Power", res.Message));
+            }
+            else
+            {
+                ShowBanner(BannerKind.Error, "Could not update remote sleep timer", res.Message);
+                AppendLog(new LogEntry(DateTime.Now, LogLevel.Error, "Power", res.Message));
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isSleepPolicyBusy = false;
+            RenderSleepGuardUi();
+        }
+    }
+
+    private async Task RefreshSleepPolicyAsync(bool quiet)
+    {
+        if (_demoMode || _isSleepPolicyBusy || !_config.Profile.IsSshConfigured) return;
+        _isSleepPolicyBusy = true;
+        try
+        {
+            var res = await _keepAwake.QuerySleepPolicyAsync(_config.Profile, _windowCts.Token);
+            if (res.Success && res.Policy is not null)
+            {
+                _sleepPolicy = res.Policy;
+                _sleepPolicyLoadedOnce = true;
+            }
+            else if (!quiet)
+            {
+                ShowBanner(BannerKind.Error, "Could not query remote sleep policy", res.Message);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _isSleepPolicyBusy = false;
+            RenderSleepGuardUi();
+        }
+    }
+
+    private void RenderSleepGuardUi()
+    {
+        bool online = _pcState == PcState.Online || _demoMode;
+        bool isActive = _demoMode ? true : _keepAwake.State == KeepAwakeState.Active;
+        bool isConnecting = !_demoMode && _keepAwake.State == KeepAwakeState.Connecting;
+        bool isError = !_demoMode && _keepAwake.State == KeepAwakeState.Error;
+
+        _suppressKeepAwakeToggle = true;
+        KeepAwakeToggle.IsChecked = _demoMode ? true : _keepAwake.IsRequested;
+        KeepAwakeToggle.IsEnabled = !_demoMode && online && !_isPowerBusy && _config.Profile.IsSshConfigured;
+        _suppressKeepAwakeToggle = false;
+
+        if (isActive)
+        {
+            KeepAwakeIconBox.Background = GetBrush("OnlineBgBrush");
+            KeepAwakeIconGlyph.Foreground = GetBrush("OnlineAccentBrush");
+            KeepAwakeStatusPill.Background = GetBrush("OnlineBgBrush");
+            KeepAwakeStatusDot.Fill = GetBrush("OnlineAccentBrush");
+            KeepAwakeStatusText.Foreground = GetBrush("OnlineAccentBrush");
+            string why = _demoMode ? "Auto · Bridge"
+                : (_manualKeepAwake ? "Active" : (_tunnel.AnyRunningOrBusy && _config.KeepAwake.AutoKeepAwakeWithBridge ? "Active · Bridge" : "Active · Wake"));
+            KeepAwakeStatusText.Text = why;
+            KeepAwakeSubText.Text = "Holding remote SYSTEM lease · Display & GPU D3 sleep untouched";
+            SleepGuardCard.BorderBrush = GetBrush("OnlineBorderBrush");
+        }
+        else if (isConnecting)
+        {
+            KeepAwakeIconBox.Background = GetBrush("BootingBgBrush");
+            KeepAwakeIconGlyph.Foreground = GetBrush("BootingAccentBrush");
+            KeepAwakeStatusPill.Background = GetBrush("BootingBgBrush");
+            KeepAwakeStatusDot.Fill = GetBrush("BootingAccentBrush");
+            KeepAwakeStatusText.Foreground = GetBrush("BootingAccentBrush");
+            KeepAwakeStatusText.Text = "Arming…";
+            KeepAwakeSubText.Text = _keepAwake.Detail;
+            SleepGuardCard.BorderBrush = GetBrush("BootingBorderBrush");
+        }
+        else if (isError)
+        {
+            KeepAwakeIconBox.Background = GetBrush("DangerBgBrush");
+            KeepAwakeIconGlyph.Foreground = GetBrush("DangerAccentBrush");
+            KeepAwakeStatusPill.Background = GetBrush("DangerBgBrush");
+            KeepAwakeStatusDot.Fill = GetBrush("DangerAccentBrush");
+            KeepAwakeStatusText.Foreground = GetBrush("DangerAccentBrush");
+            KeepAwakeStatusText.Text = "Error";
+            KeepAwakeSubText.Text = _keepAwake.Detail;
+            SleepGuardCard.BorderBrush = GetBrush("DangerBorderBrush");
+        }
+        else
+        {
+            KeepAwakeIconBox.Background = GetBrush("SubtleSurfaceBrush");
+            KeepAwakeIconGlyph.Foreground = GetBrush("TextSecondaryBrush");
+            if (_sleepPolicy is { IsAggressiveDefault: true } && online)
+            {
+                KeepAwakeStatusPill.Background = GetBrush("BootingBgBrush");
+                KeepAwakeStatusDot.Fill = GetBrush("BootingAccentBrush");
+                KeepAwakeStatusText.Foreground = GetBrush("BootingAccentBrush");
+                KeepAwakeStatusText.Text = "2m WoL Timer!";
+                KeepAwakeSubText.Text = "Windows will auto-sleep 2m after WoL unless Keep-Awake or timer is raised";
+                SleepGuardCard.BorderBrush = GetBrush("BootingBorderBrush");
+            }
+            else
+            {
+                KeepAwakeStatusPill.Background = GetBrush("OfflineBgBrush");
+                KeepAwakeStatusDot.Fill = GetBrush("OfflineAccentBrush");
+                KeepAwakeStatusText.Foreground = GetBrush("OfflineAccentBrush");
+                KeepAwakeStatusText.Text = "Off";
+                KeepAwakeSubText.Text = online
+                    ? "Auto-arms on Wake & Bridge · Never wakes display or GPU D3 sleep"
+                    : "Auto-arms when you Wake PC · Released cleanly on Sleep or Quit";
+                SleepGuardCard.BorderBrush = GetBrush("CardBorderBrush");
+            }
+        }
+
+        UnattendTimerBtn.IsEnabled = !_demoMode && online && !_isSleepPolicyBusy && !_isPowerBusy && _config.Profile.IsSshConfigured;
+        if (_sleepPolicy is not null)
+        {
+            string unattendLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.UnattendedSleepSeconds);
+            string normalLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.NormalSleepSeconds);
+            UnattendTimerBtnText.Text = _isSleepPolicyBusy ? "Saving…" : unattendLabel;
+            UnattendTimerMetaText.Text = $"WoL Safety Net: {unattendLabel}  ·  Normal Sleep: {normalLabel}";
+            UnattendTimerMetaText.Foreground = _sleepPolicy.IsAggressiveDefault
+                ? GetBrush("BootingAccentBrush")
+                : GetBrush("TextSecondaryBrush");
+        }
+        else
+        {
+            UnattendTimerBtnText.Text = _isSleepPolicyBusy ? "…" : "Timer";
+            UnattendTimerMetaText.Text = online
+                ? "WoL Safety Net: Querying powercfg…"
+                : "WoL Safety Net: Available when PC is online";
+            UnattendTimerMetaText.Foreground = GetBrush("TextSecondaryBrush");
+        }
     }
 
     private async Task<bool> WaitForOfflineAsync(int maxSeconds, CancellationToken ct)
@@ -696,6 +980,7 @@ public partial class MainWindow : Window
         BootTrackerCard.Visibility = showBootTracker ? Visibility.Visible : Visibility.Collapsed;
         PowerBusyStrip.Visibility = showBootTracker ? Visibility.Collapsed : Visibility.Visible;
         ApplyPowerStateVisuals();
+        RenderSleepGuardUi();
 
         try
         {
@@ -721,6 +1006,7 @@ public partial class MainWindow : Window
             BootTrackerCard.Visibility = Visibility.Collapsed;
             PowerBusyStrip.Visibility = Visibility.Collapsed;
             ApplyPowerStateVisuals();
+            RenderSleepGuardUi();
         }
     }
 
@@ -1354,6 +1640,14 @@ public partial class MainWindow : Window
             TopVramProcesses = []
         };
 
+        _sleepPolicy = new RemoteSleepPolicy
+        {
+            ActiveSchemeName = "Balanced",
+            UnattendedSleepSeconds = 1800,
+            NormalSleepSeconds = 0,
+            ActiveSystemRequests = ["[PROCESS] PC Control Desktop remote session"]
+        };
+
         ApplyProfileToUi();
         ApplyPowerStateVisuals();
         RenderPinnedServicesOnHome();
@@ -1362,6 +1656,7 @@ public partial class MainWindow : Window
         RenderRemoteKeysPanel();
         RefreshBridgeUi();
         RenderDisplayUi();
+        RenderSleepGuardUi();
 
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[InferZero LLM] Active: 127.0.0.1:18080 → WORKSTATION:127.0.0.1:18080"));
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Bridge", "[Sunshine] Active: https://127.0.0.1:47990 → WORKSTATION:127.0.0.1:47990"));

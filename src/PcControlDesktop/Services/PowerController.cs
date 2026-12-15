@@ -330,6 +330,8 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             StandardErrorEncoding = Encoding.UTF8
         };
         psi.ArgumentList.Add("-T");
+        if (stdInLine is null)
+            psi.ArgumentList.Add("-n");
         psi.ArgumentList.Add("-o");
         psi.ArgumentList.Add("RemoteCommand=none");
         psi.ArgumentList.Add("-o");
@@ -415,6 +417,8 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             RedirectStandardError = true
         };
         psi.ArgumentList.Add("-T");
+        if (stdInLine is null)
+            psi.ArgumentList.Add("-n");
         psi.ArgumentList.Add("-o");
         psi.ArgumentList.Add("RemoteCommand=none");
         psi.ArgumentList.Add("-o");

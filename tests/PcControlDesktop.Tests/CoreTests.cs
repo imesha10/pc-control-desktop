@@ -563,4 +563,54 @@ public sealed class CoreTests
         Assert.Contains("PYTHONUNBUFFERED=1", bat);
         Assert.Contains("PYTHONIOENCODING=utf-8", bat);
     }
+
+    [Fact]
+    public void RemoteKeepAwakeService_ParsesPowerCfgPolicyFormatsDurationsAndBuildsCompactHolder()
+    {
+        const string samplePowerCfg = """
+          Power Setting GUID: 7bc4a2f9-d8fc-4469-b07b-33eb785aaca0  (System unattended sleep timeout)
+            GUID Alias: UNATTENDSLEEP
+          Current AC Power Setting Index: 0x00000078
+          Current DC Power Setting Index: 0x00000078
+        """;
+
+        Assert.Equal(120, RemoteKeepAwakeService.ParsePowerCfgAcSeconds(samplePowerCfg));
+        Assert.Equal("2 min", RemoteKeepAwakeService.FormatSleepDuration(120));
+        Assert.Equal("30 min", RemoteKeepAwakeService.FormatSleepDuration(1800));
+        Assert.Equal("1 hr", RemoteKeepAwakeService.FormatSleepDuration(3600));
+        Assert.Equal("Never", RemoteKeepAwakeService.FormatSleepDuration(0));
+
+        const string policyJson = """
+        {
+          "activeSchemeName": "Balanced",
+          "unattendedSleepSeconds": 120,
+          "normalSleepSeconds": 0,
+          "activeSystemRequests": ["[PROCESS] PC Control Desktop remote session"]
+        }
+        """;
+        var policy = RemoteKeepAwakeService.ParseSleepPolicyJson(policyJson);
+        Assert.NotNull(policy);
+        Assert.Equal("Balanced", policy!.ActiveSchemeName);
+        Assert.True(policy.IsAggressiveDefault);
+        Assert.Single(policy.ActiveSystemRequests);
+
+        string leaseScript = RemoteKeepAwakeService.BuildAcquireOrRenewLeaseScript(95);
+        Assert.Contains("PcControlKeepAwakeHolder", leaseScript);
+        Assert.Contains("keepawake.lease", leaseScript);
+        Assert.Contains("keepawake.pid", leaseScript);
+
+        string releaseScript = RemoteKeepAwakeService.BuildReleaseLeaseScript();
+        Assert.Contains("keepawake.lease", releaseScript);
+        Assert.Contains("RELEASED", releaseScript);
+
+        // Verify KeepAwake settings round-trip cleanly in unified config JSON
+        var cfg = new AppConfig
+        {
+            KeepAwake = new KeepAwakeSettings { AutoKeepAwakeOnWake = true, AutoKeepAwakeWithBridge = false }
+        };
+        string exported = ConfigImportExport.ExportUnifiedJson(cfg);
+        var imported = ConfigImportExport.ImportJson(exported, new AppConfig());
+        Assert.True(imported.KeepAwake.AutoKeepAwakeOnWake);
+        Assert.False(imported.KeepAwake.AutoKeepAwakeWithBridge);
+    }
 }

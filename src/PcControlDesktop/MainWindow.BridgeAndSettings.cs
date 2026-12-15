@@ -1397,8 +1397,19 @@ public partial class MainWindow
         SetWakeTimeoutBox.Text = p.WakeTimeoutSeconds.ToString();
         SetRdpCmdBox.Text = p.RemoteDesktopCommand;
         SetRdpArgsBox.Text = p.RemoteDesktopArgs;
+        AutoKeepAwakeOnWakeCheck.IsChecked = _config.KeepAwake.AutoKeepAwakeOnWake;
+        AutoKeepAwakeWithBridgeCheck.IsChecked = _config.KeepAwake.AutoKeepAwakeWithBridge;
         ConfirmShutdownCheck.IsChecked = p.ConfirmShutdown;
         StartWithWindowsCheck.IsChecked = _config.StartWithWindows;
+    }
+
+    private void OnKeepAwakePrefsChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressInputEvents || _demoMode) return;
+        _config.KeepAwake.AutoKeepAwakeOnWake = AutoKeepAwakeOnWakeCheck.IsChecked == true;
+        _config.KeepAwake.AutoKeepAwakeWithBridge = AutoKeepAwakeWithBridgeCheck.IsChecked == true;
+        SaveConfigSafe();
+        _ = SyncKeepAwakeAsync();
     }
 
     private void OnThemeSwatchClick(object sender, RoutedEventArgs e)
@@ -1506,6 +1517,8 @@ public partial class MainWindow
         p.RemoteDesktopCommand = string.IsNullOrWhiteSpace(SetRdpCmdBox.Text) ? "mstsc.exe" : SetRdpCmdBox.Text.Trim();
         p.RemoteDesktopArgs = string.IsNullOrWhiteSpace(SetRdpArgsBox.Text) ? "/v:{HostIp}" : SetRdpArgsBox.Text.Trim();
         p.ConfirmShutdown = ConfirmShutdownCheck.IsChecked == true;
+        _config.KeepAwake.AutoKeepAwakeOnWake = AutoKeepAwakeOnWakeCheck.IsChecked == true;
+        _config.KeepAwake.AutoKeepAwakeWithBridge = AutoKeepAwakeWithBridgeCheck.IsChecked == true;
 
         if ((string.IsNullOrWhiteSpace(_config.Bridge.SshHost) || _config.Bridge.SshHost == prevSshHost) &&
             !string.IsNullOrWhiteSpace(p.EffectiveSshTarget))

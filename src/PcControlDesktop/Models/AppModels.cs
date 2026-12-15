@@ -204,6 +204,32 @@ public sealed class DisplaySettings
     public string PreferredVddInstanceId { get; set; } = string.Empty;
 }
 
+public sealed class KeepAwakeSettings
+{
+    public bool AutoKeepAwakeOnWake { get; set; } = true;
+    public bool AutoKeepAwakeWithBridge { get; set; } = true;
+}
+
+public enum KeepAwakeState
+{
+    Off,
+    Connecting,
+    Active,
+    Error
+}
+
+public sealed class RemoteSleepPolicy
+{
+    public string ActiveSchemeName { get; set; } = string.Empty;
+    public int UnattendedSleepSeconds { get; set; } = -1;
+    public int NormalSleepSeconds { get; set; } = -1;
+    public List<string> ActiveSystemRequests { get; set; } = [];
+    public DateTime CapturedAt { get; set; } = DateTime.Now;
+
+    [JsonIgnore]
+    public bool IsAggressiveDefault => UnattendedSleepSeconds is > 0 and <= 180;
+}
+
 public sealed class RemoteDisplayOutput
 {
     public string GdiName { get; set; } = string.Empty;
@@ -267,6 +293,7 @@ public sealed class AppConfig
     public List<ManagedScriptService> ScriptServices { get; set; } = [];
     public BridgeSettings Bridge { get; set; } = new();
     public DisplaySettings Display { get; set; } = new();
+    public KeepAwakeSettings KeepAwake { get; set; } = new();
 
     public static List<ManagedWindowsService> DefaultWindowsServices() =>
     [

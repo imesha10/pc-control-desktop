@@ -133,6 +133,11 @@ public static class ConfigImportExport
                 recycleDwmInServerMode = config.Display.RecycleDwmInServerMode,
                 preferredVddInstanceId = config.Display.PreferredVddInstanceId
             },
+            keepAwake = new
+            {
+                autoKeepAwakeOnWake = config.KeepAwake.AutoKeepAwakeOnWake,
+                autoKeepAwakeWithBridge = config.KeepAwake.AutoKeepAwakeWithBridge
+            },
             themeMode = androidTheme
         };
 
@@ -219,6 +224,13 @@ public static class ConfigImportExport
                 var disp = JsonSerializer.Deserialize<DisplaySettings>(dispEl.GetRawText(), ReadOptions);
                 if (disp is not null)
                     result.Display = disp;
+            }
+
+            if (TryGetPropertyCI(root, "keepAwake", out JsonElement kaEl) && kaEl.ValueKind == JsonValueKind.Object)
+            {
+                var ka = JsonSerializer.Deserialize<KeepAwakeSettings>(kaEl.GetRawText(), ReadOptions);
+                if (ka is not null)
+                    result.KeepAwake = ka;
             }
 
             if (TryGetPropertyCI(root, "themeMode", out JsonElement tmEl) && tmEl.ValueKind == JsonValueKind.String)

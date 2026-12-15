@@ -30,7 +30,7 @@
     <td width="20%" align="center" valign="top">
       <img src="docs/screen-power.png" width="100%" alt="Power Remote Deck" /><br />
       <strong>⚡ Power Deck</strong><br />
-      <sub>Luminous beacon orb, 3-stage WoL boot tracker, S3 Sleep, Restart, S5 Shut Down &amp; pinned controls</sub>
+      <sub>Luminous beacon orb, 3-stage WoL boot tracker, S3 Sleep, Sleep Guard, Restart, S5 Shut Down &amp; pinned controls</sub>
     </td>
     <td width="20%" align="center" valign="top">
       <img src="docs/screen-display.png" width="100%" alt="Display Modes and GPU VRAM" /><br />
@@ -67,7 +67,7 @@
         <li><strong>Smart Subnet-Bound WoL:</strong> Automatically binds UDP sockets to the matching local LAN NIC and sends 3-burst Magic Packets to your subnet broadcast address (ports <code>9</code> &amp; <code>7</code>) so VPNs or virtual adapters never interfere.</li>
         <li><strong>3-Stage Live Boot Tracker:</strong> Morphs the Wake button into a real-time <em>Packet Sent → LAN Ping → SSH Ready</em> progress tracker with countdown timer and millisecond latency readout.</li>
         <li><strong>Automatic MAC &amp; Broadcast Detection:</strong> One-click <strong>Auto-Detect</strong> queries your remote PC's physical Ethernet NIC over SSH and fills both MAC address and subnet broadcast IP automatically.</li>
-        <li><strong>True S3 Sleep &amp; Full S5 Shut Down:</strong> Spawns a detached Win32 <code>PowrProf.dll::SetSuspendState(false, false, false)</code> call for true S3 standby (keeping WoL armed), runs <code>shutdown /s /t 2</code> to bypass Fast Startup, and gracefully closes any active SSH tunnel beforehand.</li>
+        <li><strong>True S3 Sleep, Full S5 Shut Down &amp; Sleep Guard:</strong> Spawns a detached Win32 <code>PowrProf.dll::SetSuspendState(false, false, false)</code> call for true S3 standby (keeping WoL armed), runs <code>shutdown /s /t 2</code> to bypass Fast Startup, and includes a built-in <strong>Sleep Guard</strong> that defeats Windows 11's hidden 2-minute unattended WoL sleep timer via a zero-GPU-wake <code>PowerRequestSystemRequired</code> lease (auto-armed on Wake &amp; Bridge, released on Sleep/Quit) plus a 1-click remote <code>UNATTENDSLEEP</code> safety-net timer selector.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -219,13 +219,13 @@ pc-control-desktop/
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (26 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (27 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
     ├── Dialogs/                           # ScriptConsoleWindow, RemoteFileBrowserDialog, ScriptEditorDialog, PortForwardDialog & JsonImportDialog
     ├── Interop/                           # DWM Mica/OLED backdrop, Kernel Job Object, TCP PID verifier
     ├── Models/                            # Unified profile, display, services, script launchers & bridge models
-    ├── Services/                          # PowerController, RemoteDisplayController, RemoteServicesController,
+    ├── Services/                          # PowerController, RemoteKeepAwakeService, RemoteDisplayController, RemoteServicesController,
     │                                      # RemoteConsoleStreamService, SshTunnelService, EndpointMonitorService, ConfigService,
     │                                      # SshConfigService, StartupService, TrayIconRenderer & TrayIconManager
     ├── App.xaml / .cs                     # Single-instance mutex, CLI flags & live OS theme sync
