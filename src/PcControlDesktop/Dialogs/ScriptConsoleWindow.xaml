@@ -16,7 +16,7 @@
         <WindowChrome CaptionHeight="40" GlassFrameThickness="-1" CornerRadius="10" ResizeBorderThickness="6" UseAeroCaptionButtons="True" />
     </WindowChrome.WindowChrome>
 
-    <Grid Background="{DynamicResource WindowTintBrush}">
+    <Grid x:Name="RootWindowGrid" Background="{DynamicResource WindowTintBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="Auto" />

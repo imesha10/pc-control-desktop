@@ -25,7 +25,7 @@
                       UseAeroCaptionButtons="True" />
     </WindowChrome.WindowChrome>
 
-    <Grid Background="{DynamicResource WindowTintBrush}">
+    <Grid x:Name="RootWindowGrid" Background="{DynamicResource WindowTintBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="Auto" />
@@ -891,9 +891,63 @@
                                     <Button Content="Reload" Style="{StaticResource SubtleButton}" HorizontalAlignment="Right" Click="OnReloadRemoteBrowserClick" />
                                 </Grid>
                                 <TextBox x:Name="RemoteBrowserSearchBox" Style="{StaticResource ModernTextBox}" Margin="0,0,0,8" TextChanged="OnRemoteBrowserSearchChanged" ToolTip="Filter by service name or display name" />
-                                <ScrollViewer MaxHeight="205" VerticalScrollBarVisibility="Auto">
-                                    <StackPanel x:Name="RemoteBrowserResultsPanel" />
-                                </ScrollViewer>
+                                <ListBox x:Name="RemoteBrowserListBox"
+                                         MaxHeight="240"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         Padding="0"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                         ScrollViewer.CanContentScroll="True"
+                                         VirtualizingPanel.IsVirtualizing="True"
+                                         VirtualizingPanel.VirtualizationMode="Recycling"
+                                         VirtualizingPanel.ScrollUnit="Pixel">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem">
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0" />
+                                            <Setter Property="Background" Value="Transparent" />
+                                            <Setter Property="BorderThickness" Value="0" />
+                                            <Setter Property="Focusable" Value="False" />
+                                            <Setter Property="Template">
+                                                <Setter.Value>
+                                                    <ControlTemplate TargetType="ListBoxItem">
+                                                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                                                    </ControlTemplate>
+                                                </Setter.Value>
+                                            </Setter>
+                                        </Style>
+                                    </ListBox.ItemContainerStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid Margin="2,3,6,3">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Ellipse Grid.Column="0" Width="7" Height="7" Fill="{Binding DotBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                    <TextBlock Text="{Binding DisplayName}" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding MetaLine}" FontFamily="Cascadia Mono, Consolas" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+                                                <Button Grid.Column="2"
+                                                        Style="{StaticResource SecondaryButton}"
+                                                        Padding="9,4"
+                                                        Content="{Binding ActionLabel}"
+                                                        IsEnabled="{Binding CanAdd}"
+                                                        Tag="{Binding}"
+                                                        Click="OnAddFromRemoteBrowserClick" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                                <TextBlock x:Name="RemoteBrowserEmptyText"
+                                           Visibility="Collapsed"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           Margin="4,6,4,6" />
                             </StackPanel>
                         </Border>
 
@@ -1642,7 +1696,7 @@
 
                 <Button Grid.Column="2" Style="{StaticResource DangerSubtleButton}" Padding="8,4" Click="OnQuitClick" ToolTip="Disconnect SSH tunnel and exit completely">
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7E8;" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,5,0" />
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xF3B1;" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,5,0" />
                         <TextBlock Text="Quit" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>

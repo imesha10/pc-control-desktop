@@ -673,63 +673,75 @@ public partial class MainWindow
 
     private void OnRemoteBrowserSearchChanged(object sender, TextChangedEventArgs e) => RenderRemoteBrowserResults();
 
+    private sealed class RemoteBrowserItem
+    {
+        public required string ActualName { get; init; }
+        public required string DisplayName { get; init; }
+        public required string MetaLine { get; init; }
+        public required Brush DotBrush { get; init; }
+        public required string ActionLabel { get; init; }
+        public required bool CanAdd { get; init; }
+    }
+
+    private void OnAddFromRemoteBrowserClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: RemoteBrowserItem item })
+            AddManagedWindowsService(item.ActualName, item.DisplayName);
+    }
+
     private void RenderRemoteBrowserResults()
     {
-        RemoteBrowserResultsPanel.Children.Clear();
-        if (_allRemoteServices.Count == 0) return;
-
-        string query = RemoteBrowserSearchBox.Text.Trim();
-        var matches = string.IsNullOrWhiteSpace(query)
-            ? _allRemoteServices.Take(45)
-            : _allRemoteServices.Where(s =>
-                s.ActualName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                s.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)).Take(45);
-
-        int count = 0;
-        foreach (var svc in matches)
+        if (_allRemoteServices.Count == 0)
         {
-            count++;
-            var row = new Grid { Margin = new Thickness(2, 3, 2, 3) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            Brush dotBrush = svc.IsRunning ? GetBrush("OnlineAccentBrush")
-                : (svc.IsDisabled ? GetBrush("DangerAccentBrush") : GetBrush("OfflineAccentBrush"));
-            var dot = new Ellipse { Width = 7, Height = 7, Fill = dotBrush, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-            Grid.SetColumn(dot, 0);
-            row.Children.Add(dot);
-
-            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
-            stack.Children.Add(new TextBlock { Text = svc.DisplayName, FontSize = 12, Foreground = GetBrush("TextPrimaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
-            stack.Children.Add(new TextBlock { Text = $"{svc.ActualName} · {svc.Status} ({svc.StartType})", FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 10, Foreground = GetBrush("TextSecondaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
-            Grid.SetColumn(stack, 1);
-            row.Children.Add(stack);
-
-            bool added = _config.WindowsServices.Any(m => m.ServiceName.Equals(svc.ActualName, StringComparison.OrdinalIgnoreCase));
-            var addBtn = new Button
-            {
-                Style = (Style)Application.Current.Resources["SecondaryButton"],
-                Padding = new Thickness(9, 4, 9, 4),
-                Content = added ? "Added" : "+ Add",
-                IsEnabled = !added
-            };
-            addBtn.Click += (_, _) => AddManagedWindowsService(svc.ActualName, svc.DisplayName);
-            Grid.SetColumn(addBtn, 2);
-            row.Children.Add(addBtn);
-
-            RemoteBrowserResultsPanel.Children.Add(row);
+            RemoteBrowserListBox.ItemsSource = null;
+            RemoteBrowserEmptyText.Visibility = Visibility.Collapsed;
+            return;
         }
 
-        if (count == 0)
+        string query = RemoteBrowserSearchBox.Text.Trim();
+        IEnumerable<RemoteServiceStatus> matches = string.IsNullOrWhiteSpace(query)
+            ? _allRemoteServices
+            : _allRemoteServices.Where(s =>
+                s.ActualName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                s.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase));
+
+        var managedSet = new HashSet<string>(
+            _config.WindowsServices.Select(m => m.ServiceName),
+            StringComparer.OrdinalIgnoreCase);
+
+        Brush onlineBrush = GetBrush("OnlineAccentBrush");
+        Brush dangerBrush = GetBrush("DangerAccentBrush");
+        Brush offlineBrush = GetBrush("OfflineAccentBrush");
+
+        var items = new List<RemoteBrowserItem>();
+        foreach (var svc in matches)
         {
-            RemoteBrowserResultsPanel.Children.Add(new TextBlock
+            bool added = managedSet.Contains(svc.ActualName);
+            items.Add(new RemoteBrowserItem
             {
-                Text = $"No services matching '{query}'.",
-                FontSize = 11.5,
-                Foreground = GetBrush("TextSecondaryBrush"),
-                Margin = new Thickness(4, 6, 4, 6)
+                ActualName = svc.ActualName,
+                DisplayName = svc.DisplayName,
+                MetaLine = $"{svc.ActualName} · {svc.Status} ({svc.StartType})",
+                DotBrush = svc.IsRunning ? onlineBrush : (svc.IsDisabled ? dangerBrush : offlineBrush),
+                ActionLabel = added ? "Added" : "+ Add",
+                CanAdd = !added
             });
+        }
+
+        RemoteBrowserTitleText.Text = string.IsNullOrWhiteSpace(query)
+            ? $"Remote PC Services ({_allRemoteServices.Count})"
+            : $"Remote PC Services ({items.Count} / {_allRemoteServices.Count})";
+
+        RemoteBrowserListBox.ItemsSource = items;
+
+        if (items.Count == 0)
+        {
+            RemoteBrowserEmptyText.Text = $"No services matching '{query}'.";
+            RemoteBrowserEmptyText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            RemoteBrowserEmptyText.Visibility = Visibility.Collapsed;
         }
     }
 

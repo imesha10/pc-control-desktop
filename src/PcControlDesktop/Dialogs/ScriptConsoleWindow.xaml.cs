@@ -5,6 +5,7 @@ using System.Windows.Documents;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using PcControlDesktop.Interop;
 using PcControlDesktop.Models;
 using PcControlDesktop.Services;
@@ -67,8 +68,12 @@ public partial class ScriptConsoleWindow : Window
 
         ApplyWrapMode();
 
+        StateChanged += (_, _) => UpdateMaximizedFrameMargin();
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
         Loaded += async (_, _) =>
         {
+            UpdateMaximizedFrameMargin();
             _flushTimer.Start();
             await ConnectAndStreamAsync();
         };
@@ -76,6 +81,7 @@ public partial class ScriptConsoleWindow : Window
         Closed += (_, _) =>
         {
             _isClosing = true;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             _flushTimer.Stop();
             CancelActiveStream();
         };
@@ -85,6 +91,35 @@ public partial class ScriptConsoleWindow : Window
     {
         base.OnSourceInitialized(e);
         ApplyDwmMica();
+        UpdateMaximizedFrameMargin();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        ApplyDwmMica();
+        UpdateMaximizedFrameMargin();
+        InvalidateMeasure();
+        InvalidateVisual();
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_isClosing) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isClosing) return;
+            NativeMethods.EnsureWindowOnScreen(this);
+            ApplyDwmMica();
+            UpdateMaximizedFrameMargin();
+            InvalidateMeasure();
+            InvalidateVisual();
+        });
+    }
+
+    private void UpdateMaximizedFrameMargin()
+    {
+        RootWindowGrid.Margin = NativeMethods.GetMaximizedFrameThickness(this);
     }
 
     public void RefreshWindowTheme()

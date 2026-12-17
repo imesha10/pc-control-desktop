@@ -37,24 +37,47 @@ public partial class MainWindow
     private async void OnRefreshDisplayClick(object sender, RoutedEventArgs e)
         => await RefreshDisplayStatusAsync(quiet: false);
 
+    internal enum DisplayLivePollMode
+    {
+        Every5Seconds,
+        Every1Second,
+        Every100Ms,
+        Paused
+    }
+
     private void OnToggleDisplayLivePollClick(object sender, RoutedEventArgs e)
     {
-        _displayLiveEnabled = !_displayLiveEnabled;
+        _displayLiveMode = _displayLiveMode switch
+        {
+            DisplayLivePollMode.Every5Seconds => DisplayLivePollMode.Every1Second,
+            DisplayLivePollMode.Every1Second => DisplayLivePollMode.Every100Ms,
+            DisplayLivePollMode.Every100Ms => DisplayLivePollMode.Paused,
+            _ => DisplayLivePollMode.Every5Seconds
+        };
+
+        // Restart stream cleanly when switching between streaming intervals (1s <-> 0.1s)
+        StopDisplayStream();
         UpdateDisplayPollingState();
-        if (_displayLiveEnabled && !_demoMode)
+
+        if (_displayLiveMode == DisplayLivePollMode.Every5Seconds && !_demoMode)
             _ = OnDisplayLivePollTickAsync();
     }
 
     private void UpdateDisplayPollingState()
     {
-        bool shouldRun = !_demoMode
-            && _displayLiveEnabled
+        bool eligible = !_demoMode
+            && !_isQuitting
+            && !_isDisplayBusy
+            && _displayLiveMode != DisplayLivePollMode.Paused
             && _activeTab == 1
             && IsVisible
             && WindowState != WindowState.Minimized
             && _config.Profile.IsSshConfigured;
 
-        if (shouldRun)
+        bool useTimer5s = eligible && _displayLiveMode == DisplayLivePollMode.Every5Seconds;
+        bool useStream = eligible && _displayLiveMode is DisplayLivePollMode.Every1Second or DisplayLivePollMode.Every100Ms;
+
+        if (useTimer5s)
         {
             if (!_displayPollTimer.IsEnabled) _displayPollTimer.Start();
         }
@@ -63,24 +86,139 @@ public partial class MainWindow
             if (_displayPollTimer.IsEnabled) _displayPollTimer.Stop();
         }
 
+        if (useStream)
+            StartDisplayStreamIfNeeded();
+        else
+            StopDisplayStream();
+
         UpdateLivePollPillVisual();
+    }
+
+    private void StartDisplayStreamIfNeeded()
+    {
+        if (_displayStreamCts is not null) return;
+        if (_pcState != PcState.Online) return;
+
+        int intervalMs = _displayLiveMode == DisplayLivePollMode.Every100Ms ? 100 : 1000;
+        var cts = new CancellationTokenSource();
+        _displayStreamCts = cts;
+        int gen = ++_displayStreamGeneration;
+        var profile = _config.Profile;
+        var settings = _config.Display;
+
+        _ = Task.Run(async () =>
+        {
+            // Ensure full baseline (GPU name, total VRAM, active displays) is loaded once before streaming deltas
+            if (_displaySnapshot is null && !cts.IsCancellationRequested)
+            {
+                try
+                {
+                    var init = await _displayController.QueryDisplaySnapshotAsync(profile, settings, cts.Token);
+                    if (init.Success && init.Snapshot is not null && !cts.IsCancellationRequested)
+                    {
+                        await Dispatcher.InvokeAsync(() =>
+                        {
+                            if (gen != _displayStreamGeneration || _isQuitting) return;
+                            _displayLoadedOnce = true;
+                            _displaySnapshot = init.Snapshot;
+                            RenderDisplayUi();
+                        });
+                    }
+                }
+                catch { }
+            }
+
+            if (cts.IsCancellationRequested) return;
+
+            try
+            {
+                await _displayController.StreamGpuVramLiveAsync(
+                    profile,
+                    settings,
+                    intervalMs,
+                    getBaseline: () => _displaySnapshot,
+                    onSample: sample =>
+                    {
+                        if (cts.IsCancellationRequested || _isQuitting) return;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (gen != _displayStreamGeneration || _isQuitting || _isDisplayBusy) return;
+                            _displaySnapshot = sample;
+                            RenderDisplayUi();
+
+                            var now = DateTime.UtcNow;
+                            int minPulseGapMs = _displayLiveMode == DisplayLivePollMode.Every100Ms ? 900 : 400;
+                            if ((now - _lastLiveDotPulseUtc).TotalMilliseconds >= minPulseGapMs)
+                            {
+                                _lastLiveDotPulseUtc = now;
+                                PulseLiveDot();
+                            }
+                        });
+                    },
+                    cts.Token);
+            }
+            catch { }
+            finally
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (gen == _displayStreamGeneration)
+                    {
+                        _displayStreamCts?.Dispose();
+                        _displayStreamCts = null;
+                    }
+                });
+            }
+        }, CancellationToken.None);
+    }
+
+    private void StopDisplayStream()
+    {
+        _displayStreamGeneration++;
+        var old = _displayStreamCts;
+        _displayStreamCts = null;
+        if (old is not null)
+        {
+            try { old.Cancel(); } catch { }
+            old.Dispose();
+        }
     }
 
     private void UpdateLivePollPillVisual()
     {
-        if (_displayLiveEnabled)
+        switch (_displayLiveMode)
         {
-            DisplayLiveDot.Fill = GetBrush("OnlineAccentBrush");
-            DisplayLiveText.Text = "Live · 5s";
-            DisplayLiveText.Foreground = GetBrush("OnlineAccentBrush");
-            DisplayLivePillBtn.BorderBrush = GetBrush("OnlineBorderBrush");
-        }
-        else
-        {
-            DisplayLiveDot.Fill = GetBrush("TextMutedBrush");
-            DisplayLiveText.Text = "Paused";
-            DisplayLiveText.Foreground = GetBrush("TextSecondaryBrush");
-            DisplayLivePillBtn.BorderBrush = GetBrush("SecondaryBtnBorderBrush");
+            case DisplayLivePollMode.Every5Seconds:
+                DisplayLiveDot.Fill = GetBrush("OnlineAccentBrush");
+                DisplayLiveText.Text = "Live · 5s";
+                DisplayLiveText.Foreground = GetBrush("OnlineAccentBrush");
+                DisplayLivePillBtn.BorderBrush = GetBrush("OnlineBorderBrush");
+                DisplayLivePillBtn.ToolTip = "Live GPU VRAM polling every 5s — click for 1s (cycles 5s → 1s → 0.1s → Paused)";
+                break;
+
+            case DisplayLivePollMode.Every1Second:
+                DisplayLiveDot.Fill = GetBrush("ChipTextBrush");
+                DisplayLiveText.Text = "Live · 1s";
+                DisplayLiveText.Foreground = GetBrush("ChipTextBrush");
+                DisplayLivePillBtn.BorderBrush = GetBrush("NavPillActiveBorderBrush");
+                DisplayLivePillBtn.ToolTip = "Live GPU VRAM streaming every 1s — click for 0.1s (10 Hz)";
+                break;
+
+            case DisplayLivePollMode.Every100Ms:
+                DisplayLiveDot.Fill = GetBrush("BootingAccentBrush");
+                DisplayLiveText.Text = "Live · 0.1s";
+                DisplayLiveText.Foreground = GetBrush("BootingAccentBrush");
+                DisplayLivePillBtn.BorderBrush = GetBrush("BootingBorderBrush");
+                DisplayLivePillBtn.ToolTip = "Real-time GPU VRAM streaming every 0.1s (10 Hz) — click to pause";
+                break;
+
+            default:
+                DisplayLiveDot.Fill = GetBrush("TextMutedBrush");
+                DisplayLiveText.Text = "Paused";
+                DisplayLiveText.Foreground = GetBrush("TextSecondaryBrush");
+                DisplayLivePillBtn.BorderBrush = GetBrush("SecondaryBtnBorderBrush");
+                DisplayLivePillBtn.ToolTip = "Live GPU VRAM polling paused — click to resume at 5s";
+                break;
         }
     }
 
@@ -96,7 +234,7 @@ public partial class MainWindow
 
     private async Task OnDisplayLivePollTickAsync()
     {
-        if (_demoMode || !_displayLiveEnabled || _activeTab != 1 || !IsVisible || WindowState == WindowState.Minimized)
+        if (_demoMode || _displayLiveMode != DisplayLivePollMode.Every5Seconds || _activeTab != 1 || !IsVisible || WindowState == WindowState.Minimized)
             return;
         if (_isDisplayBusy || _isDisplayLivePolling || _pcState != PcState.Online || !_config.Profile.IsSshConfigured)
             return;
@@ -281,6 +419,8 @@ public partial class MainWindow
         {
             DisplayBusyStrip.Visibility = Visibility.Collapsed;
         }
+
+        UpdateDisplayPollingState();
     }
 
     private void RenderDisplayUi()
@@ -357,9 +497,12 @@ public partial class MainWindow
         DisplayVramBar.Foreground = snap.UsedDedicatedVramMb < 85
             ? GetBrush("OnlineAccentBrush")
             : (pct > 70 ? GetBrush("BootingAccentBrush") : GetBrush("ChipTextBrush"));
-        DisplayVramUpdatedText.Text = _displayLiveEnabled
-            ? $"Live · {snap.CapturedAt:h:mm:ss tt}"
-            : $"Snapshot · {snap.CapturedAt:h:mm:ss tt}";
+        DisplayVramUpdatedText.Text = _displayLiveMode switch
+        {
+            DisplayLivePollMode.Every100Ms => $"Live · {snap.CapturedAt:h:mm:ss.f tt}",
+            DisplayLivePollMode.Every1Second or DisplayLivePollMode.Every5Seconds => $"Live · {snap.CapturedAt:h:mm:ss tt}",
+            _ => $"Snapshot · {snap.CapturedAt:h:mm:ss tt}"
+        };
         UpdateLivePollPillVisual();
 
         // Hardware Status Chips

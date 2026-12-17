@@ -322,7 +322,7 @@ public partial class MainWindow
         int busyCount = group.Rules.Count(r => states.TryGetValue(r.Id, out var st) && st.IsBusy);
         int errorCount = group.Rules.Count(r => states.TryGetValue(r.Id, out var st) && st.State == BridgeState.Error);
         int enabledCount = group.Rules.Count(r => r.Enabled);
-        bool isCollapsed = _collapsedForwardGroups.Contains(group.GroupName);
+        bool isCollapsed = !_expandedForwardGroups.Contains(group.GroupName);
 
         BridgeState groupState = readyCount > 0 ? BridgeState.Ready
             : (activeCount > 0 ? BridgeState.TunnelOnly
@@ -379,8 +379,8 @@ public partial class MainWindow
         string capturedGroupKey = group.GroupName;
         headerLeft.MouseLeftButtonUp += (_, _) =>
         {
-            if (!_collapsedForwardGroups.Add(capturedGroupKey))
-                _collapsedForwardGroups.Remove(capturedGroupKey);
+            if (!_expandedForwardGroups.Add(capturedGroupKey))
+                _expandedForwardGroups.Remove(capturedGroupKey);
             RefreshBridgeUi();
         };
 

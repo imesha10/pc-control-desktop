@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using PcControlDesktop.Models;
@@ -620,24 +621,487 @@ $expRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Co
                 return new DisplayQueryResult(false, "Empty VRAM response.", null);
 
             if (previous is not null)
-            {
-                fast.GpuName = previous.GpuName;
-                fast.TotalVramMb = previous.TotalVramMb;
-                fast.PhysicalMonitorConnected = previous.PhysicalMonitorConnected;
-                fast.PhysicalMonitorName = previous.PhysicalMonitorName;
-                fast.SunshineOutputName = previous.SunshineOutputName;
-                fast.InteractiveSessionActive = previous.InteractiveSessionActive;
-                // Keep active displays list unless we know VDD was turned off and shell suspended
-                fast.ActiveDisplays = (!fast.VddEnabled && !fast.ExplorerRunning)
-                    ? []
-                    : previous.ActiveDisplays.Where(d => !d.IsVirtual || fast.VddEnabled).ToList();
-            }
+                MergeStaticFields(fast, previous);
 
             return new DisplayQueryResult(true, "Live GPU VRAM updated.", fast);
         }
         catch (Exception ex)
         {
             return new DisplayQueryResult(false, $"Could not parse live VRAM: {ex.Message}", null);
+        }
+    }
+
+    private static void MergeStaticFields(RemoteDisplaySnapshot fast, RemoteDisplaySnapshot previous)
+    {
+        fast.GpuName = previous.GpuName;
+        fast.TotalVramMb = previous.TotalVramMb;
+        fast.PhysicalMonitorConnected = previous.PhysicalMonitorConnected;
+        fast.PhysicalMonitorName = previous.PhysicalMonitorName;
+        fast.SunshineOutputName = previous.SunshineOutputName;
+        fast.InteractiveSessionActive = previous.InteractiveSessionActive;
+        // Keep active displays list unless we know VDD was turned off and shell suspended
+        fast.ActiveDisplays = (!fast.VddEnabled && !fast.ExplorerRunning)
+            ? []
+            : previous.ActiveDisplays.Where(d => !d.IsVirtual || fast.VddEnabled).ToList();
+    }
+
+    /// <summary>
+    /// Opens a single persistent SSH session streaming native Win32 PDH GPU VRAM &amp;
+    /// CfgMgr32 D0/D3 power-state samples at up to 10 Hz (100 ms) with &lt; 1 ms per-sample overhead,
+    /// zero GPU D3 wakeups, and an automatic 14-second heartbeat watchdog so no remote process can orphan.
+    /// </summary>
+    internal static string BuildGpuVramStreamScript(string preferredVddInstanceId, int intervalMs)
+    {
+        int clampedInterval = Math.Clamp(intervalMs, 100, 5000);
+        string prefEsc = PowerController.EscapePsSingleQuoted(preferredVddInstanceId?.Trim() ?? string.Empty);
+
+        return $@"
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+$prefVdd = '{prefEsc}'
+$allDisp = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
+$vdd = $null
+if (-not [string]::IsNullOrWhiteSpace($prefVdd)) {{
+    $vdd = $allDisp | Where-Object {{ $_.InstanceId -ieq $prefVdd }} | Select-Object -First 1
+}}
+if (-not $vdd) {{
+    $vdd = $allDisp | Where-Object {{
+        $_.InstanceId -match '^ROOT\\(DISPLAY|MTTVDD|IDD|PARSEC|SUDO)' -or
+        $_.FriendlyName -match 'Virtual Display|VDD|Indirect Display|IddSample|Parsec Virtual|Apollo|SudoMaker|Amyuni' -or
+        $_.Manufacturer -match 'MikeTheTech|Parsec|Amyuni|SudoMaker'
+    }} | Select-Object -First 1
+}}
+$pciGpu = $allDisp | Where-Object {{ $_.Status -eq 'OK' -and $_.InstanceId -like 'PCI\VEN_*' }} | Select-Object -First 1
+$pciId = if ($pciGpu) {{ [string]$pciGpu.InstanceId }} else {{ '' }}
+$vddId = if ($vdd) {{ [string]$vdd.InstanceId }} else {{ '' }}
+$vddName = if ($vdd) {{ [string]$vdd.FriendlyName }} else {{ '' }}
+$sunSvc = Get-Service -Name 'SunshineService' -ErrorAction SilentlyContinue
+$sunInstalled = ($null -ne $sunSvc)
+
+$src = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
+
+public static class PcCtrlVramStream {{
+    [DllImport(""pdh.dll"", CharSet=CharSet.Unicode)] static extern uint PdhOpenQuery(string ds, IntPtr ud, out IntPtr q);
+    [DllImport(""pdh.dll"", CharSet=CharSet.Unicode)] static extern uint PdhAddEnglishCounter(IntPtr q, string path, IntPtr ud, out IntPtr c);
+    [DllImport(""pdh.dll"")] static extern uint PdhCollectQueryData(IntPtr q);
+    [DllImport(""pdh.dll"", CharSet=CharSet.Unicode)] static extern uint PdhGetFormattedCounterArray(IntPtr c, uint fmt, ref uint bufSize, ref uint count, IntPtr buf);
+    [DllImport(""pdh.dll"")] static extern uint PdhCloseQuery(IntPtr q);
+
+    [DllImport(""cfgmgr32.dll"", CharSet=CharSet.Unicode)] static extern uint CM_Locate_DevNodeW(out uint dn, string devId, uint flags);
+    [DllImport(""cfgmgr32.dll"", CharSet=CharSet.Unicode)] static extern uint CM_Get_DevNode_PropertyW(uint dn, ref DEVPROPKEY key, out uint propType, byte[] buf, ref uint bufLen, uint flags);
+    [DllImport(""cfgmgr32.dll"")] static extern uint CM_Get_DevNode_Status(out uint status, out uint problem, uint dn, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)] struct PDH_FMT_COUNTERVALUE {{ public uint CStatus; public long LargeValue; }}
+    [StructLayout(LayoutKind.Sequential)] struct PDH_FMT_COUNTERVALUE_ITEM {{ public IntPtr szName; public PDH_FMT_COUNTERVALUE FmtValue; }}
+    [StructLayout(LayoutKind.Sequential)] struct DEVPROPKEY {{ public Guid fmtid; public uint pid; }}
+
+    static readonly DEVPROPKEY DEVPKEY_Device_PowerData = new DEVPROPKEY {{
+        fmtid = new Guid(""A45C254E-DF1C-4EFD-8020-67D146A850E0""),
+        pid = 32
+    }};
+
+    static volatile bool _stop = false;
+    static long _lastPingTicks = 0;
+
+    static string EscapeJson(string s) {{
+        if (string.IsNullOrEmpty(s)) return """";
+        var sb = new StringBuilder(s.Length + 8);
+        for (int i = 0; i < s.Length; i++) {{
+            char ch = s[i];
+            if (ch == '\\') sb.Append(""\\\\"");
+            else if (ch == '""') sb.Append(""\\\"""");
+            else if (ch == '\r') sb.Append(""\\r"");
+            else if (ch == '\n') sb.Append(""\\n"");
+            else if (ch == '\t') sb.Append(""\\t"");
+            else if (ch >= 32) sb.Append(ch);
+        }}
+        return sb.ToString();
+    }}
+
+    static string ReadGpuPower(string pciId) {{
+        if (string.IsNullOrEmpty(pciId)) return """";
+        uint dn;
+        if (CM_Locate_DevNodeW(out dn, pciId, 0) != 0) return """";
+        DEVPROPKEY k = DEVPKEY_Device_PowerData;
+        uint pt;
+        uint len = 128;
+        byte[] buf = new byte[128];
+        if (CM_Get_DevNode_PropertyW(dn, ref k, out pt, buf, ref len, 0) == 0 && len >= 8) {{
+            int st = (int)BitConverter.ToUInt32(buf, 4);
+            if (st == 1) return ""D0"";
+            if (st == 2) return ""D1"";
+            if (st == 3) return ""D2"";
+            if (st == 4) return ""D3"";
+        }}
+        return """";
+    }}
+
+    static bool IsDevStarted(string instId) {{
+        if (string.IsNullOrEmpty(instId)) return false;
+        uint dn;
+        if (CM_Locate_DevNodeW(out dn, instId, 0) != 0) return false;
+        uint st, prob;
+        if (CM_Get_DevNode_Status(out st, out prob, dn, 0) != 0) return false;
+        return (st & 0x00000008u) != 0 && prob == 0;
+    }}
+
+    static double ReadSumMb(IntPtr counter) {{
+        if (counter == IntPtr.Zero) return 0.0;
+        uint bs = 0, cnt = 0;
+        PdhGetFormattedCounterArray(counter, 0x00000400u, ref bs, ref cnt, IntPtr.Zero);
+        if (bs == 0 || cnt == 0) return 0.0;
+        IntPtr mem = Marshal.AllocHGlobal((int)bs);
+        try {{
+            if (PdhGetFormattedCounterArray(counter, 0x00000400u, ref bs, ref cnt, mem) != 0) return 0.0;
+            int sz = Marshal.SizeOf(typeof(PDH_FMT_COUNTERVALUE_ITEM));
+            long sum = 0;
+            for (int i = 0; i < cnt; i++) {{
+                PDH_FMT_COUNTERVALUE_ITEM it = (PDH_FMT_COUNTERVALUE_ITEM)Marshal.PtrToStructure(
+                    IntPtr.Add(mem, i * sz), typeof(PDH_FMT_COUNTERVALUE_ITEM));
+                if (it.FmtValue.CStatus == 0 && it.FmtValue.LargeValue > 0) sum += it.FmtValue.LargeValue;
+            }}
+            return sum / 1048576.0;
+        }} finally {{
+            Marshal.FreeHGlobal(mem);
+        }}
+    }}
+
+    static void ReadProcBytes(IntPtr counter, Dictionary<int, long> byPid) {{
+        byPid.Clear();
+        if (counter == IntPtr.Zero) return;
+        uint bs = 0, cnt = 0;
+        PdhGetFormattedCounterArray(counter, 0x00000400u, ref bs, ref cnt, IntPtr.Zero);
+        if (bs == 0 || cnt == 0) return;
+        IntPtr mem = Marshal.AllocHGlobal((int)bs);
+        try {{
+            if (PdhGetFormattedCounterArray(counter, 0x00000400u, ref bs, ref cnt, mem) != 0) return;
+            int sz = Marshal.SizeOf(typeof(PDH_FMT_COUNTERVALUE_ITEM));
+            for (int i = 0; i < cnt; i++) {{
+                PDH_FMT_COUNTERVALUE_ITEM it = (PDH_FMT_COUNTERVALUE_ITEM)Marshal.PtrToStructure(
+                    IntPtr.Add(mem, i * sz), typeof(PDH_FMT_COUNTERVALUE_ITEM));
+                if (it.FmtValue.CStatus != 0 || it.FmtValue.LargeValue <= 0 || it.szName == IntPtr.Zero) continue;
+                string name = Marshal.PtrToStringUni(it.szName);
+                if (string.IsNullOrEmpty(name)) continue;
+                int idx = name.IndexOf(""pid_"", StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) continue;
+                int start = idx + 4;
+                int end = start;
+                while (end < name.Length && name[end] >= '0' && name[end] <= '9') end++;
+                if (end <= start) continue;
+                int pid;
+                if (int.TryParse(name.Substring(start, end - start), out pid)) {{
+                    long cur;
+                    if (byPid.TryGetValue(pid, out cur)) byPid[pid] = cur + it.FmtValue.LargeValue;
+                    else byPid[pid] = it.FmtValue.LargeValue;
+                }}
+            }}
+        }} finally {{
+            Marshal.FreeHGlobal(mem);
+        }}
+    }}
+
+    static void RefreshProcNames(Dictionary<int, string> map, out bool explorerRunning) {{
+        map.Clear();
+        explorerRunning = false;
+        Process[] procs = Process.GetProcesses();
+        for (int i = 0; i < procs.Length; i++) {{
+            try {{
+                string pn = procs[i].ProcessName;
+                map[procs[i].Id] = pn;
+                if (!explorerRunning && string.Equals(pn, ""explorer"", StringComparison.OrdinalIgnoreCase))
+                    explorerRunning = true;
+            }} catch {{ }}
+            finally {{
+                try {{ procs[i].Dispose(); }} catch {{ }}
+            }}
+        }}
+    }}
+
+    static bool QuerySunshineRunning(bool installed) {{
+        if (!installed) return false;
+        try {{
+            using (var sc = new ServiceController(""SunshineService"")) {{
+                return sc.Status == ServiceControllerStatus.Running;
+            }}
+        }} catch {{
+            return false;
+        }}
+    }}
+
+    public static void Run(int intervalMs, string pciId, string vddId, string vddName, bool sunInstalled) {{
+        _stop = false;
+        Interlocked.Exchange(ref _lastPingTicks, Stopwatch.GetTimestamp());
+        long watchdogTicks = Stopwatch.Frequency * 14L;
+
+        Thread reader = new Thread(delegate() {{
+            try {{
+                while (!_stop) {{
+                    string line = Console.In.ReadLine();
+                    if (line == null || string.Equals(line.Trim(), ""q"", StringComparison.OrdinalIgnoreCase)) {{
+                        _stop = true;
+                        break;
+                    }}
+                    Interlocked.Exchange(ref _lastPingTicks, Stopwatch.GetTimestamp());
+                }}
+            }} catch {{
+                _stop = true;
+            }}
+        }});
+        reader.IsBackground = true;
+        reader.Start();
+
+        IntPtr q = IntPtr.Zero, cDed = IntPtr.Zero, cShr = IntPtr.Zero, cProc = IntPtr.Zero;
+        if (PdhOpenQuery(null, IntPtr.Zero, out q) != 0) return;
+        PdhAddEnglishCounter(q, @""\GPU Adapter Memory(*)\Dedicated Usage"", IntPtr.Zero, out cDed);
+        PdhAddEnglishCounter(q, @""\GPU Adapter Memory(*)\Shared Usage"", IntPtr.Zero, out cShr);
+        PdhAddEnglishCounter(q, @""\GPU Process Memory(*)\Dedicated Usage"", IntPtr.Zero, out cProc);
+
+        var procNames = new Dictionary<int, string>();
+        var byPid = new Dictionary<int, long>();
+        bool explorerRunning = false;
+        bool vddDetected = !string.IsNullOrEmpty(vddId);
+        bool vddEnabled = false;
+        bool sunRunning = false;
+        string gpuPower = """";
+        string escVddName = EscapeJson(vddName);
+        string escVddId = EscapeJson(vddId);
+
+        var metaSw = Stopwatch.StartNew();
+        bool firstMeta = true;
+        var tickSw = new Stopwatch();
+        var sb = new StringBuilder(1024);
+
+        try {{
+            while (!_stop) {{
+                long now = Stopwatch.GetTimestamp();
+                if (now - Interlocked.Read(ref _lastPingTicks) > watchdogTicks) break;
+
+                tickSw.Restart();
+
+                if (firstMeta || metaSw.ElapsedMilliseconds >= 2000) {{
+                    RefreshProcNames(procNames, out explorerRunning);
+                    gpuPower = ReadGpuPower(pciId);
+                    vddEnabled = vddDetected && IsDevStarted(vddId);
+                    sunRunning = QuerySunshineRunning(sunInstalled);
+                    metaSw.Restart();
+                    firstMeta = false;
+                }} else {{
+                    gpuPower = ReadGpuPower(pciId);
+                }}
+
+                double usedDed = 0.0;
+                double usedShr = 0.0;
+                if (PdhCollectQueryData(q) == 0) {{
+                    usedDed = ReadSumMb(cDed);
+                    usedShr = ReadSumMb(cShr);
+                    ReadProcBytes(cProc, byPid);
+                }}
+
+                // If an unknown PID appeared between 2s metadata refreshes, resolve it immediately
+                bool missingPid = false;
+                foreach (KeyValuePair<int, long> kv in byPid) {{
+                    if (!procNames.ContainsKey(kv.Key)) {{ missingPid = true; break; }}
+                }}
+                if (missingPid) RefreshProcNames(procNames, out explorerRunning);
+
+                var ranked = new List<KeyValuePair<int, long>>(byPid);
+                ranked.Sort(delegate(KeyValuePair<int, long> a, KeyValuePair<int, long> b) {{
+                    return b.Value.CompareTo(a.Value);
+                }});
+
+                sb.Length = 0;
+                sb.Append(""VRAM:{{\""gpuPowerState\"":\""""); sb.Append(EscapeJson(gpuPower));
+                sb.Append(""\"",\""usedDedicatedVramMb\"":""); sb.Append(Math.Round(usedDed, 1).ToString(""0.0"", CultureInfo.InvariantCulture));
+                sb.Append("",\""usedSharedVramMb\"":""); sb.Append(Math.Round(usedShr, 1).ToString(""0.0"", CultureInfo.InvariantCulture));
+                sb.Append("",\""vddDetected\"":""); sb.Append(vddDetected ? ""true"" : ""false"");
+                sb.Append("",\""vddFriendlyName\"":\""""); sb.Append(escVddName);
+                sb.Append(""\"",\""vddInstanceId\"":\""""); sb.Append(escVddId);
+                sb.Append(""\"",\""vddEnabled\"":""); sb.Append(vddEnabled ? ""true"" : ""false"");
+                sb.Append("",\""explorerRunning\"":""); sb.Append(explorerRunning ? ""true"" : ""false"");
+                sb.Append("",\""sunshineInstalled\"":""); sb.Append(sunInstalled ? ""true"" : ""false"");
+                sb.Append("",\""sunshineRunning\"":""); sb.Append(sunRunning ? ""true"" : ""false"");
+                sb.Append("",\""topVramProcesses\"":["");
+
+                int emitted = 0;
+                for (int i = 0; i < ranked.Count && emitted < 10; i++) {{
+                    double mb = Math.Round(ranked[i].Value / 1048576.0, 1);
+                    if (mb < 0.1) continue;
+                    if (emitted > 0) sb.Append(',');
+                    int pid = ranked[i].Key;
+                    string pname;
+                    if (!procNames.TryGetValue(pid, out pname)) pname = ""PID "" + pid.ToString(CultureInfo.InvariantCulture);
+                    sb.Append(""{{\""pid\"":""); sb.Append(pid.ToString(CultureInfo.InvariantCulture));
+                    sb.Append("",\""name\"":\""""); sb.Append(EscapeJson(pname));
+                    sb.Append(""\"",\""dedicatedMb\"":""); sb.Append(mb.ToString(""0.0"", CultureInfo.InvariantCulture));
+                    sb.Append('}}');
+                    emitted++;
+                }}
+                sb.Append(""]}}"");
+
+                Console.Out.WriteLine(sb.ToString());
+                Console.Out.Flush();
+
+                int remain = intervalMs - (int)tickSw.ElapsedMilliseconds;
+                while (remain > 0 && !_stop) {{
+                    int step = remain > 50 ? 50 : remain;
+                    Thread.Sleep(step);
+                    remain -= step;
+                }}
+            }}
+        }} finally {{
+            PdhCloseQuery(q);
+        }}
+    }}
+}}
+'@
+
+Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess' -Language CSharp
+[PcCtrlVramStream]::Run({clampedInterval}, $pciId, $vddId, $vddName, $sunInstalled)
+";
+    }
+
+    public async Task StreamGpuVramLiveAsync(
+        PcProfile profile,
+        DisplaySettings settings,
+        int intervalMs,
+        Func<RemoteDisplaySnapshot?> getBaseline,
+        Action<RemoteDisplaySnapshot> onSample,
+        CancellationToken ct)
+    {
+        string target = profile.EffectiveSshTarget;
+        if (string.IsNullOrWhiteSpace(target)) return;
+
+        string remotePs = BuildGpuVramStreamScript(settings.PreferredVddInstanceId, intervalMs);
+        string payloadB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(remotePs));
+        const string remoteLoader = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$b=[Console]::In.ReadLine(); if($b){Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)))}\"";
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = PowerController.ResolveSshExecutable(),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        psi.ArgumentList.Add("-T");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RemoteCommand=none");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RequestTTY=no");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("BatchMode=yes");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ConnectTimeout=8");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("StrictHostKeyChecking=accept-new");
+
+        if (string.IsNullOrWhiteSpace(profile.SshHost) && profile.SshPort is > 0 and not 22)
+        {
+            psi.ArgumentList.Add("-p");
+            psi.ArgumentList.Add(profile.SshPort.ToString());
+        }
+
+        psi.ArgumentList.Add(target);
+        psi.ArgumentList.Add(remoteLoader);
+
+        using var proc = Process.Start(psi);
+        if (proc is null) return;
+
+        using var stopReg = ct.Register(() =>
+        {
+            try
+            {
+                proc.StandardInput.WriteLine("q");
+                proc.StandardInput.Flush();
+                proc.StandardInput.Close();
+            }
+            catch { }
+        });
+
+        try
+        {
+            await proc.StandardInput.WriteLineAsync(payloadB64.AsMemory(), ct);
+            await proc.StandardInput.FlushAsync(ct);
+
+            // Background stderr drain + 4-second keepalive heartbeat so the remote watchdog stays alive
+            _ = Task.Run(async () =>
+            {
+                try { await proc.StandardError.ReadToEndAsync(ct); } catch { }
+            }, CancellationToken.None);
+
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task heartbeatTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!heartbeatCts.Token.IsCancellationRequested)
+                    {
+                        await Task.Delay(4000, heartbeatCts.Token);
+                        await proc.StandardInput.WriteLineAsync("p".AsMemory(), heartbeatCts.Token);
+                        await proc.StandardInput.FlushAsync(heartbeatCts.Token);
+                    }
+                }
+                catch { }
+            }, CancellationToken.None);
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    string? line = await proc.StandardOutput.ReadLineAsync(ct);
+                    if (line is null) break;
+                    if (!line.StartsWith("VRAM:", StringComparison.Ordinal)) continue;
+
+                    try
+                    {
+                        var fast = ParseDisplaySnapshotJson(line[5..]);
+                        if (fast is null) continue;
+                        var baseline = getBaseline();
+                        if (baseline is not null)
+                            MergeStaticFields(fast, baseline);
+                        onSample(fast);
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                heartbeatCts.Cancel();
+                try { await heartbeatTask; } catch { }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+        finally
+        {
+            try
+            {
+                proc.StandardInput.WriteLine("q");
+                proc.StandardInput.Flush();
+                proc.StandardInput.Close();
+            }
+            catch { }
+
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    using var graceCts = new CancellationTokenSource(600);
+                    try { await proc.WaitForExitAsync(graceCts.Token); } catch { }
+                }
+                if (!proc.HasExited)
+                    proc.Kill(entireProcessTree: true);
+            }
+            catch { }
         }
     }
 

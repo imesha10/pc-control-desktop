@@ -115,37 +115,67 @@ public partial class TrayMenuWindow : Window
     {
         NativeMethods.GetCursorPos(out NativeMethods.POINT pt);
 
-        Left = -10000;
-        Top = -10000;
+        // Show invisibly first so the HWND exists, then move onto the cursor's monitor
+        // so PerMonitorV2 settles on the target monitor's exact DPI before final placement.
+        Opacity = 0;
+        Left = -32000;
+        Top = -32000;
         Show();
         UpdateLayout();
 
-        PresentationSource? source = PresentationSource.FromVisual(this);
-        double dpiX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        double dpiY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-
-        double cursorX = pt.X / dpiX;
-        double cursorY = pt.Y / dpiY;
-
-        Screen screen = Screen.FromPoint(new System.Drawing.Point(pt.X, pt.Y));
-        Rect workArea = new(
-            screen.WorkingArea.Left / dpiX,
-            screen.WorkingArea.Top / dpiY,
-            screen.WorkingArea.Width / dpiX,
-            screen.WorkingArea.Height / dpiY);
-
-        double x = cursorX - ActualWidth + 24;
-        double y = cursorY - ActualHeight + 4;
-
-        if (x < workArea.Left + 4) x = workArea.Left + 4;
-        if (x + ActualWidth > workArea.Right - 4) x = workArea.Right - ActualWidth - 4;
-        if (y < workArea.Top + 4) y = cursorY + 8;
-        if (y + ActualHeight > workArea.Bottom - 4) y = workArea.Bottom - ActualHeight - 4;
-
-        Left = x;
-        Top = y;
-
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero &&
+            NativeMethods.TryGetMonitorWorkAreaAndDpi(pt, out NativeMethods.RECT work, out uint dpiX, out uint dpiY))
+        {
+            // Move into target monitor's coordinates first so WPF updates to that monitor's DPI
+            _ = NativeMethods.SetWindowPos(
+                hwnd, IntPtr.Zero, work.Left, work.Top, 0, 0,
+                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+            UpdateLayout();
+
+            double scaleX = dpiX / 96.0;
+            double scaleY = dpiY / 96.0;
+            int widthPx = (int)Math.Ceiling(ActualWidth * scaleX);
+            int heightPx = (int)Math.Ceiling(ActualHeight * scaleY);
+            int padX = (int)Math.Round(4 * scaleX);
+            int padY = (int)Math.Round(4 * scaleY);
+            int offsetX = (int)Math.Round(24 * scaleX);
+            int offsetY = (int)Math.Round(8 * scaleY);
+
+            int x = pt.X - widthPx + offsetX;
+            int y = pt.Y - heightPx + padY;
+
+            if (x < work.Left + padX) x = work.Left + padX;
+            if (x + widthPx > work.Right - padX) x = work.Right - widthPx - padX;
+            if (y < work.Top + padY) y = pt.Y + offsetY;
+            if (y + heightPx > work.Bottom - padY) y = work.Bottom - heightPx - padY;
+
+            _ = NativeMethods.SetWindowPos(
+                hwnd, IntPtr.Zero, x, y, 0, 0,
+                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+        }
+        else
+        {
+            PresentationSource? source = PresentationSource.FromVisual(this);
+            double dpiScaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            double dpiScaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+            double cursorX = pt.X / dpiScaleX;
+            double cursorY = pt.Y / dpiScaleY;
+            Screen screen = Screen.FromPoint(new System.Drawing.Point(pt.X, pt.Y));
+            Rect workArea = new(
+                screen.WorkingArea.Left / dpiScaleX,
+                screen.WorkingArea.Top / dpiScaleY,
+                screen.WorkingArea.Width / dpiScaleX,
+                screen.WorkingArea.Height / dpiScaleY);
+            double x = Math.Clamp(cursorX - ActualWidth + 24, workArea.Left + 4, Math.Max(workArea.Left + 4, workArea.Right - ActualWidth - 4));
+            double y = cursorY - ActualHeight + 4;
+            if (y < workArea.Top + 4) y = cursorY + 8;
+            if (y + ActualHeight > workArea.Bottom - 4) y = workArea.Bottom - ActualHeight - 4;
+            Left = x;
+            Top = y;
+        }
+
+        Opacity = 1;
         if (hwnd != IntPtr.Zero)
             NativeMethods.SetForegroundWindow(hwnd);
         Activate();

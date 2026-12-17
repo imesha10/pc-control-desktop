@@ -10,6 +10,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using PcControlDesktop.Interop;
 using PcControlDesktop.Models;
 using PcControlDesktop.Services;
@@ -49,7 +50,10 @@ public partial class MainWindow : Window
     private bool _isServicesBusy;
     private bool _isDisplayBusy;
     private bool _isDisplayLivePolling;
-    private bool _displayLiveEnabled = true;
+    private DisplayLivePollMode _displayLiveMode = DisplayLivePollMode.Every5Seconds;
+    private CancellationTokenSource? _displayStreamCts;
+    private int _displayStreamGeneration;
+    private DateTime _lastLiveDotPulseUtc = DateTime.MinValue;
     private bool _isQuitting;
     private bool _suppressInputEvents = true;
     private bool _isLogExpanded;
@@ -69,7 +73,7 @@ public partial class MainWindow : Window
     private bool _isScanningRunningApps;
     private List<DiscoveredRemotePort> _scannedRemotePorts = [];
     private bool _isScanningPorts;
-    private readonly HashSet<string> _collapsedForwardGroups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _expandedForwardGroups = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Dialogs.ScriptConsoleWindow> _openConsoleWindows = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, TunnelRuntimeState>? _demoTunnelStates;
     private RemoteDisplaySnapshot? _displaySnapshot;
@@ -142,7 +146,12 @@ public partial class MainWindow : Window
             HideToastAnimated();
         };
 
-        StateChanged += (_, _) => UpdateDisplayPollingState();
+        StateChanged += (_, _) =>
+        {
+            UpdateMaximizedFrameMargin();
+            UpdateDisplayPollingState();
+        };
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
         PopulateSettingsInputs();
         PopulateBridgeInputs();
@@ -182,6 +191,35 @@ public partial class MainWindow : Window
     {
         base.OnSourceInitialized(e);
         ApplyDwmMica();
+        UpdateMaximizedFrameMargin();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        ApplyDwmMica();
+        UpdateMaximizedFrameMargin();
+        InvalidateMeasure();
+        InvalidateVisual();
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_isQuitting) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isQuitting) return;
+            NativeMethods.EnsureWindowOnScreen(this);
+            ApplyDwmMica();
+            UpdateMaximizedFrameMargin();
+            InvalidateMeasure();
+            InvalidateVisual();
+        });
+    }
+
+    private void UpdateMaximizedFrameMargin()
+    {
+        RootWindowGrid.Margin = NativeMethods.GetMaximizedFrameThickness(this);
     }
 
     public void RefreshWindowTheme()
@@ -193,6 +231,7 @@ public partial class MainWindow : Window
         ApplyPowerStateVisuals();
         RenderPinnedServicesOnHome();
         RenderWindowsServiceCards();
+        RenderRemoteBrowserResults();
         RenderScriptServiceCards();
         RenderRemoteKeysPanel();
         RefreshBridgeUi();
@@ -236,6 +275,10 @@ public partial class MainWindow : Window
     {
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+
+        NativeMethods.EnsureWindowOnScreen(this);
+        ApplyDwmMica();
+        UpdateMaximizedFrameMargin();
 
         _tunnel.SetWindowVisible(true);
         _ = _tunnel.ProbeAllActiveAsync();
@@ -282,8 +325,10 @@ public partial class MainWindow : Window
         if (_isQuitting) return;
         _isQuitting = true;
 
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _pollTimer.Stop();
         _displayPollTimer.Stop();
+        StopDisplayStream();
         _uptimeTimer.Stop();
         _toastTimer.Stop();
         _powerActionCts?.Cancel();
@@ -465,9 +510,12 @@ public partial class MainWindow : Window
 
                 if (alsoRefreshServices && !_isServicesBusy)
                     _ = RefreshAllServicesAsync(quiet: true);
+
+                UpdateDisplayPollingState();
             }
             else if (probe.State == PcState.Offline)
             {
+                StopDisplayStream();
                 _wakeKeepAwake = false;
                 _sleepPolicyLoadedOnce = false;
                 if (_keepAwake.IsRequested)
@@ -1652,6 +1700,7 @@ public partial class MainWindow : Window
         ApplyPowerStateVisuals();
         RenderPinnedServicesOnHome();
         RenderWindowsServiceCards();
+        RenderRemoteBrowserResults();
         RenderScriptServiceCards();
         RenderRemoteKeysPanel();
         RefreshBridgeUi();

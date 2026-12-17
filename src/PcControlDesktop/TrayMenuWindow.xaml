@@ -148,7 +148,7 @@
 
             <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnQuitClick">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7E8;" FontSize="12" Foreground="{DynamicResource DangerAccentBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xF3B1;" FontSize="12" Foreground="{DynamicResource DangerAccentBrush}" Width="20" VerticalAlignment="Center" />
                     <TextBlock Text="Quit PC Control Desktop" Foreground="{DynamicResource DangerAccentBrush}" FontWeight="SemiBold" VerticalAlignment="Center" />
                 </StackPanel>
             </Button>

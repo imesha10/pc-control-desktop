@@ -613,4 +613,26 @@ public sealed class CoreTests
         Assert.True(imported.KeepAwake.AutoKeepAwakeOnWake);
         Assert.False(imported.KeepAwake.AutoKeepAwakeWithBridge);
     }
+
+    [Fact]
+    public void RemoteDisplayController_Builds100msPdhStreamScriptAndParsesVramFrame()
+    {
+        string script = RemoteDisplayController.BuildGpuVramStreamScript(string.Empty, 100);
+        Assert.Contains("PcCtrlVramStream", script);
+        Assert.Contains("PdhCollectQueryData", script);
+        Assert.Contains("A45C254E-DF1C-4EFD-8020-67D146A850E0", script);
+        Assert.Contains("[PcCtrlVramStream]::Run(100,", script);
+
+        // Clamps extreme values safely into [100, 5000]
+        string clampedFast = RemoteDisplayController.BuildGpuVramStreamScript(string.Empty, 10);
+        Assert.Contains("[PcCtrlVramStream]::Run(100,", clampedFast);
+
+        const string sampleLine = "{\"gpuPowerState\":\"D0\",\"usedDedicatedVramMb\":23.6,\"usedSharedVramMb\":6.1,\"vddDetected\":true,\"vddFriendlyName\":\"Virtual Display Driver\",\"vddInstanceId\":\"ROOT\\\\DISPLAY\\\\0000\",\"vddEnabled\":false,\"explorerRunning\":false,\"sunshineInstalled\":true,\"sunshineRunning\":false,\"topVramProcesses\":[{\"pid\":1812,\"name\":\"LogonUI\",\"dedicatedMb\":11.6},{\"pid\":1820,\"name\":\"dwm\",\"dedicatedMb\":9.8}]}";
+        var snap = RemoteDisplayController.ParseDisplaySnapshotJson(sampleLine);
+        Assert.NotNull(snap);
+        Assert.Equal("D0", snap!.GpuPowerState);
+        Assert.Equal(23.6, snap.UsedDedicatedVramMb);
+        Assert.Equal(2, snap.TopVramProcesses.Count);
+        Assert.Equal("LogonUI", snap.TopVramProcesses[0].Name);
+    }
 }

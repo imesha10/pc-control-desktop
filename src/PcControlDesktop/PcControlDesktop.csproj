@@ -7,7 +7,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
-    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>Assets\Icons\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>PcControlDesktop</AssemblyName>
@@ -15,10 +14,11 @@
     <Product>PC Control Desktop</Product>
     <Company>imesha10</Company>
     <Description>Unified Windows 11 control hub for Wake-on-LAN, SSH power controls, Windows services, local AI server launchers, and loopback SSH port forwarding.</Description>
-    <Version>1.7.1</Version>
-    <AssemblyVersion>1.7.1.0</AssemblyVersion>
-    <FileVersion>1.7.1.0</FileVersion>
-    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <Version>1.7.2</Version>
+    <AssemblyVersion>1.7.2.0</AssemblyVersion>
+    <FileVersion>1.7.2.0</FileVersion>
+    <!-- WPF requires PerMonitorV2 in app.manifest; suppress WinForms-only WFO0003 false positive -->
+    <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>
     <DefaultItemExcludes>$(DefaultItemExcludes);tools\**;tests\**;dist\**;docs\**;installer\**</DefaultItemExcludes>
   </PropertyGroup>
 
