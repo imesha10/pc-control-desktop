@@ -289,18 +289,22 @@ public sealed class PowerController
             : new CommandResult(false, "Failed to send Wake-on-LAN packet on any active network adapter.");
     }
 
+    internal static string BuildLinuxSudoSystemctlPreflight(string action) =>
+        $"sudo -n /usr/bin/systemctl --version >/dev/null 2>&1 || sudo -n true >/dev/null 2>&1 || sudo -n -l 2>/dev/null | grep -Eq 'NOPASSWD:.*(ALL|/systemctl([[:space:]]+{action}|[[:space:]]*,|[[:space:]]*$))'";
+
     public async Task<CommandResult> SleepAsync(PcProfile profile, CancellationToken ct)
     {
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
-            const string script = """
+            string preflight = BuildLinuxSudoSystemctlPreflight("suspend");
+            string script = $"""
 set -euo pipefail
 state="$(systemctl is-enabled suspend.target 2>/dev/null || true)"
 if [ "$state" = "masked" ]; then
   echo "ERR:suspend.target is masked on this Linux host. Unmask it or use Shut Down / Restart." >&2
   exit 1
 fi
-if sudo -n true 2>/dev/null; then
+if ({preflight}); then
   nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl suspend' >/dev/null 2>&1 </dev/null &
   echo "Sleep command sent (Linux suspend — WoL stays armed)."
 else
@@ -328,9 +332,10 @@ fi
     {
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
-            const string script = """
+            string preflight = BuildLinuxSudoSystemctlPreflight("poweroff");
+            string script = $"""
 set -euo pipefail
-if ! sudo -n true 2>/dev/null; then
+if ! ({preflight}); then
   echo "Passwordless sudo is not configured for systemctl poweroff on this Linux host." >&2
   exit 1
 fi
@@ -347,9 +352,10 @@ echo "Full poweroff command sent (Linux)."
     {
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
-            const string script = """
+            string preflight = BuildLinuxSudoSystemctlPreflight("reboot");
+            string script = $"""
 set -euo pipefail
-if ! sudo -n true 2>/dev/null; then
+if ! ({preflight}); then
   echo "Passwordless sudo is not configured for systemctl reboot on this Linux host." >&2
   exit 1
 fi

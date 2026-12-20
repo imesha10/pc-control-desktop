@@ -794,5 +794,10 @@ public sealed class CoreTests
 
         string linuxRel = RemoteKeepAwakeService.BuildLinuxReleaseLeaseScript();
         Assert.Contains("RELEASED", linuxRel);
+
+        // Scoped sudoers preflight must check /usr/bin/systemctl directly (not just `sudo -n true`)
+        string poweroffCheck = PowerController.BuildLinuxSudoSystemctlPreflight("poweroff");
+        Assert.Contains("sudo -n /usr/bin/systemctl --version", poweroffCheck);
+        Assert.Contains("poweroff", poweroffCheck);
     }
 }
