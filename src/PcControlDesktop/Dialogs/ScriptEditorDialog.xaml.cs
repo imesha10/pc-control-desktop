@@ -137,7 +137,7 @@ public partial class ScriptEditorDialog : Window
         // Try to extract a referenced script filename from StartCommand (e.g. -File "start.ps1")
         var m = System.Text.RegularExpressions.Regex.Match(
             cmd,
-            @"""([^""]+\.(?:ps1|bat|cmd|py|js|mjs|exe|lnk))""|([^\s""]+\.(?:ps1|bat|cmd|py|js|mjs|exe|lnk))",
+            @"""([^""]+\.(?:ps1|bat|cmd|sh|py|js|mjs|exe|lnk))""|([^\s""]+\.(?:ps1|bat|cmd|sh|py|js|mjs|exe|lnk))",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
         if (m.Success)

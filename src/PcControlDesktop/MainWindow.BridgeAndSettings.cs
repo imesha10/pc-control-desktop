@@ -1533,6 +1533,7 @@ public partial class MainWindow
         SaveConfigSafe();
         PopulateSettingsInputs();
         ApplyProfileToUi();
+        RefreshHostSwitcherButton();
         ShowBanner(BannerKind.Success, $"Saved profile for '{p.DisplayName}'.");
         AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Settings", $"Saved profile ({p.DisplayName} · {p.HostIp})."));
 

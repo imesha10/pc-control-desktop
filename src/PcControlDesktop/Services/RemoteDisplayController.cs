@@ -222,9 +222,88 @@ if ($OutFile) {
 }
 """;
 
+    // Strict C# 5.0 helper run via a one-shot NT AUTHORITY\SYSTEM Scheduled Task to send
+    // SC_MONITORPOWER onto Session 1 WinSta0\Winlogon AND WinSta0\Default — works even when
+    // Windows is sitting at the Lock / Sign-in screen with no active interactive user session!
+    private const string SystemConsoleMonitorPowerPs = """
+param([int]$PowerParam = 2)
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PcCtrlSysMonPower {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+        public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute; public int dwFlags;
+        public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2;
+        public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr hProc, uint access, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool DuplicateTokenEx(IntPtr hExisting, uint access, IntPtr attrs, int impLevel, int tokType, out IntPtr hNew);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr hTok, int infoClass, ref uint info, uint len);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessAsUserW(IntPtr hTok, string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+    static void LaunchOnDesktop(IntPtr primaryTok, string desktop, string cmd) {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(si);
+        si.lpDesktop = desktop;
+        si.dwFlags = 1; // STARTF_USESHOWWINDOW
+        si.wShowWindow = 0; // SW_HIDE
+        PROCESS_INFORMATION pi;
+        if (CreateProcessAsUserW(primaryTok, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x08000000u, IntPtr.Zero, null, ref si, out pi)) {
+            WaitForSingleObject(pi.hProcess, 3000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+
+    public static bool Dispatch(int powerParam) {
+        uint sess = WTSGetActiveConsoleSessionId();
+        if (sess == 0xFFFFFFFFu) sess = 1u;
+        IntPtr selfTok = IntPtr.Zero;
+        IntPtr dupTok = IntPtr.Zero;
+        try {
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0002u | 0x0008u | 0x0080u | 0x0001u, out selfTok)) return false;
+            if (!DuplicateTokenEx(selfTok, 0x000F01FFu, IntPtr.Zero, 2, 1, out dupTok)) return false;
+            if (!SetTokenInformation(dupTok, 12, ref sess, 4)) return false; // TokenSessionId = 12
+
+            string inner = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class M { " +
+                "[DllImport(\"user32.dll\")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r); " +
+                "[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f); " +
+                "[DllImport(\"user32.dll\")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e); }'; " +
+                (powerParam < 0 ? "[M]::SetThreadExecutionState(0x00000003u) | Out-Null; " : "") +
+                "$r=[IntPtr]::Zero; [void][M]::SendMessageTimeout([IntPtr]0xFFFF, 0x0112, [IntPtr]0xF170, [IntPtr](" + powerParam + "), 2, 1200, [ref]$r)" +
+                (powerParam < 0 ? "; [M]::mouse_event(1,0,0,0,[UIntPtr]::Zero)" : "");
+            string b64 = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(inner));
+            string cmd = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + b64;
+            LaunchOnDesktop(dupTok, @"WinSta0\Winlogon", cmd);
+            LaunchOnDesktop(dupTok, @"WinSta0\Default", cmd);
+            return true;
+        } finally {
+            if (dupTok != IntPtr.Zero) CloseHandle(dupTok);
+            if (selfTok != IntPtr.Zero) CloseHandle(selfTok);
+        }
+    }
+}
+'@
+[void][PcCtrlSysMonPower]::Dispatch($PowerParam)
+""";
+
     private static string BuildCommonPsFunctions(string preferredVddInstanceId)
     {
         string innerB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(Session1DisplayHelperPs));
+        string sysMonB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(SystemConsoleMonitorPowerPs));
         string prefEsc = PowerController.EscapePsSingleQuoted(preferredVddInstanceId?.Trim() ?? string.Empty);
 
         return $@"
@@ -237,6 +316,91 @@ function Test-InteractiveConsoleSession {{
         $q = (& quser.exe 2>$null) -join ""`n""
         return ($q -match 'console' -and $q -match 'Active')
     }} catch {{ return $false }}
+}}
+
+function Get-ConsoleDisplayState {{
+    try {{
+        if (-not ('PcCtrlDispState' -as [type])) {{
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PcCtrlDispState {{
+    [StructLayout(LayoutKind.Sequential)]
+    struct DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {{
+        public IntPtr Callback;
+        public IntPtr Context;
+    }}
+    [StructLayout(LayoutKind.Sequential)]
+    struct POWERBROADCAST_SETTING {{
+        public Guid PowerSetting;
+        public uint DataLength;
+        public uint Data;
+    }}
+    delegate uint DeviceNotifyCallbackRoutine(IntPtr ctx, uint type, IntPtr setting);
+
+    [DllImport(""powrprof.dll"")]
+    static extern uint PowerSettingRegisterNotification(ref Guid settingGuid, uint flags, ref DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS recipient, out IntPtr handle);
+    [DllImport(""powrprof.dll"")]
+    static extern uint PowerSettingUnregisterNotification(IntPtr handle);
+
+    static int _lastState = -1;
+    static DeviceNotifyCallbackRoutine _cb;
+
+    static uint OnNotify(IntPtr ctx, uint type, IntPtr setting) {{
+        if (type == 0x8013u && setting != IntPtr.Zero) {{
+            POWERBROADCAST_SETTING pbs = (POWERBROADCAST_SETTING)Marshal.PtrToStructure(setting, typeof(POWERBROADCAST_SETTING));
+            if (pbs.DataLength >= 4) _lastState = (int)pbs.Data;
+        }}
+        return 0;
+    }}
+
+    public static int Query() {{
+        _lastState = -1;
+        Guid g = new Guid(""6fe69556-704a-47a0-8f24-c28d936fda47"");
+        _cb = new DeviceNotifyCallbackRoutine(OnNotify);
+        DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS p = new DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS();
+        p.Callback = Marshal.GetFunctionPointerForDelegate(_cb);
+        p.Context = IntPtr.Zero;
+        IntPtr h = IntPtr.Zero;
+        if (PowerSettingRegisterNotification(ref g, 2u, ref p, out h) == 0 && h != IntPtr.Zero) {{
+            for (int i = 0; i < 15 && _lastState < 0; i++) System.Threading.Thread.Sleep(20);
+            PowerSettingUnregisterNotification(h);
+        }}
+        return _lastState;
+    }}
+}}
+'@ -ErrorAction SilentlyContinue
+        }}
+        $val = [PcCtrlDispState]::Query()
+        if ($val -ge 0) {{ return [int]$val }}
+    }} catch {{}}
+    return $null
+}}
+
+function Invoke-SystemConsoleMonitorPower([bool]$turnOn) {{
+    $paramVal = if ($turnOn) {{ -1 }} else {{ 2 }}
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $helperPs = Join-Path $env:TEMP ""pccontrol_sysmon_$tag.ps1""
+    $taskName = ""PcControlSysMon_$tag""
+    try {{
+        [System.IO.File]::WriteAllBytes($helperPs, [Convert]::FromBase64String('{sysMonB64}'))
+        $argStr = ""-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `""$helperPs`"" -PowerParam $paramVal""
+        $actObj = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argStr
+        $prin   = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $sett   = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName $taskName -Action $actObj -Principal $prin -Settings $sett -Force | Out-Null
+        Start-ScheduledTask -TaskName $taskName
+        for ($i = 0; $i -lt 30; $i++) {{
+            Start-Sleep -Milliseconds 200
+            $info = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if (-not $info -or $info.State -ne 'Running') {{ break }}
+        }}
+    }} catch {{}}
+    finally {{
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $helperPs -Force -ErrorAction SilentlyContinue
+    }}
 }}
 
 function Invoke-Session1DisplayAction([string]$action, [bool]$wantJson = $true) {{
@@ -411,39 +575,43 @@ function Build-DisplaySnapshotObject([object[]]$activeDisplaysOverride = $null) 
     $gpu = Get-PrimaryGpuInfo
     $allDispDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
     $gpuPower = Get-PrimaryGpuPowerState $allDispDevs
+    $consoleDispState = Get-ConsoleDisplayState
     $usedDed = 0.0
     $usedShr = 0.0
     $topProcs = @()
-    try {{
-        $allSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
-        $byPid = @{{}}
-        foreach ($s in $allSamples) {{
-            if ($s.CookedValue -le 0) {{ continue }}
-            if ($s.Path -like '*\gpu adapter memory(*)\dedicated usage') {{
-                $usedDed += ([double]$s.CookedValue / 1MB)
-            }} elseif ($s.Path -like '*\gpu adapter memory(*)\shared usage') {{
-                $usedShr += ([double]$s.CookedValue / 1MB)
-            }} elseif ($s.Path -like '*\gpu process memory(*)\dedicated usage' -and $s.InstanceName -match 'pid_(\d+)_') {{
-                $p = [int]$Matches[1]
-                if (-not $byPid.ContainsKey($p)) {{ $byPid[$p] = 0L }}
-                $byPid[$p] += [long]$s.CookedValue
-            }}
-        }}
-        if ($byPid.Count -gt 0) {{
-            $procMap = @{{}}
-            Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
-            $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
-                $mb = [Math]::Round($_.Value / 1MB, 1)
-                if ($mb -ge 0.1) {{
-                    [PSCustomObject]@{{
-                        pid         = [int]$_.Key
-                        name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
-                        dedicatedMb = $mb
-                    }}
+    # Short-circuit BEFORE Get-Counter whenever GPU is in D3 sleep so polling can never wake D3 -> D0!
+    if ($gpuPower -ne 'D3') {{
+        try {{
+            $allSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+            $byPid = @{{}}
+            foreach ($s in $allSamples) {{
+                if ($s.CookedValue -le 0) {{ continue }}
+                if ($s.Path -like '*\gpu adapter memory(*)\dedicated usage') {{
+                    $usedDed += ([double]$s.CookedValue / 1MB)
+                }} elseif ($s.Path -like '*\gpu adapter memory(*)\shared usage') {{
+                    $usedShr += ([double]$s.CookedValue / 1MB)
+                }} elseif ($s.Path -like '*\gpu process memory(*)\dedicated usage' -and $s.InstanceName -match 'pid_(\d+)_') {{
+                    $p = [int]$Matches[1]
+                    if (-not $byPid.ContainsKey($p)) {{ $byPid[$p] = 0L }}
+                    $byPid[$p] += [long]$s.CookedValue
                 }}
-            }})
-        }}
-    }} catch {{}}
+            }}
+            if ($byPid.Count -gt 0) {{
+                $procMap = @{{}}
+                Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
+                $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
+                    $mb = [Math]::Round($_.Value / 1MB, 1)
+                    if ($mb -ge 0.1) {{
+                        [PSCustomObject]@{{
+                            pid         = [int]$_.Key
+                            name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
+                            dedicatedMb = $mb
+                        }}
+                    }}
+                }})
+            }}
+        }} catch {{}}
+    }}
 
     $vdd = Find-VddDevice
     $vddDetected = ($null -ne $vdd)
@@ -475,6 +643,7 @@ function Build-DisplaySnapshotObject([object[]]$activeDisplaysOverride = $null) 
         totalVramMb              = [Math]::Round($gpu.TotalMb, 0)
         usedDedicatedVramMb      = [Math]::Round($usedDed, 1)
         usedSharedVramMb         = [Math]::Round($usedShr, 1)
+        consoleDisplayState      = $consoleDispState
         vddDetected              = $vddDetected
         vddFriendlyName          = if ($vddDetected) {{ [string]$vdd.FriendlyName }} else {{ '' }}
         vddInstanceId            = if ($vddDetected) {{ [string]$vdd.InstanceId }} else {{ '' }}
@@ -493,11 +662,391 @@ function Build-DisplaySnapshotObject([object[]]$activeDisplaysOverride = $null) 
 ";
     }
 
+    // -------------------------------------------------------------------------
+    // Linux / Ubuntu Display (gdm3 / sddm / lightdm) & GPU VRAM (sysfs / fdinfo)
+    // -------------------------------------------------------------------------
+
+    internal static string BuildLinuxDisplaySnapshotPython(bool fastOnly)
+    {
+        string fastFlag = fastOnly ? "True" : "False";
+        return $@"
+import glob, json, os, re, subprocess
+
+FAST_ONLY = {fastFlag}
+
+def read_text(path):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+def run(cmd, timeout=3):
+    try:
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout).strip()
+    except Exception:
+        return ''
+
+def parse_size_bytes(val):
+    m = re.match(r'^\s*(\d+(?:\.\d+)?)\s*(B|KiB|KB|MiB|MB|GiB|GB)?\s*$', val, re.IGNORECASE)
+    if not m:
+        return 0
+    num = float(m.group(1))
+    unit = (m.group(2) or 'B').lower()
+    if unit in ('kib', 'kb'): return int(num * 1024)
+    if unit in ('mib', 'mb'): return int(num * 1048576)
+    if unit in ('gib', 'gb'): return int(num * 1073741824)
+    return int(num)
+
+def get_total_vram_mb(dev_path):
+    mt = read_text(os.path.join(dev_path, 'mem_info_vram_total'))
+    if mt.isdigit() and int(mt) > 0:
+        return round(int(mt) / 1048576.0, 0)
+    res_text = read_text(os.path.join(dev_path, 'resource'))
+    best = 0
+    for line in res_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3: continue
+        try:
+            start, end, flags = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
+        except ValueError:
+            continue
+        if end <= start: continue
+        size = end - start + 1
+        if not (flags & 0x0100) and (flags & 0x2000) and size >= 536870912 and size > best:
+            best = size
+    return round(best / 1048576.0, 0) if best > 0 else 0.0
+
+def get_primary_card():
+    cards = sorted(c for c in glob.glob('/sys/class/drm/card[0-9]*') if '-' not in os.path.basename(c))
+    chosen = None
+    for card in cards:
+        dev = os.path.join(card, 'device')
+        if not os.path.isdir(dev): continue
+        vendor = read_text(os.path.join(dev, 'vendor')).lower()
+        if vendor in ('0x8086', '0x10de', '0x1002'):
+            chosen = (card, dev, vendor)
+            if vendor != '0x8086' or get_total_vram_mb(dev) >= 1024:
+                break
+    return chosen
+
+gpu_stat = None
+if os.path.exists('/usr/local/bin/pccontrol-gpu-stat'):
+    out = run(['sudo', '-n', '/usr/local/bin/pccontrol-gpu-stat'], timeout=3)
+    if out.startswith('{{'):
+        try:
+            gpu_stat = json.loads(out)
+        except Exception:
+            gpu_stat = None
+
+card_info = get_primary_card()
+gpu_name = ''
+gpu_power = ''
+total_mb = 0.0
+used_ded = 0.0
+used_shr = 0.0
+top_procs = []
+
+if gpu_stat is not None:
+    gpu_power = gpu_stat.get('gpuPowerState', '')
+    total_mb = float(gpu_stat.get('totalVramMb', 0.0) or 0.0)
+    used_ded = float(gpu_stat.get('usedDedicatedVramMb', 0.0) or 0.0)
+    used_shr = float(gpu_stat.get('usedSharedVramMb', 0.0) or 0.0)
+    top_procs = gpu_stat.get('topVramProcesses', []) or []
+elif card_info is not None:
+    _card, dev_path, vendor = card_info
+    total_mb = get_total_vram_mb(dev_path)
+    rt = read_text(os.path.join(dev_path, 'power', 'runtime_status')).lower()
+    ps = read_text(os.path.join(dev_path, 'power_state')).upper()
+    if rt == 'suspended' or ps.startswith('D3'):
+        gpu_power = 'D3'
+    else:
+        gpu_power = 'D0' if ps == 'D0' else (ps or 'D0')
+        pdev = os.path.basename(os.path.realpath(dev_path))
+        clients = {{}}
+        for fp in glob.glob('/proc/[0-9]*/fdinfo/*'):
+            try:
+                t = open(fp, encoding='utf-8', errors='replace').read()
+            except OSError:
+                continue
+            if 'drm-driver:' not in t: continue
+            kv = dict((l.split(':', 1)[0].strip(), l.split(':', 1)[1].strip()) for l in t.splitlines() if l.startswith('drm-') and ':' in l)
+            if kv.get('drm-pdev') and kv.get('drm-pdev') != pdev: continue
+            cid = kv.get('drm-client-id', '')
+            if not cid: continue
+            pid = int(fp.split('/')[2])
+            vb = 0
+            for vk in ('drm-resident-vram0', 'drm-resident-local0', 'drm-resident-vram', 'drm-memory-vram'):
+                if vk in kv:
+                    vb = parse_size_bytes(kv[vk]); break
+            gb = 0
+            for gk in ('drm-resident-gtt', 'drm-memory-gtt'):
+                if gk in kv:
+                    gb = parse_size_bytes(kv[gk]); break
+            key = (kv.get('drm-pdev') or pdev, cid)
+            comm = read_text(f'/proc/{{pid}}/comm') or f'PID {{pid}}'
+            if key not in clients or pid > clients[key]['pid']:
+                clients[key] = {{'pid': pid, 'name': comm, 'vram': vb, 'gtt': gb}}
+        by_pid = {{}}
+        tb = tg = 0
+        for c in clients.values():
+            tb += c['vram']; tg += c['gtt']
+            if c['vram'] > 0:
+                by_pid.setdefault(c['pid'], {{'pid': c['pid'], 'name': c['name'], 'bytes': 0}})['bytes'] += c['vram']
+        mu = read_text(os.path.join(dev_path, 'mem_info_vram_used'))
+        if mu.isdigit() and int(mu) > tb: tb = int(mu)
+        used_ded = round(tb / 1048576.0, 1)
+        used_shr = round(tg / 1048576.0, 1)
+        top_procs = [{{'pid': v['pid'], 'name': v['name'], 'dedicatedMb': round(v['bytes'] / 1048576.0, 1)}} for v in sorted(by_pid.values(), key=lambda x: x['bytes'], reverse=True)[:10] if v['bytes'] >= 104857]
+
+# Display Manager status
+dm_name = ''
+dm_running = False
+for cand in ('gdm3', 'gdm', 'sddm', 'lightdm'):
+    st = run(['systemctl', 'is-active', cand])
+    if st == 'active':
+        dm_name, dm_running = cand, True
+        break
+    if not dm_name:
+        lf = run(['systemctl', 'list-unit-files', f'{{cand}}.service', '--no-legend'])
+        if lf.startswith(f'{{cand}}.service'):
+            dm_name = cand
+
+# Sunshine status
+sun_installed = False
+sun_running = False
+for scope_args in ([], ['--user']):
+    lf = run(['systemctl'] + scope_args + ['list-unit-files', 'sunshine.service', '--no-legend'])
+    if 'sunshine.service' in lf:
+        sun_installed = True
+        if run(['systemctl'] + scope_args + ['is-active', 'sunshine.service']) == 'active':
+            sun_running = True
+            break
+
+payload = {{
+    'isLinux': True,
+    'gpuPowerState': gpu_power,
+    'totalVramMb': total_mb,
+    'usedDedicatedVramMb': used_ded,
+    'usedSharedVramMb': used_shr,
+    'displayManagerName': dm_name or 'gdm3',
+    'displayManagerRunning': dm_running,
+    'explorerRunning': dm_running,
+    'vddDetected': False,
+    'vddEnabled': False,
+    'sunshineInstalled': sun_installed,
+    'sunshineRunning': sun_running,
+    'topVramProcesses': top_procs
+}}
+
+if not FAST_ONLY:
+    if card_info is not None:
+        _c, dev_path, _v = card_info
+        bdf = os.path.basename(os.path.realpath(dev_path))
+        lp = run(['lspci', '-s', bdf])
+        if ':' in lp:
+            desc = lp.split(':', 2)[-1].strip()
+            desc = re.sub(r'\s*\(rev [^)]+\)\s*$', '', desc)
+            if 'DG2 [Arc A770]' in desc:
+                desc = 'Intel(R) Arc(TM) A770 Graphics'
+            gpu_name = desc
+    if not gpu_name:
+        nvs = run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'])
+        if nvs: gpu_name = nvs.splitlines()[0].strip()
+
+    default_target = run(['systemctl', 'get-default'])
+    active_displays = []
+    phys_conn = False
+    phys_name = ''
+    disp_state = 0
+    if card_info is not None:
+        card_base = os.path.basename(card_info[0])
+        for conn in sorted(glob.glob(f'/sys/class/drm/{{card_base}}-*')):
+            cname = os.path.basename(conn)
+            status = read_text(os.path.join(conn, 'status'))
+            enabled = read_text(os.path.join(conn, 'enabled'))
+            dpms = read_text(os.path.join(conn, 'dpms'))
+            short = cname.replace(card_base + '-', '')
+            if status == 'connected':
+                phys_conn = True
+                if not phys_name: phys_name = short
+            if dpms.lower() == 'on' and enabled == 'enabled':
+                disp_state = 1
+            if enabled == 'enabled' or (dm_running and status == 'connected'):
+                mode = read_text(os.path.join(conn, 'modes')).splitlines()
+                w = h = 0
+                if mode:
+                    mm = re.match(r'(\d+)x(\d+)', mode[0])
+                    if mm: w, h = int(mm.group(1)), int(mm.group(2))
+                active_displays.append({{
+                    'gdiName': short,
+                    'friendlyName': f'{{short}} (DRM)',
+                    'isVirtual': False,
+                    'active': enabled == 'enabled',
+                    'primary': len(active_displays) == 0,
+                    'width': w,
+                    'height': h,
+                    'refreshHz': 0
+                }})
+    payload.update({{
+        'gpuName': gpu_name or 'Linux GPU',
+        'systemdDefaultTarget': default_target,
+        'physicalMonitorConnected': phys_conn,
+        'physicalMonitorName': phys_name,
+        'consoleDisplayState': disp_state if card_info is not None else None,
+        'interactiveSessionActive': dm_running,
+        'activeDisplays': active_displays
+    }})
+
+print(json.dumps(payload))
+";
+    }
+
+    internal static string BuildLinuxGpuVramStreamPython(int intervalMs)
+    {
+        int clamped = Math.Clamp(intervalMs, 100, 5000);
+        return $@"
+import glob, json, os, re, subprocess, sys, threading, time
+
+INTERVAL = {clamped} / 1000.0
+stop_flag = False
+last_ping = time.monotonic()
+
+def reader():
+    global stop_flag, last_ping
+    try:
+        for line in sys.stdin:
+            if line.strip().lower() == 'q':
+                stop_flag = True
+                break
+            last_ping = time.monotonic()
+    except Exception:
+        stop_flag = True
+
+threading.Thread(target=reader, daemon=True).start()
+
+def read_text(p):
+    try:
+        with open(p, 'r', encoding='utf-8', errors='replace') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+def run(cmd):
+    try:
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+    except Exception:
+        return ''
+
+def get_card_dev():
+    for c in sorted(glob.glob('/sys/class/drm/card[0-9]*')):
+        if '-' in os.path.basename(c): continue
+        d = os.path.join(c, 'device')
+        if read_text(os.path.join(d, 'vendor')).lower() in ('0x8086', '0x10de', '0x1002'):
+            return d
+    return None
+
+dev_path = get_card_dev()
+has_helper = os.path.exists('/usr/local/bin/pccontrol-gpu-stat')
+dm_name = 'gdm3'
+dm_running = False
+sun_installed = False
+sun_running = False
+last_meta = 0.0
+
+while not stop_flag:
+    now = time.monotonic()
+    if now - last_ping > 14.0:
+        break
+    t0 = now
+
+    if last_meta == 0.0 or (now - last_meta) >= 2.0:
+        dm_running = False
+        for cand in ('gdm3', 'gdm', 'sddm', 'lightdm'):
+            if run(['systemctl', 'is-active', cand]) == 'active':
+                dm_name, dm_running = cand, True
+                break
+        sun_running = False
+        if sun_installed:
+            sun_running = run(['systemctl', '--user', 'is-active', 'sunshine.service']) == 'active' or run(['systemctl', 'is-active', 'sunshine.service']) == 'active'
+        last_meta = now
+
+    gpu_power = ''
+    ded_mb = 0.0
+    shr_mb = 0.0
+    procs = []
+    # Check PCI PM sysfs FIRST — never call helper/fdinfo while suspended in D3!
+    if dev_path:
+        rt = read_text(os.path.join(dev_path, 'power', 'runtime_status')).lower()
+        ps = read_text(os.path.join(dev_path, 'power_state')).upper()
+        if rt == 'suspended' or ps.startswith('D3'):
+            gpu_power = 'D3'
+        else:
+            gpu_power = 'D0' if ps == 'D0' else (ps or 'D0')
+            if has_helper:
+                out = run(['sudo', '-n', '/usr/local/bin/pccontrol-gpu-stat'])
+                if out.startswith('{{'):
+                    try:
+                        d = json.loads(out)
+                        gpu_power = d.get('gpuPowerState', gpu_power)
+                        ded_mb = float(d.get('usedDedicatedVramMb', 0.0) or 0.0)
+                        shr_mb = float(d.get('usedSharedVramMb', 0.0) or 0.0)
+                        procs = d.get('topVramProcesses', []) or []
+                    except Exception:
+                        pass
+
+    frame = {{
+        'isLinux': True,
+        'gpuPowerState': gpu_power,
+        'usedDedicatedVramMb': ded_mb,
+        'usedSharedVramMb': shr_mb,
+        'displayManagerName': dm_name,
+        'displayManagerRunning': dm_running,
+        'explorerRunning': dm_running,
+        'vddDetected': False,
+        'vddEnabled': False,
+        'sunshineInstalled': sun_installed,
+        'sunshineRunning': sun_running,
+        'topVramProcesses': procs
+    }}
+    sys.stdout.write('VRAM:' + json.dumps(frame) + '\n')
+    sys.stdout.flush()
+
+    remain = INTERVAL - (time.monotonic() - t0)
+    while remain > 0 and not stop_flag:
+        step = min(0.05, remain)
+        time.sleep(step)
+        remain -= step
+";
+    }
+
     public async Task<DisplayQueryResult> QueryDisplaySnapshotAsync(
         PcProfile profile,
         DisplaySettings settings,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string py = BuildLinuxDisplaySnapshotPython(fastOnly: false);
+            string pyB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(py));
+            var (lOk, lOut, lErr) = await PowerController.RunRemoteBashAsync(
+                profile, $"python3 -c \"import base64; exec(base64.b64decode('{pyB64}').decode('utf-8'))\"", 20, ct);
+            if (!lOk)
+                return new DisplayQueryResult(false, lErr, null);
+
+            try
+            {
+                var snap = ParseDisplaySnapshotJson(lOut);
+                return snap is null
+                    ? new DisplayQueryResult(false, "Empty Linux display status response.", null)
+                    : new DisplayQueryResult(true, "Display & GPU status refreshed.", snap);
+            }
+            catch (Exception ex)
+            {
+                return new DisplayQueryResult(false, $"Could not parse Linux display status: {ex.Message}", null);
+            }
+        }
+
         string ps = BuildCommonPsFunctions(settings.PreferredVddInstanceId) + @"
 $snap = Build-DisplaySnapshotObject
 ConvertTo-Json -InputObject $snap -Depth 5 -Compress
@@ -529,43 +1078,33 @@ ConvertTo-Json -InputObject $snap -Depth 5 -Compress
         RemoteDisplaySnapshot? previous,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string py = BuildLinuxDisplaySnapshotPython(fastOnly: true);
+            string pyB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(py));
+            var (lOk, lOut, lErr) = await PowerController.RunRemoteBashAsync(
+                profile, $"python3 -c \"import base64; exec(base64.b64decode('{pyB64}').decode('utf-8'))\"", 10, ct);
+            if (!lOk)
+                return new DisplayQueryResult(false, lErr, null);
+
+            try
+            {
+                var fast = ParseDisplaySnapshotJson(lOut);
+                if (fast is null)
+                    return new DisplayQueryResult(false, "Empty VRAM response.", null);
+                if (previous is not null)
+                    MergeStaticFields(fast, previous);
+                return new DisplayQueryResult(true, "Live GPU VRAM updated.", fast);
+            }
+            catch (Exception ex)
+            {
+                return new DisplayQueryResult(false, $"Could not parse live VRAM: {ex.Message}", null);
+            }
+        }
+
         string prefEsc = PowerController.EscapePsSingleQuoted(settings.PreferredVddInstanceId?.Trim() ?? string.Empty);
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
-$usedDed = 0.0
-$usedShr = 0.0
-$topProcs = @()
-try {{
-    $allSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
-    $byPid = @{{}}
-    foreach ($s in $allSamples) {{
-        if ($s.CookedValue -le 0) {{ continue }}
-        if ($s.Path -like '*\gpu adapter memory(*)\dedicated usage') {{
-            $usedDed += ([double]$s.CookedValue / 1MB)
-        }} elseif ($s.Path -like '*\gpu adapter memory(*)\shared usage') {{
-            $usedShr += ([double]$s.CookedValue / 1MB)
-        }} elseif ($s.Path -like '*\gpu process memory(*)\dedicated usage' -and $s.InstanceName -match 'pid_(\d+)_') {{
-            $p = [int]$Matches[1]
-            if (-not $byPid.ContainsKey($p)) {{ $byPid[$p] = 0L }}
-            $byPid[$p] += [long]$s.CookedValue
-        }}
-    }}
-    if ($byPid.Count -gt 0) {{
-        $procMap = @{{}}
-        Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
-        $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
-            $mb = [Math]::Round($_.Value / 1MB, 1)
-            if ($mb -ge 0.1) {{
-                [PSCustomObject]@{{
-                    pid         = [int]$_.Key
-                    name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
-                    dedicatedMb = $mb
-                }}
-            }}
-        }})
-    }}
-}} catch {{}}
-
 $prefVdd = '{prefEsc}'
 $vdd = $null
 $allDisp = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
@@ -588,6 +1127,43 @@ if ($pciGpu) {{
         if ($prop -and $prop.Data -and $prop.Data.Length -ge 8) {{
             $st = [int][BitConverter]::ToUInt32($prop.Data, 4)
             switch ($st) {{ 1 {{ $gpuPower = 'D0' }}; 2 {{ $gpuPower = 'D1' }}; 3 {{ $gpuPower = 'D2' }}; 4 {{ $gpuPower = 'D3' }} }}
+        }}
+    }} catch {{}}
+}}
+
+$usedDed = 0.0
+$usedShr = 0.0
+$topProcs = @()
+# Short-circuit BEFORE Get-Counter when GPU is in D3 sleep!
+if ($gpuPower -ne 'D3') {{
+    try {{
+        $allSamples = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+        $byPid = @{{}}
+        foreach ($s in $allSamples) {{
+            if ($s.CookedValue -le 0) {{ continue }}
+            if ($s.Path -like '*\gpu adapter memory(*)\dedicated usage') {{
+                $usedDed += ([double]$s.CookedValue / 1MB)
+            }} elseif ($s.Path -like '*\gpu adapter memory(*)\shared usage') {{
+                $usedShr += ([double]$s.CookedValue / 1MB)
+            }} elseif ($s.Path -like '*\gpu process memory(*)\dedicated usage' -and $s.InstanceName -match 'pid_(\d+)_') {{
+                $p = [int]$Matches[1]
+                if (-not $byPid.ContainsKey($p)) {{ $byPid[$p] = 0L }}
+                $byPid[$p] += [long]$s.CookedValue
+            }}
+        }}
+        if ($byPid.Count -gt 0) {{
+            $procMap = @{{}}
+            Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ $procMap[$_.Id] = $_.ProcessName }}
+            $topProcs = @($byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object {{
+                $mb = [Math]::Round($_.Value / 1MB, 1)
+                if ($mb -ge 0.1) {{
+                    [PSCustomObject]@{{
+                        pid         = [int]$_.Key
+                        name        = if ($procMap.ContainsKey($_.Key)) {{ $procMap[$_.Key] }} else {{ ""PID $($_.Key)"" }}
+                        dedicatedMb = $mb
+                    }}
+                }}
+            }})
         }}
     }} catch {{}}
 }}
@@ -635,6 +1211,10 @@ $expRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Co
     {
         fast.GpuName = previous.GpuName;
         fast.TotalVramMb = previous.TotalVramMb;
+        fast.IsLinux = previous.IsLinux || fast.IsLinux;
+        if (string.IsNullOrWhiteSpace(fast.DisplayManagerName)) fast.DisplayManagerName = previous.DisplayManagerName;
+        if (string.IsNullOrWhiteSpace(fast.SystemdDefaultTarget)) fast.SystemdDefaultTarget = previous.SystemdDefaultTarget;
+        fast.ConsoleDisplayState ??= previous.ConsoleDisplayState;
         fast.PhysicalMonitorConnected = previous.PhysicalMonitorConnected;
         fast.PhysicalMonitorName = previous.PhysicalMonitorName;
         fast.SunshineOutputName = previous.SunshineOutputName;
@@ -899,10 +1479,14 @@ public static class PcCtrlVramStream {{
 
                 double usedDed = 0.0;
                 double usedShr = 0.0;
-                if (PdhCollectQueryData(q) == 0) {{
-                    usedDed = ReadSumMb(cDed);
-                    usedShr = ReadSumMb(cShr);
-                    ReadProcBytes(cProc, byPid);
+                byPid.Clear();
+                // D3 short-circuit: never call PdhCollectQueryData while GPU is asleep in D3!
+                if (!string.Equals(gpuPower, ""D3"", StringComparison.OrdinalIgnoreCase)) {{
+                    if (PdhCollectQueryData(q) == 0) {{
+                        usedDed = ReadSumMb(cDed);
+                        usedShr = ReadSumMb(cShr);
+                        ReadProcBytes(cProc, byPid);
+                    }}
                 }}
 
                 // If an unknown PID appeared between 2s metadata refreshes, resolve it immediately
@@ -978,6 +1562,13 @@ Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess' -Lan
     {
         string target = profile.EffectiveSshTarget;
         if (string.IsNullOrWhiteSpace(target)) return;
+
+        bool isLinux = await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux;
+        if (isLinux)
+        {
+            await StreamLinuxGpuVramLiveAsync(profile, intervalMs, getBaseline, onSample, ct);
+            return;
+        }
 
         string remotePs = BuildGpuVramStreamScript(settings.PreferredVddInstanceId, intervalMs);
         string payloadB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(remotePs));
@@ -1105,12 +1696,194 @@ Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess' -Lan
         }
     }
 
+    private async Task StreamLinuxGpuVramLiveAsync(
+        PcProfile profile,
+        int intervalMs,
+        Func<RemoteDisplaySnapshot?> getBaseline,
+        Action<RemoteDisplaySnapshot> onSample,
+        CancellationToken ct)
+    {
+        string py = BuildLinuxGpuVramStreamPython(intervalMs);
+        var (psi, _) = PowerController.CreateStreamingLinuxPythonStartInfo(profile, py);
+        if (psi is null) return;
+
+        using var proc = Process.Start(psi);
+        if (proc is null) return;
+
+        using var stopReg = ct.Register(() =>
+        {
+            try
+            {
+                proc.StandardInput.WriteLine("q");
+                proc.StandardInput.Flush();
+                proc.StandardInput.Close();
+            }
+            catch { }
+        });
+
+        try
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await proc.StandardError.ReadToEndAsync(ct); } catch { }
+            }, CancellationToken.None);
+
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task heartbeatTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!heartbeatCts.Token.IsCancellationRequested)
+                    {
+                        await Task.Delay(4000, heartbeatCts.Token);
+                        await proc.StandardInput.WriteLineAsync("p".AsMemory(), heartbeatCts.Token);
+                        await proc.StandardInput.FlushAsync(heartbeatCts.Token);
+                    }
+                }
+                catch { }
+            }, CancellationToken.None);
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    string? line = await proc.StandardOutput.ReadLineAsync(ct);
+                    if (line is null) break;
+                    if (!line.StartsWith("VRAM:", StringComparison.Ordinal)) continue;
+                    try
+                    {
+                        var fast = ParseDisplaySnapshotJson(line[5..]);
+                        if (fast is null) continue;
+                        var baseline = getBaseline();
+                        if (baseline is not null)
+                            MergeStaticFields(fast, baseline);
+                        onSample(fast);
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                heartbeatCts.Cancel();
+                try { await heartbeatTask; } catch { }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+        finally
+        {
+            try
+            {
+                proc.StandardInput.WriteLine("q");
+                proc.StandardInput.Flush();
+                proc.StandardInput.Close();
+            }
+            catch { }
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    using var graceCts = new CancellationTokenSource(600);
+                    try { await proc.WaitForExitAsync(graceCts.Token); } catch { }
+                }
+                if (!proc.HasExited)
+                    proc.Kill(entireProcessTree: true);
+            }
+            catch { }
+        }
+    }
+
+    public async Task<CommandResult> SetLinuxBootTargetAsync(PcProfile profile, bool headlessBoot, CancellationToken ct)
+    {
+        string target = headlessBoot ? "multi-user.target" : "graphical.target";
+        string script = $"set -euo pipefail; sudo -n /usr/bin/systemctl set-default {target}; echo 'Default boot target set to {target}.'";
+        return await PowerController.RunRemoteBashOutcomeAsync(profile, script, 14, $"Default boot target set to {target}.", ct);
+    }
+
     public async Task<DisplayQueryResult> SwitchDisplayModeAsync(
         PcProfile profile,
         DisplayModePreset targetMode,
         DisplaySettings settings,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string modeKey = targetMode switch
+            {
+                DisplayModePreset.DeskMonitor => "desk",
+                DisplayModePreset.MoonlightVdd => "moonlight",
+                DisplayModePreset.HeadlessServer => "headless",
+                _ => throw new ArgumentOutOfRangeException(nameof(targetMode), targetMode, "Unsupported display mode preset.")
+            };
+            string manageSunFlag = settings.ManageSunshine ? "1" : "0";
+            string script = $@"
+set -euo pipefail
+dm=''
+for c in gdm3 gdm sddm lightdm; do
+  if systemctl list-unit-files ""$c.service"" --no-legend 2>/dev/null | grep -q ""^$c.service""; then
+    dm=""$c""
+    break
+  fi
+done
+[ -z ""$dm"" ] && dm='gdm3'
+
+has_sun=0
+sun_user=0
+if systemctl --user list-unit-files sunshine.service --no-legend 2>/dev/null | grep -q 'sunshine.service'; then
+  has_sun=1; sun_user=1
+elif systemctl list-unit-files sunshine.service --no-legend 2>/dev/null | grep -q 'sunshine.service'; then
+  has_sun=1; sun_user=0
+fi
+
+stop_sun() {{
+  if [ ""{manageSunFlag}"" = '1' ] && [ ""$has_sun"" = '1' ]; then
+    if [ ""$sun_user"" = '1' ]; then systemctl --user stop sunshine.service 2>/dev/null || true
+    else sudo -n /usr/bin/systemctl stop sunshine.service 2>/dev/null || true; fi
+  fi
+}}
+
+case '{modeKey}' in
+  headless)
+    stop_sun
+    sudo -n /usr/bin/systemctl stop ""$dm""
+    sleep 1.5
+    ;;
+  desk)
+    stop_sun
+    sudo -n /usr/bin/systemctl start ""$dm""
+    sleep 2.5
+    ;;
+  moonlight)
+    sudo -n /usr/bin/systemctl start ""$dm""
+    if [ ""$has_sun"" = '1' ]; then
+      if [ ""$sun_user"" = '1' ]; then systemctl --user start sunshine.service
+      else sudo -n /usr/bin/systemctl start sunshine.service; fi
+    else
+      echo 'ERR_NO_SUNSHINE:Sunshine is not installed on this Linux host.' >&2
+      exit 2
+    fi
+    sleep 2.0
+    ;;
+esac
+";
+            var (lOk, _, lErr) = await PowerController.RunRemoteBashAsync(profile, script, 28, ct);
+            if (!lOk)
+                return new DisplayQueryResult(false, lErr.Replace("ERR_NO_SUNSHINE:", "", StringComparison.Ordinal), null);
+
+            var fresh = await QueryDisplaySnapshotAsync(profile, settings, ct);
+            if (!fresh.Success || fresh.Snapshot is null)
+                return fresh;
+
+            string lMsg = targetMode switch
+            {
+                DisplayModePreset.DeskMonitor => $"Switched to Desktop mode ({fresh.Snapshot.DisplayManagerName} active).",
+                DisplayModePreset.MoonlightVdd => "Switched to Desktop + Sunshine streaming mode.",
+                DisplayModePreset.HeadlessServer => $"Switched to Headless Server mode ({fresh.Snapshot.DisplayManagerName} stopped, {FormatVram(fresh.Snapshot.UsedDedicatedVramMb)} VRAM).",
+                _ => "Display mode updated."
+            };
+            return new DisplayQueryResult(true, lMsg, fresh.Snapshot);
+        }
+
         string manageSun = settings.ManageSunshine ? "$true" : "$false";
         string syncSun = settings.SyncSunshineOutput ? "$true" : "$false";
         string suspendShell = settings.SuspendShellInServerMode ? "$true" : "$false";
@@ -1226,7 +1999,6 @@ if ($vdd -and $vdd.Status -eq 'OK') {{
     Disable-PnpDevice -InstanceId $vdd.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 1200
 }}
-[void](Invoke-Session1DisplayAction 'monitor-off' $false)
 
 if ($trimOverlays) {{
     $restoreExes = @()
@@ -1257,8 +2029,16 @@ if ($suspendShell) {{
         Start-Sleep -Milliseconds 500
     }}
 }} else {{
-    Start-Sleep -Milliseconds 800
+    Start-Sleep -Milliseconds 600
 }}
+
+# Power off monitor AFTER shell suspension & DWM recycle so DWM respawn never wakes GPU back to D0!
+# Dispatch via SYSTEM -> Session 1 (WinSta0\Winlogon & WinSta0\Default) so it works at Lock Screen too.
+Invoke-SystemConsoleMonitorPower $false
+if (Test-InteractiveConsoleSession) {{
+    [void](Invoke-Session1DisplayAction 'monitor-off' $false)
+}}
+Start-Sleep -Milliseconds 400
 
 $snap = Build-DisplaySnapshotObject @()
 ConvertTo-Json -InputObject $snap -Depth 5 -Compress
@@ -1297,19 +2077,64 @@ ConvertTo-Json -InputObject $snap -Depth 5 -Compress
 
     public async Task<CommandResult> SendMonitorPowerAsync(PcProfile profile, bool turnOn, CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string act = turnOn ? "start" : "stop";
+            string script = $@"
+set -euo pipefail
+dm=''
+for c in gdm3 gdm sddm lightdm; do
+  if systemctl list-unit-files ""$c.service"" --no-legend 2>/dev/null | grep -q ""^$c.service""; then
+    dm=""$c""
+    break
+  fi
+done
+if [ -z ""$dm"" ]; then
+  echo 'No display manager found on this Linux host.' >&2
+  exit 1
+fi
+sudo -n /usr/bin/systemctl {act} ""$dm""
+echo ""{(turnOn ? "Started" : "Stopped")} $dm.""
+";
+            return await PowerController.RunRemoteBashOutcomeAsync(profile, script, 18,
+                turnOn ? "Started display manager (GNOME/GUI)." : "Stopped display manager (headless).", ct);
+        }
+
         string action = turnOn ? "monitor-on" : "monitor-off";
+        string onBool = turnOn ? "$true" : "$false";
         string ps = BuildCommonPsFunctions(string.Empty) + $@"
-[void](Invoke-Session1DisplayAction '{action}' $false)
+Invoke-SystemConsoleMonitorPower {onBool}
+if (Test-InteractiveConsoleSession) {{
+    [void](Invoke-Session1DisplayAction '{action}' $false)
+}}
 Write-Output 'OK'
 ";
         return await PowerController.RunRemotePowerShellOutcomeAsync(
-            profile, ps, 18,
+            profile, ps, 20,
             turnOn ? "Sent wake signal to physical monitor." : "Powered off physical monitor (DPMS standby).",
             ct);
     }
 
     public async Task<CommandResult> RestartExplorerAsync(PcProfile profile, CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            const string script = """
+set -euo pipefail
+dm=''
+for c in gdm3 gdm sddm lightdm; do
+  if systemctl list-unit-files "$c.service" --no-legend 2>/dev/null | grep -q "^$c.service"; then
+    dm="$c"
+    break
+  fi
+done
+[ -z "$dm" ] && dm='gdm3'
+sudo -n /usr/bin/systemctl restart "$dm"
+echo "Restarted $dm desktop session."
+""";
+            return await PowerController.RunRemoteBashOutcomeAsync(profile, script, 20, "Restarted desktop session.", ct);
+        }
+
         string ps = BuildCommonPsFunctions(string.Empty) + @"
 if ((@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Count -gt 0) {
     & taskkill.exe /F /IM explorer.exe 2>&1 | Out-Null
@@ -1341,6 +2166,15 @@ Write-Output 'OK'
     public static DisplayModePreset InferDisplayMode(RemoteDisplaySnapshot? snap)
     {
         if (snap is null) return DisplayModePreset.Unknown;
+
+        if (snap.IsLinux)
+        {
+            if (!snap.DisplayManagerRunning)
+                return DisplayModePreset.HeadlessServer;
+            if (snap.SunshineRunning)
+                return DisplayModePreset.MoonlightVdd;
+            return DisplayModePreset.DeskMonitor;
+        }
 
         bool hasVirtualActive = snap.ActiveDisplays.Any(d => d.IsVirtual);
         bool hasPhysicalActive = snap.ActiveDisplays.Any(d => !d.IsVirtual);

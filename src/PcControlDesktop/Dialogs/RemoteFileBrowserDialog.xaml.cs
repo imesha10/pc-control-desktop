@@ -124,7 +124,10 @@ public partial class RemoteFileBrowserDialog : Window
         };
 
         foreach (string drive in _listing.Drives)
-            places.Add((drive.TrimEnd('\\'), drive));
+        {
+            string label = drive == "/" ? "/" : drive.TrimEnd('\\');
+            places.Add((label, drive));
+        }
 
         foreach (var (label, target) in places)
         {

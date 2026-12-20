@@ -11,6 +11,14 @@ public enum AppThemeMode
     Light
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum RemoteOsKind
+{
+    Auto,
+    Windows,
+    Linux
+}
+
 public sealed class PcProfile
 {
     public string DisplayName { get; set; } = "Desktop PC";
@@ -18,6 +26,7 @@ public sealed class PcProfile
     public string HostIp { get; set; } = string.Empty;
     public string SshUsername { get; set; } = string.Empty;
     public int SshPort { get; set; } = 22;
+    public RemoteOsKind OsKind { get; set; } = RemoteOsKind.Auto;
     public string MacAddress { get; set; } = string.Empty;
     public string BroadcastAddress { get; set; } = string.Empty;
     public int WolPort { get; set; } = 9;
@@ -25,6 +34,15 @@ public sealed class PcProfile
     public bool ConfirmShutdown { get; set; } = true;
     public string RemoteDesktopCommand { get; set; } = "mstsc.exe";
     public string RemoteDesktopArgs { get; set; } = "/v:{HostIp}";
+
+    [JsonIgnore]
+    public RemoteOsKind RuntimeDetectedOs { get; set; } = RemoteOsKind.Auto;
+
+    [JsonIgnore]
+    public RemoteOsKind EffectiveOsKind => OsKind != RemoteOsKind.Auto ? OsKind : RuntimeDetectedOs;
+
+    [JsonIgnore]
+    public bool IsLinux => EffectiveOsKind == RemoteOsKind.Linux;
 
     [JsonIgnore]
     public string EffectiveSshTarget
@@ -54,6 +72,7 @@ public sealed class ManagedWindowsService
 {
     public string ServiceName { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
+    public string Scope { get; set; } = string.Empty; // ""/"system" or "user" (systemd --user)
     public bool PinnedToHome { get; set; } = true;
 
     [JsonIgnore]
@@ -224,10 +243,14 @@ public sealed class RemoteSleepPolicy
     public int UnattendedSleepSeconds { get; set; } = -1;
     public int NormalSleepSeconds { get; set; } = -1;
     public List<string> ActiveSystemRequests { get; set; } = [];
+    public bool IsLinux { get; set; }
+    public bool WakeOnLanEnabled { get; set; }
+    public bool SleepMasked { get; set; }
+    public string DualBootTargetEntry { get; set; } = string.Empty;
     public DateTime CapturedAt { get; set; } = DateTime.Now;
 
     [JsonIgnore]
-    public bool IsAggressiveDefault => UnattendedSleepSeconds is > 0 and <= 180;
+    public bool IsAggressiveDefault => !IsLinux && UnattendedSleepSeconds is > 0 and <= 180;
 }
 
 public sealed class RemoteDisplayOutput
@@ -268,6 +291,11 @@ public sealed class RemoteDisplaySnapshot
     public double TotalVramMb { get; set; }
     public double UsedDedicatedVramMb { get; set; }
     public double UsedSharedVramMb { get; set; }
+    public int? ConsoleDisplayState { get; set; } // 0 = Off, 1 = On, 2 = Dimmed
+    public bool IsLinux { get; set; }
+    public string DisplayManagerName { get; set; } = string.Empty;
+    public bool DisplayManagerRunning { get; set; }
+    public string SystemdDefaultTarget { get; set; } = string.Empty;
     public bool VddDetected { get; set; }
     public string VddFriendlyName { get; set; } = string.Empty;
     public string VddInstanceId { get; set; } = string.Empty;
@@ -284,8 +312,22 @@ public sealed class RemoteDisplaySnapshot
     public DateTime CapturedAt { get; set; } = DateTime.Now;
 }
 
+public sealed class HostWorkspace
+{
+    public string Id { get; set; } = $"host-{Guid.NewGuid():N}"[..13];
+    public PcProfile Profile { get; set; } = new();
+    public List<ManagedWindowsService> WindowsServices { get; set; } = [];
+    public List<ManagedScriptService> ScriptServices { get; set; } = [];
+    public BridgeSettings Bridge { get; set; } = new();
+    public DisplaySettings Display { get; set; } = new();
+    public KeepAwakeSettings KeepAwake { get; set; } = new();
+}
+
 public sealed class AppConfig
 {
+    public string ActiveHostId { get; set; } = string.Empty;
+    public List<HostWorkspace> Hosts { get; set; } = [];
+
     public PcProfile Profile { get; set; } = new();
     public AppThemeMode ThemeMode { get; set; } = AppThemeMode.Auto;
     public bool StartWithWindows { get; set; } = false;
@@ -304,6 +346,203 @@ public sealed class AppConfig
             PinnedToHome = true
         }
     ];
+
+    public void EnsureHostsMigrated()
+    {
+        Hosts ??= [];
+        Profile ??= new PcProfile();
+        WindowsServices ??= [];
+        ScriptServices ??= [];
+        Bridge ??= new BridgeSettings();
+        Display ??= new DisplaySettings();
+        KeepAwake ??= new KeepAwakeSettings();
+
+        if (Hosts.Count == 0)
+        {
+            string id = string.IsNullOrWhiteSpace(ActiveHostId) ? "host-default" : ActiveHostId.Trim();
+            ActiveHostId = id;
+            Hosts.Add(new HostWorkspace
+            {
+                Id = id,
+                Profile = Profile,
+                WindowsServices = WindowsServices,
+                ScriptServices = ScriptServices,
+                Bridge = Bridge,
+                Display = Display,
+                KeepAwake = KeepAwake
+            });
+            return;
+        }
+
+        foreach (var h in Hosts)
+        {
+            if (string.IsNullOrWhiteSpace(h.Id))
+                h.Id = $"host-{Guid.NewGuid():N}"[..13];
+            h.Profile ??= new PcProfile();
+            h.WindowsServices ??= [];
+            h.ScriptServices ??= [];
+            h.Bridge ??= new BridgeSettings();
+            h.Display ??= new DisplaySettings();
+            h.KeepAwake ??= new KeepAwakeSettings();
+        }
+
+        var active = Hosts.FirstOrDefault(h => h.Id.Equals(ActiveHostId, StringComparison.OrdinalIgnoreCase))
+            ?? Hosts[0];
+        ActiveHostId = active.Id;
+        LoadWorkspaceIntoTopLevel(active);
+    }
+
+    public void SyncActiveHostToCollection()
+    {
+        EnsureHostsMigrated();
+        var active = Hosts.FirstOrDefault(h => h.Id.Equals(ActiveHostId, StringComparison.OrdinalIgnoreCase));
+        if (active is null)
+        {
+            active = new HostWorkspace { Id = string.IsNullOrWhiteSpace(ActiveHostId) ? "host-default" : ActiveHostId };
+            Hosts.Add(active);
+            ActiveHostId = active.Id;
+        }
+
+        active.Profile = Profile;
+        active.WindowsServices = WindowsServices;
+        active.ScriptServices = ScriptServices;
+        active.Bridge = Bridge;
+        active.Display = Display;
+        active.KeepAwake = KeepAwake;
+    }
+
+    public bool SwitchToHost(string hostId)
+    {
+        SyncActiveHostToCollection();
+        var target = Hosts.FirstOrDefault(h => h.Id.Equals(hostId, StringComparison.OrdinalIgnoreCase));
+        if (target is null) return false;
+
+        ActiveHostId = target.Id;
+        LoadWorkspaceIntoTopLevel(target);
+        return true;
+    }
+
+    /// <summary>
+    /// Switches to an existing workspace matching the SSH alias, or creates a new workspace
+    /// (automatically inheriting WoL MAC/Broadcast/Port from any existing host on the same IP
+    /// for seamless dual-boot support).
+    /// </summary>
+    public HostWorkspace AddOrSwitchSshHost(Services.SshConfigService.SshHostEntry entry, RemoteOsKind osHint = RemoteOsKind.Auto)
+    {
+        SyncActiveHostToCollection();
+
+        var existing = Hosts.FirstOrDefault(h =>
+            !string.IsNullOrWhiteSpace(h.Profile.SshHost) &&
+            h.Profile.SshHost.Equals(entry.Alias, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            if (osHint != RemoteOsKind.Auto && existing.Profile.OsKind == RemoteOsKind.Auto)
+                existing.Profile.OsKind = osHint;
+            ActiveHostId = existing.Id;
+            LoadWorkspaceIntoTopLevel(existing);
+            return existing;
+        }
+
+        var profile = new PcProfile
+        {
+            DisplayName = entry.Alias,
+            SshHost = entry.Alias,
+            HostIp = entry.HostName ?? string.Empty,
+            SshUsername = entry.User ?? string.Empty,
+            SshPort = entry.Port is > 0 and <= 65535 ? entry.Port.Value : 22,
+            OsKind = osHint
+        };
+
+        // Inherit Wake-on-LAN details from a sibling dual-boot host sharing the exact same IP
+        if (!string.IsNullOrWhiteSpace(profile.HostIp))
+        {
+            var sibling = Hosts.FirstOrDefault(h =>
+                h.Profile.HostIp.Equals(profile.HostIp, StringComparison.OrdinalIgnoreCase) &&
+                h.Profile.IsWakeConfigured);
+            if (sibling is not null)
+            {
+                profile.MacAddress = sibling.Profile.MacAddress;
+                profile.BroadcastAddress = sibling.Profile.BroadcastAddress;
+                profile.WolPort = sibling.Profile.WolPort;
+                profile.WakeTimeoutSeconds = sibling.Profile.WakeTimeoutSeconds;
+                profile.ConfirmShutdown = sibling.Profile.ConfirmShutdown;
+            }
+        }
+
+        var created = new HostWorkspace
+        {
+            Id = $"host-{Guid.NewGuid():N}"[..13],
+            Profile = profile,
+            WindowsServices = [],
+            ScriptServices = [],
+            Bridge = new BridgeSettings
+            {
+                SshHost = entry.Alias,
+                Forwards = [],
+                AutoReconnect = true,
+                AutoConnectOnLaunch = false
+            },
+            Display = new DisplaySettings(),
+            KeepAwake = new KeepAwakeSettings()
+        };
+
+        Hosts.Add(created);
+        ActiveHostId = created.Id;
+        LoadWorkspaceIntoTopLevel(created);
+        return created;
+    }
+
+    public HostWorkspace CreateBlankHost(string displayName = "New Host", RemoteOsKind osKind = RemoteOsKind.Auto)
+    {
+        SyncActiveHostToCollection();
+        var created = new HostWorkspace
+        {
+            Id = $"host-{Guid.NewGuid():N}"[..13],
+            Profile = new PcProfile
+            {
+                DisplayName = displayName,
+                OsKind = osKind
+            },
+            WindowsServices = [],
+            ScriptServices = [],
+            Bridge = new BridgeSettings
+            {
+                Forwards = [],
+                AutoReconnect = true,
+                AutoConnectOnLaunch = false
+            },
+            Display = new DisplaySettings(),
+            KeepAwake = new KeepAwakeSettings()
+        };
+        Hosts.Add(created);
+        ActiveHostId = created.Id;
+        LoadWorkspaceIntoTopLevel(created);
+        return created;
+    }
+
+    public bool RemoveHost(string hostId)
+    {
+        SyncActiveHostToCollection();
+        if (Hosts.Count <= 1) return false;
+        int removed = Hosts.RemoveAll(h => h.Id.Equals(hostId, StringComparison.OrdinalIgnoreCase));
+        if (removed == 0) return false;
+        if (!Hosts.Any(h => h.Id.Equals(ActiveHostId, StringComparison.OrdinalIgnoreCase)))
+        {
+            ActiveHostId = Hosts[0].Id;
+            LoadWorkspaceIntoTopLevel(Hosts[0]);
+        }
+        return true;
+    }
+
+    private void LoadWorkspaceIntoTopLevel(HostWorkspace ws)
+    {
+        Profile = ws.Profile;
+        WindowsServices = ws.WindowsServices;
+        ScriptServices = ws.ScriptServices;
+        Bridge = ws.Bridge;
+        Display = ws.Display;
+        KeepAwake = ws.KeepAwake;
+    }
 }
 
 public enum PcState
@@ -315,7 +554,11 @@ public enum PcState
     Offline
 }
 
-public sealed record ProbeResult(PcState State, long? LatencyMs = null);
+public sealed record ProbeResult(
+    PcState State,
+    long? LatencyMs = null,
+    RemoteOsKind BannerOs = RemoteOsKind.Auto,
+    string SshBanner = "");
 
 public sealed record CommandResult(bool Success, string Message, string Detail = "");
 
@@ -337,6 +580,7 @@ public sealed class RemoteServiceStatus
     public string DisplayName { get; set; } = string.Empty;
     public string Status { get; set; } = "Unknown";
     public string StartType { get; set; } = "Unknown";
+    public string Scope { get; set; } = "system"; // "system" or "user" (systemd --user)
     public bool Exists { get; set; }
 
     [JsonIgnore]

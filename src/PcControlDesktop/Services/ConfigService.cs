@@ -79,6 +79,7 @@ public static class ConfigImportExport
                     ? config.Profile.SshHost
                     : config.Profile.SshUsername,
                 sshPort = config.Profile.SshPort,
+                osKind = config.Profile.OsKind.ToString(),
                 macAddress = config.Profile.MacAddress,
                 broadcastAddress = config.Profile.BroadcastAddress,
                 wolPort = config.Profile.WolPort,
@@ -92,6 +93,7 @@ public static class ConfigImportExport
             {
                 serviceName = w.ServiceName,
                 displayName = w.DisplayName,
+                scope = w.Scope,
                 pinnedToHome = w.PinnedToHome
             }).ToList(),
             scriptServices = config.ScriptServices.Select(s => new
@@ -175,6 +177,7 @@ public static class ConfigImportExport
                     if (!string.IsNullOrWhiteSpace(p.HostIp)) result.Profile.HostIp = p.HostIp.Trim();
                     if (!string.IsNullOrWhiteSpace(p.SshUsername)) result.Profile.SshUsername = p.SshUsername.Trim();
                     if (p.SshPort is > 0 and <= 65535) result.Profile.SshPort = p.SshPort;
+                    result.Profile.OsKind = p.OsKind;
                     if (!string.IsNullOrWhiteSpace(p.MacAddress)) result.Profile.MacAddress = p.MacAddress.Trim();
                     if (!string.IsNullOrWhiteSpace(p.BroadcastAddress)) result.Profile.BroadcastAddress = p.BroadcastAddress.Trim();
                     if (p.WolPort is > 0 and <= 65535) result.Profile.WolPort = p.WolPort;
@@ -363,6 +366,38 @@ public static class ConfigImportExport
         PinnedToHome = false
     };
 
+    public static ManagedScriptService LinuxScriptTemplate() => new()
+    {
+        Id = $"script-{Guid.NewGuid():N}"[..15],
+        DisplayName = "Custom Linux Script",
+        WorkingDirectory = "~",
+        StartCommand = "bash \"./start.sh\"",
+        ScriptGlob = "",
+        SelectedScript = "",
+        ProcessName = "python3",
+        ProcessCommandMatch = "",
+        StopCommand = "",
+        LocalHealthUrl = "",
+        LocalPropsUrl = "",
+        PinnedToHome = false
+    };
+
+    public static ManagedScriptService XeDeekTemplate() => new()
+    {
+        Id = $"xedeek-{Guid.NewGuid():N}"[..15],
+        DisplayName = "XeDeek Heretic + WebUI",
+        WorkingDirectory = "~/apps/xedeek",
+        StartCommand = "bash \"start-heretic-webui.sh\"",
+        ScriptGlob = "",
+        SelectedScript = "",
+        ProcessName = "python3",
+        ProcessCommandMatch = "webserver.py",
+        StopCommand = "",
+        LocalHealthUrl = "http://127.0.0.1:8090/health",
+        LocalPropsUrl = "http://127.0.0.1:8090/props",
+        PinnedToHome = true
+    };
+
     private static AppThemeMode ParseThemeMode(string? raw, AppThemeMode fallback) => raw?.Trim().ToUpperInvariant() switch
     {
         "DARK" => AppThemeMode.Dark,
@@ -440,6 +475,7 @@ public sealed class ConfigService
 
     public void Save(AppConfig config)
     {
+        config.SyncActiveHostToCollection();
         Normalize(config);
         string? dir = Path.GetDirectoryName(ConfigPath);
         if (!string.IsNullOrWhiteSpace(dir))
@@ -453,12 +489,28 @@ public sealed class ConfigService
 
     private static void Normalize(AppConfig config)
     {
-        config.Profile ??= new PcProfile();
-        config.WindowsServices ??= AppConfig.DefaultWindowsServices();
-        config.ScriptServices ??= [];
-        config.Bridge ??= new BridgeSettings();
-        config.Bridge.EnsureMigrated();
-        config.Display ??= new DisplaySettings();
+        config.EnsureHostsMigrated();
+        if (config.Bridge.Forwards is { Count: > 0 } || config.Bridge.LocalPort > 0 || config.Bridge.RemotePort > 0)
+            config.Bridge.EnsureMigrated();
+        else
+            config.Bridge.Forwards ??= [];
+
+        foreach (var h in config.Hosts)
+        {
+            h.Profile ??= new PcProfile();
+            h.WindowsServices ??= [];
+            h.ScriptServices ??= [];
+            h.Bridge ??= new BridgeSettings();
+            if (h.Bridge.Forwards is { Count: > 0 } || h.Bridge.LocalPort > 0 || h.Bridge.RemotePort > 0)
+                h.Bridge.EnsureMigrated();
+            else
+                h.Bridge.Forwards ??= [];
+            h.Display ??= new DisplaySettings();
+            h.KeepAwake ??= new KeepAwakeSettings();
+            if (h.Profile.SshPort is <= 0 or > 65535) h.Profile.SshPort = 22;
+            if (h.Profile.WolPort is <= 0 or > 65535) h.Profile.WolPort = 9;
+            if (h.Profile.WakeTimeoutSeconds is < 10 or > 300) h.Profile.WakeTimeoutSeconds = 60;
+        }
 
         if (config.Profile.SshPort is <= 0 or > 65535) config.Profile.SshPort = 22;
         if (config.Profile.WolPort is <= 0 or > 65535) config.Profile.WolPort = 9;

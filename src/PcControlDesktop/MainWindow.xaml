@@ -64,7 +64,8 @@
                         CornerRadius="9"
                         Background="{DynamicResource ChipFillBrush}"
                         VerticalAlignment="Center">
-                    <TextBlock Text="LAN · SSH"
+                    <TextBlock x:Name="TitleBarOsBadgeText"
+                               Text="LAN · SSH"
                                FontSize="10"
                                FontWeight="SemiBold"
                                Foreground="{DynamicResource ChipTextBrush}"
@@ -527,6 +528,21 @@
                                     </Popup>
                                 </Grid>
                             </Grid>
+
+                            <!-- Dual-Boot Remote Switch Row (shown on Linux when GRUB Windows entry is detected) -->
+                            <Grid x:Name="DualBootActionRow" Visibility="Collapsed" Margin="0,8,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7F4;" FontSize="11.5" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="DualBootMetaText" Text="Dual-Boot: Windows Boot Manager" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <Button x:Name="RebootToWindowsBtn" Grid.Column="1" Style="{StaticResource ChipButton}" BorderBrush="{DynamicResource NavPillActiveBorderBrush}" BorderThickness="1" Padding="9,4" Click="OnRebootToWindowsClick" ToolTip="Run grub-reboot and reboot this PC into Windows">
+                                    <TextBlock Text="Reboot to Windows" FontSize="11" FontWeight="SemiBold" />
+                                </Button>
+                            </Grid>
                         </StackPanel>
                     </Border>
 
@@ -602,7 +618,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
                             <TextBlock Text="Display &amp; GPU Modes" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            <TextBlock Text="Physical monitor, Virtual Display (VDD), Sunshine &amp; live VRAM" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,1,0,0" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="DisplaySubtitleText" Text="Physical monitor, Virtual Display (VDD), Sunshine &amp; live VRAM" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,1,0,0" TextTrimming="CharacterEllipsis" />
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <Button x:Name="DisplayLivePillBtn" Style="{StaticResource SecondaryButton}" Padding="8,5" Margin="0,0,6,0" Click="OnToggleDisplayLivePollClick" ToolTip="Live GPU VRAM polling every 5s while this tab is open — click to pause or resume">
@@ -675,12 +691,12 @@
                                 </Border>
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
                                     <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="Desk Monitor Only" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="ModeDeskTitleText" Text="Desk Monitor Only" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                         <Border x:Name="ModeDeskActivePill" Visibility="Collapsed" Margin="7,0,0,0" Padding="6,1.5" CornerRadius="7">
                                             <TextBlock Text="Active" FontSize="9.5" FontWeight="Bold" />
                                         </Border>
                                     </StackPanel>
-                                    <TextBlock Text="Local PC · Disables VDD, restores desktop shell, wakes physical monitor &amp; stops Sunshine" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                    <TextBlock x:Name="ModeDeskSubText" Text="Local PC · Disables VDD, restores desktop shell, wakes physical monitor &amp; stops Sunshine" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                                 </StackPanel>
                                 <TextBlock Grid.Column="2" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE76C;" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
                             </Grid>
@@ -701,12 +717,12 @@
                                 </Border>
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
                                     <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="Moonlight / Sunshine (VDD)" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="ModeMoonlightTitleText" Text="Moonlight / Sunshine (VDD)" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                         <Border x:Name="ModeMoonlightActivePill" Visibility="Collapsed" Margin="7,0,0,0" Padding="6,1.5" CornerRadius="7">
                                             <TextBlock Text="Active" FontSize="9.5" FontWeight="Bold" />
                                         </Border>
                                     </StackPanel>
-                                    <TextBlock Text="Remote stream · Enables VDD, isolates virtual display, syncs Sunshine output &amp; starts streaming" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                    <TextBlock x:Name="ModeMoonlightSubText" Text="Remote stream · Enables VDD, isolates virtual display, syncs Sunshine output &amp; starts streaming" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                                 </StackPanel>
                                 <TextBlock Grid.Column="2" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE76C;" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
                             </Grid>
@@ -727,12 +743,12 @@
                                 </Border>
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
                                     <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="Headless Server (Min VRAM)" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="ModeServerTitleText" Text="Headless Server (Min VRAM)" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                         <Border x:Name="ModeServerActivePill" Visibility="Collapsed" Margin="7,0,0,0" Padding="6,1.5" CornerRadius="7">
                                             <TextBlock Text="Active" FontSize="9.5" FontWeight="Bold" />
                                         </Border>
                                     </StackPanel>
-                                    <TextBlock Text="No desktop · Stops Sunshine, disables VDD, powers off monitor, suspends Explorer &amp; recycles DWM" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                    <TextBlock x:Name="ModeServerSubText" Text="No desktop · Stops Sunshine, disables VDD, powers off monitor, suspends Explorer &amp; recycles DWM" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                                 </StackPanel>
                                 <TextBlock Grid.Column="2" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE76C;" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
                             </Grid>
@@ -748,19 +764,19 @@
                                 <Button x:Name="DispWakeScreenBtn" Style="{StaticResource SecondaryButton}" Padding="9,5" Margin="0,0,6,2" FontSize="11" Click="OnDisplayWakeScreenClick">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE706;" FontSize="11" Foreground="{DynamicResource BootingAccentBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                        <TextBlock Text="Wake Screen" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="DispWakeScreenText" Text="Wake Screen" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
                                 <Button x:Name="DispMonitorOffBtn" Style="{StaticResource SecondaryButton}" Padding="9,5" Margin="0,0,6,2" FontSize="11" Click="OnDisplayMonitorOffClick">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE708;" FontSize="11" Foreground="{DynamicResource SleepAccentBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                        <TextBlock Text="Monitor Off" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="DispMonitorOffText" Text="Monitor Off" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
                                 <Button x:Name="DispRestartExplorerBtn" Style="{StaticResource SecondaryButton}" Padding="9,5" Margin="0,0,0,2" FontSize="11" Click="OnDisplayRestartExplorerClick">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="11" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                        <TextBlock Text="Restore Desktop" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="DispRestartExplorerText" Text="Restore Desktop" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
                             </WrapPanel>
@@ -787,21 +803,25 @@
                                 <TextBlock Text="Start / stop Sunshine automatically with modes" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                 <CheckBox x:Name="DispManageSunshineCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDisplayOptionChanged" Unchecked="OnDisplayOptionChanged" />
                             </Grid>
-                            <Grid Margin="0,0,0,7">
+                            <Grid x:Name="DispSyncSunshineRow" Margin="0,0,0,7">
                                 <TextBlock Text="Auto-sync Sunshine output_name to virtual display" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                 <CheckBox x:Name="DispSyncSunshineCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDisplayOptionChanged" Unchecked="OnDisplayOptionChanged" />
                             </Grid>
-                            <Grid Margin="0,0,0,7">
+                            <Grid x:Name="DispSuspendShellRow" Margin="0,0,0,7">
                                 <TextBlock Text="Suspend Explorer &amp; shell in Server Mode (~250 MB saved)" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                 <CheckBox x:Name="DispSuspendShellCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDisplayOptionChanged" Unchecked="OnDisplayOptionChanged" />
                             </Grid>
-                            <Grid Margin="0,0,0,7">
+                            <Grid x:Name="DispTrimOverlaysRow" Margin="0,0,0,7">
                                 <TextBlock Text="Trim GPU desktop overlays in Server Mode (auto-restored)" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                 <CheckBox x:Name="DispTrimOverlaysCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDisplayOptionChanged" Unchecked="OnDisplayOptionChanged" />
                             </Grid>
-                            <Grid>
+                            <Grid x:Name="DispRecycleDwmRow">
                                 <TextBlock Text="Recycle DWM headless in Server Mode (~140 → 8 MB)" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
                                 <CheckBox x:Name="DispRecycleDwmCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDisplayOptionChanged" Unchecked="OnDisplayOptionChanged" />
+                            </Grid>
+                            <Grid x:Name="DispLinuxHeadlessBootRow" Visibility="Collapsed">
+                                <TextBlock Text="Boot headless by default (multi-user.target)" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                <CheckBox x:Name="DispLinuxHeadlessBootCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Click="OnLinuxHeadlessBootToggleClick" />
                             </Grid>
                         </StackPanel>
                     </Border>
@@ -1000,6 +1020,12 @@
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE756;" FontSize="11.5" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
                                                     <TextBlock Text="SillyTavern" FontSize="12" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnAddXeDeekTemplateClick">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE945;" FontSize="11.5" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                    <TextBlock Text="XeDeek + WebUI (Linux)" FontSize="12" VerticalAlignment="Center" />
                                                 </StackPanel>
                                             </Button>
                                             <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="4,4" />
@@ -1353,9 +1379,31 @@
                     </Border>
 
                     <!-- 2. Target Remote PC Profile -->
-                    <TextBlock Text="TARGET REMOTE PC" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" Margin="2,0,2,6" />
+                    <Grid Margin="2,0,2,6">
+                        <TextBlock Text="TARGET REMOTE PC" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button Style="{StaticResource SubtleButton}" Padding="7,2" Margin="0,0,4,0" Click="OnAddNewHostClick" ToolTip="Create a new host workspace">
+                                <TextBlock Text="+ New Host" FontSize="10.5" Foreground="{DynamicResource ChipTextBrush}" FontWeight="SemiBold" />
+                            </Button>
+                            <Button x:Name="DeleteHostBtn" Style="{StaticResource DangerSubtleButton}" Padding="7,2" Click="OnDeleteActiveHostClick" ToolTip="Remove this host workspace">
+                                <TextBlock Text="Remove" FontSize="10.5" FontWeight="SemiBold" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
                     <Border Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="14,13" Margin="0,0,0,12">
                         <StackPanel>
+                            <Grid Margin="0,0,0,9">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="OS Platform" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                                    <Button x:Name="OsAutoBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Margin="0,0,5,0" Content="Auto" Tag="Auto" Click="OnOsPlatformSelectClick" />
+                                    <Button x:Name="OsWindowsBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Margin="0,0,5,0" Content="Windows" Tag="Windows" Click="OnOsPlatformSelectClick" />
+                                    <Button x:Name="OsLinuxBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Content="Linux" Tag="Linux" Click="OnOsPlatformSelectClick" />
+                                </StackPanel>
+                            </Grid>
                             <Grid Margin="0,0,0,9">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -1680,12 +1728,76 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <Button x:Name="RemoteDesktopBtn" Grid.Column="0" Style="{StaticResource SubtleButton}" Padding="8,4" Click="OnRemoteDesktopClick" ToolTip="Launch Remote Desktop connection">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7F4;" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0" />
-                        <TextBlock Text="Remote Desktop" FontSize="11.5" VerticalAlignment="Center" />
-                    </StackPanel>
-                </Button>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Grid>
+                        <Button x:Name="HostSwitcherBtn"
+                                Style="{StaticResource SubtleButton}"
+                                Padding="8,4"
+                                Click="OnHostSwitcherClick"
+                                ToolTip="Switch remote host (auto-detected from ~/.ssh/config)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="HostSwitcherOsGlyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7F4;" FontSize="12" Foreground="{DynamicResource ChipTextBrush}" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                <Ellipse x:Name="HostSwitcherDot" Width="6" Height="6" Fill="#94A3B8" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                <TextBlock x:Name="HostSwitcherLabel" Text="Desktop PC" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" MaxWidth="140" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                <TextBlock x:Name="HostSwitcherAliasTag" Text="" FontFamily="Cascadia Mono, Consolas" FontSize="10" Foreground="{DynamicResource TextMutedBrush}" Margin="5,0,0,0" MaxWidth="82" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE70E;" FontSize="9" Foreground="{DynamicResource TextSecondaryBrush}" Margin="5,1,0,0" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+
+                        <Popup x:Name="HostSwitcherPopup"
+                               PlacementTarget="{Binding ElementName=HostSwitcherBtn}"
+                               Placement="Top"
+                               StaysOpen="False"
+                               AllowsTransparency="True">
+                            <Border Background="{DynamicResource MenuBackgroundBrush}"
+                                    BorderBrush="{DynamicResource MenuBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="11"
+                                    Padding="6"
+                                    MinWidth="268"
+                                    MaxWidth="320"
+                                    Margin="0,0,0,6">
+                                <Border.Effect>
+                                    <DropShadowEffect Color="#000000" BlurRadius="22" ShadowDepth="4" Opacity="0.48" Direction="270" />
+                                </Border.Effect>
+                                <StackPanel>
+                                    <TextBlock Text="SAVED HOSTS" FontSize="9.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" Margin="8,3,8,4" />
+                                    <StackPanel x:Name="HostSwitcherSavedPanel" />
+                                    <StackPanel x:Name="HostSwitcherDetectedSection">
+                                        <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,5,6,5" />
+                                        <TextBlock Text="DETECTED IN ~/.SSH/CONFIG" FontSize="9.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" Margin="8,2,8,4" />
+                                        <StackPanel x:Name="HostSwitcherDetectedPanel" />
+                                        <Button x:Name="HostSwitcherToggleShortcutsBtn" Visibility="Collapsed" Style="{StaticResource SubtleButton}" Padding="8,4" HorizontalContentAlignment="Left" Click="OnToggleSshShortcutsClick">
+                                            <TextBlock x:Name="HostSwitcherToggleShortcutsText" Text="Show shortcut aliases" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        </Button>
+                                    </StackPanel>
+                                    <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,5,6,4" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button Grid.Column="0" Style="{StaticResource TrayMenuItemStyle}" Padding="8,5" Click="OnAddNewHostFromPopupClick">
+                                            <TextBlock Text="+ Add Host" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipTextBrush}" />
+                                        </Button>
+                                        <Button Grid.Column="1" Style="{StaticResource TrayMenuItemStyle}" Padding="8,5" Click="OnRescanSshHostsClick">
+                                            <TextBlock Text="Rescan SSH" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </Popup>
+                    </Grid>
+
+                    <Button x:Name="RemoteDesktopBtn"
+                            Style="{StaticResource SubtleButton}"
+                            Padding="6,4"
+                            Margin="2,0,0,0"
+                            Click="OnRemoteDesktopClick"
+                            ToolTip="Launch Remote Desktop connection">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8AF;" FontSize="12" VerticalAlignment="Center" />
+                    </Button>
+                </StackPanel>
 
                 <TextBlock Grid.Column="1"
                            Text="Close (✕) hides to tray"

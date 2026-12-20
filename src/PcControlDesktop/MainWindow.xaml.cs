@@ -159,6 +159,7 @@ public partial class MainWindow : Window
         _suppressInputEvents = false;
 
         ApplyProfileToUi();
+        RefreshHostSwitcherButton();
         SwitchTab(0);
         SwitchServicesSubTab(0);
         UpdateThemeSwatchSelection();
@@ -466,13 +467,22 @@ public partial class MainWindow : Window
         }
 
         RenderPinnedServicesOnHome();
+        RefreshHostSwitcherButton();
         UpdateTraySnapshot();
     }
 
-    private void OnSetupCalloutClick(object sender, RoutedEventArgs e)
+    private async void OnSetupCalloutClick(object sender, RoutedEventArgs e)
     {
-        if (SetupCalloutBtn.Tag as string == "detectmac")
-            _ = ExecuteAutoDetectMacAsync();
+        string tag = SetupCalloutBtn.Tag as string ?? string.Empty;
+        if (tag == "detectmac")
+            await ExecuteAutoDetectMacAsync();
+        else if (tag == "switchdualboot")
+        {
+            if (!string.IsNullOrWhiteSpace(_dualBootOfferHostId))
+                await SwitchActiveHostAsync(_dualBootOfferHostId);
+            else if (_dualBootOfferEntry is not null)
+                await SwitchToSshConfigEntryAsync(_dualBootOfferEntry);
+        }
         else
             SwitchTab(4);
     }
@@ -502,6 +512,22 @@ public partial class MainWindow : Window
 
             if (probe.State == PcState.Online && _config.Profile.IsSshConfigured)
             {
+                if (probe.BannerOs != RemoteOsKind.Auto && _config.Profile.OsKind == RemoteOsKind.Auto && _config.Profile.RuntimeDetectedOs != probe.BannerOs)
+                {
+                    _config.Profile.RuntimeDetectedOs = probe.BannerOs;
+                    RefreshHostSwitcherButton();
+                    RenderDisplayUi();
+                    RenderSleepGuardUi();
+                    UpdateServicesSubTabStyles();
+                }
+
+                if (HandleDualBootMismatchIfDetected(probe))
+                {
+                    StopDisplayStream();
+                    RefreshHostSwitcherButton();
+                    return;
+                }
+
                 if (!_config.Profile.IsWakeConfigured)
                     _ = TryAutoFillMacSilentAsync();
 
@@ -521,6 +547,7 @@ public partial class MainWindow : Window
                 if (_keepAwake.IsRequested)
                     _ = _keepAwake.StopAsync("Remote PC went offline.", releaseRemote: false);
             }
+            RefreshHostSwitcherButton();
             RenderSleepGuardUi();
         }
         catch (OperationCanceledException) { }
@@ -910,6 +937,7 @@ public partial class MainWindow : Window
 
     private void RenderSleepGuardUi()
     {
+        bool isLinux = _config.Profile.IsLinux;
         bool online = _pcState == PcState.Online || _demoMode;
         bool isActive = _demoMode ? true : _keepAwake.State == KeepAwakeState.Active;
         bool isConnecting = !_demoMode && _keepAwake.State == KeepAwakeState.Connecting;
@@ -930,7 +958,9 @@ public partial class MainWindow : Window
             string why = _demoMode ? "Auto · Bridge"
                 : (_manualKeepAwake ? "Active" : (_tunnel.AnyRunningOrBusy && _config.KeepAwake.AutoKeepAwakeWithBridge ? "Active · Bridge" : "Active · Wake"));
             KeepAwakeStatusText.Text = why;
-            KeepAwakeSubText.Text = "Holding remote SYSTEM lease · Display & GPU D3 sleep untouched";
+            KeepAwakeSubText.Text = isLinux
+                ? "Holding systemd-inhibit sleep lock · Display & GPU D3 untouched"
+                : "Holding remote SYSTEM lease · Display & GPU D3 sleep untouched";
             SleepGuardCard.BorderBrush = GetBrush("OnlineBorderBrush");
         }
         else if (isConnecting)
@@ -974,31 +1004,70 @@ public partial class MainWindow : Window
                 KeepAwakeStatusDot.Fill = GetBrush("OfflineAccentBrush");
                 KeepAwakeStatusText.Foreground = GetBrush("OfflineAccentBrush");
                 KeepAwakeStatusText.Text = "Off";
-                KeepAwakeSubText.Text = online
-                    ? "Auto-arms on Wake & Bridge · Never wakes display or GPU D3 sleep"
-                    : "Auto-arms when you Wake PC · Released cleanly on Sleep or Quit";
+                KeepAwakeSubText.Text = isLinux
+                    ? "systemd-inhibit sleep lock · Never wakes display or GPU D3"
+                    : (online
+                        ? "Auto-arms on Wake & Bridge · Never wakes display or GPU D3 sleep"
+                        : "Auto-arms when you Wake PC · Released cleanly on Sleep or Quit");
                 SleepGuardCard.BorderBrush = GetBrush("CardBorderBrush");
             }
         }
 
-        UnattendTimerBtn.IsEnabled = !_demoMode && online && !_isSleepPolicyBusy && !_isPowerBusy && _config.Profile.IsSshConfigured;
-        if (_sleepPolicy is not null)
+        if (isLinux || _sleepPolicy is { IsLinux: true })
         {
-            string unattendLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.UnattendedSleepSeconds);
-            string normalLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.NormalSleepSeconds);
-            UnattendTimerBtnText.Text = _isSleepPolicyBusy ? "Saving…" : unattendLabel;
-            UnattendTimerMetaText.Text = $"WoL Safety Net: {unattendLabel}  ·  Normal Sleep: {normalLabel}";
-            UnattendTimerMetaText.Foreground = _sleepPolicy.IsAggressiveDefault
-                ? GetBrush("BootingAccentBrush")
-                : GetBrush("TextSecondaryBrush");
+            UnattendTimerBtn.Visibility = Visibility.Collapsed;
+            if (_sleepPolicy is { IsLinux: true })
+            {
+                string wolStr = _sleepPolicy.WakeOnLanEnabled ? "Armed (g)" : "Off";
+                string idleStr = _sleepPolicy.SleepMasked
+                    ? "Masked"
+                    : RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.NormalSleepSeconds);
+                UnattendTimerMetaText.Text = $"WoL: {wolStr}  ·  Idle Auto-Sleep: {idleStr}";
+                UnattendTimerMetaText.Foreground = !_sleepPolicy.WakeOnLanEnabled
+                    ? GetBrush("BootingAccentBrush")
+                    : GetBrush("TextSecondaryBrush");
+
+                if (!string.IsNullOrWhiteSpace(_sleepPolicy.DualBootTargetEntry))
+                {
+                    DualBootActionRow.Visibility = Visibility.Visible;
+                    DualBootMetaText.Text = $"GRUB: {_sleepPolicy.DualBootTargetEntry}";
+                    RebootToWindowsBtn.IsEnabled = !_demoMode && online && !_isPowerBusy;
+                }
+                else
+                {
+                    DualBootActionRow.Visibility = Visibility.Collapsed;
+                }
+            }
+            else
+            {
+                UnattendTimerMetaText.Text = online ? "Linux Power & WoL: Querying…" : "Linux Power & WoL: Available when online";
+                UnattendTimerMetaText.Foreground = GetBrush("TextSecondaryBrush");
+                DualBootActionRow.Visibility = Visibility.Collapsed;
+            }
         }
         else
         {
-            UnattendTimerBtnText.Text = _isSleepPolicyBusy ? "…" : "Timer";
-            UnattendTimerMetaText.Text = online
-                ? "WoL Safety Net: Querying powercfg…"
-                : "WoL Safety Net: Available when PC is online";
-            UnattendTimerMetaText.Foreground = GetBrush("TextSecondaryBrush");
+            DualBootActionRow.Visibility = Visibility.Collapsed;
+            UnattendTimerBtn.Visibility = Visibility.Visible;
+            UnattendTimerBtn.IsEnabled = !_demoMode && online && !_isSleepPolicyBusy && !_isPowerBusy && _config.Profile.IsSshConfigured;
+            if (_sleepPolicy is not null)
+            {
+                string unattendLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.UnattendedSleepSeconds);
+                string normalLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.NormalSleepSeconds);
+                UnattendTimerBtnText.Text = _isSleepPolicyBusy ? "Saving…" : unattendLabel;
+                UnattendTimerMetaText.Text = $"WoL Safety Net: {unattendLabel}  ·  Normal Sleep: {normalLabel}";
+                UnattendTimerMetaText.Foreground = _sleepPolicy.IsAggressiveDefault
+                    ? GetBrush("BootingAccentBrush")
+                    : GetBrush("TextSecondaryBrush");
+            }
+            else
+            {
+                UnattendTimerBtnText.Text = _isSleepPolicyBusy ? "…" : "Timer";
+                UnattendTimerMetaText.Text = online
+                    ? "WoL Safety Net: Querying powercfg…"
+                    : "WoL Safety Net: Available when PC is online";
+                UnattendTimerMetaText.Foreground = GetBrush("TextSecondaryBrush");
+            }
         }
     }
 
@@ -1511,70 +1580,111 @@ public partial class MainWindow : Window
     // Demo Mode & Automated High-DPI Screenshot Capture (--demo --capture-docs=<dir>)
     // -------------------------------------------------------------------------
 
-    private static AppConfig BuildDemoConfig() => new()
+    private static AppConfig BuildDemoConfig()
     {
-        ThemeMode = AppThemeMode.Midnight,
-        Profile = new PcProfile
+        var cfg = new AppConfig
         {
-            DisplayName = "Workstation PC",
-            SshHost = "WORKSTATION",
-            HostIp = "192.168.1.50",
-            SshUsername = "admin",
-            SshPort = 22,
-            MacAddress = "00-11-22-33-44-55",
-            BroadcastAddress = "192.168.1.255",
-            WolPort = 9,
-            WakeTimeoutSeconds = 60,
-            ConfirmShutdown = true,
-            RemoteDesktopCommand = "mstsc.exe",
-            RemoteDesktopArgs = "/v:{HostIp}"
-        },
-        WindowsServices =
-        [
-            new ManagedWindowsService { ServiceName = "SunshineService", DisplayName = "Sunshine", PinnedToHome = true },
-            new ManagedWindowsService { ServiceName = "OpenVPNService", DisplayName = "OpenVPN Service", PinnedToHome = false }
-        ],
-        ScriptServices =
-        [
-            new ManagedScriptService
+            ThemeMode = AppThemeMode.Midnight,
+            Profile = new PcProfile
             {
-                Id = "inferzero-demo",
-                DisplayName = "InferZero LLM",
-                WorkingDirectory = "~/apps/inferzero",
-                StartCommand = "pwsh -NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
-                ScriptGlob = "start-*.ps1",
-                SelectedScript = "start-qwen4-q4kxl.ps1",
-                ProcessName = "serverz",
-                LocalHealthUrl = "http://127.0.0.1:18080/health",
-                LocalPropsUrl = "http://127.0.0.1:18080/props",
-                PinnedToHome = true
+                DisplayName = "Workstation PC",
+                SshHost = "WORKSTATION",
+                HostIp = "192.168.1.50",
+                SshUsername = "admin",
+                SshPort = 22,
+                OsKind = RemoteOsKind.Windows,
+                MacAddress = "00-11-22-33-44-55",
+                BroadcastAddress = "192.168.1.255",
+                WolPort = 9,
+                WakeTimeoutSeconds = 60,
+                ConfirmShutdown = true,
+                RemoteDesktopCommand = "mstsc.exe",
+                RemoteDesktopArgs = "/v:{HostIp}"
             },
-            new ManagedScriptService
-            {
-                Id = "sillytavern-demo",
-                DisplayName = "SillyTavern",
-                WorkingDirectory = "~/apps/sillytavern",
-                StartCommand = "pwsh -NoProfile -ExecutionPolicy Bypass -File \"./start.ps1\"",
-                ProcessName = "node",
-                ProcessCommandMatch = "SillyTavern",
-                LocalHealthUrl = "http://127.0.0.1:8000",
-                PinnedToHome = false
-            }
-        ],
-        Bridge = new BridgeSettings
-        {
-            SshHost = "WORKSTATION",
-            Forwards =
+            WindowsServices =
             [
-                new PortForwardRule { Id = "fwd-inferzero", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080, Enabled = true },
-                new PortForwardRule { Id = "fwd-sunshine-ui", Name = "Sunshine", LocalPort = 47990, RemotePort = 47990, UseHttps = true, Enabled = true },
-                new PortForwardRule { Id = "fwd-sunshine-api", Name = "Sunshine", LocalPort = 47989, RemotePort = 47989, Enabled = true },
-                new PortForwardRule { Id = "fwd-comfy", Name = "ComfyUI", LocalPort = 3000, RemotePort = 8188, Enabled = false }
+                new ManagedWindowsService { ServiceName = "SunshineService", DisplayName = "Sunshine", PinnedToHome = true },
+                new ManagedWindowsService { ServiceName = "OpenVPNService", DisplayName = "OpenVPN Service", PinnedToHome = false }
             ],
-            AutoReconnect = true,
-            AutoConnectOnLaunch = false
-        }
-    };
+            ScriptServices =
+            [
+                new ManagedScriptService
+                {
+                    Id = "inferzero-demo",
+                    DisplayName = "InferZero LLM",
+                    WorkingDirectory = "~/apps/inferzero",
+                    StartCommand = "pwsh -NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+                    ScriptGlob = "start-*.ps1",
+                    SelectedScript = "start-qwen4-q4kxl.ps1",
+                    ProcessName = "serverz",
+                    LocalHealthUrl = "http://127.0.0.1:18080/health",
+                    LocalPropsUrl = "http://127.0.0.1:18080/props",
+                    PinnedToHome = true
+                },
+                new ManagedScriptService
+                {
+                    Id = "sillytavern-demo",
+                    DisplayName = "SillyTavern",
+                    WorkingDirectory = "~/apps/sillytavern",
+                    StartCommand = "pwsh -NoProfile -ExecutionPolicy Bypass -File \"./start.ps1\"",
+                    ProcessName = "node",
+                    ProcessCommandMatch = "SillyTavern",
+                    LocalHealthUrl = "http://127.0.0.1:8000",
+                    PinnedToHome = false
+                }
+            ],
+            Bridge = new BridgeSettings
+            {
+                SshHost = "WORKSTATION",
+                Forwards =
+                [
+                    new PortForwardRule { Id = "fwd-inferzero", Name = "InferZero LLM", LocalPort = 18080, RemotePort = 18080, Enabled = true },
+                    new PortForwardRule { Id = "fwd-sunshine-ui", Name = "Sunshine", LocalPort = 47990, RemotePort = 47990, UseHttps = true, Enabled = true },
+                    new PortForwardRule { Id = "fwd-sunshine-api", Name = "Sunshine", LocalPort = 47989, RemotePort = 47989, Enabled = true },
+                    new PortForwardRule { Id = "fwd-comfy", Name = "ComfyUI", LocalPort = 3000, RemotePort = 8188, Enabled = false }
+                ],
+                AutoReconnect = true,
+                AutoConnectOnLaunch = false
+            }
+        };
+
+        cfg.EnsureHostsMigrated();
+        cfg.Hosts.Add(new HostWorkspace
+        {
+            Id = "host-linux-demo",
+            Profile = new PcProfile
+            {
+                DisplayName = "AI Server (Ubuntu)",
+                SshHost = "ai-server",
+                HostIp = "192.168.1.51",
+                SshUsername = "ubuntu",
+                SshPort = 22,
+                OsKind = RemoteOsKind.Linux,
+                MacAddress = "00-11-22-33-44-66",
+                BroadcastAddress = "192.168.1.255"
+            },
+            WindowsServices =
+            [
+                new ManagedWindowsService { ServiceName = "user:xedeek.service", DisplayName = "XeDeek Daemon", Scope = "user", PinnedToHome = true },
+                new ManagedWindowsService { ServiceName = "gdm3.service", DisplayName = "GNOME Display Manager", PinnedToHome = false }
+            ],
+            ScriptServices =
+            [
+                ConfigImportExport.XeDeekTemplate()
+            ],
+            Bridge = new BridgeSettings
+            {
+                SshHost = "ai-server",
+                Forwards =
+                [
+                    new PortForwardRule { Id = "fwd-xedeek-ui", Name = "XeDeek WebUI", LocalPort = 8090, RemotePort = 8090, Enabled = true },
+                    new PortForwardRule { Id = "fwd-xedeek-api", Name = "XeDeek API", LocalPort = 8080, RemotePort = 8080, Enabled = true }
+                ],
+                AutoReconnect = true
+            }
+        });
+        return cfg;
+    }
 
     private async Task ApplyDemoShowcaseAsync()
     {

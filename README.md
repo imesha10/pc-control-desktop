@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Core-Zero%20NuGet%20Deps-0EA5E9?style=for-the-badge&logo=shield&logoColor=white" alt="Zero NuGet Dependencies" />
 </p>
 
-*Unifies **Wake and Sleep Console**, **LoopBridge**, and the latest **PC Control (Android)** capabilities into one cohesive Windows 11 desktop experience with Auto, Dark, Midnight OLED, and Light themes.*
+*Unifies **Wake and Sleep Console**, **LoopBridge**, and the latest **PC Control (Android)** capabilities into one cohesive Windows 11 desktop experience for both **Windows 11 & Ubuntu/Linux dual-boot hosts**, with Auto, Dark, Midnight OLED, and Light themes.*
 
 </div>
 
@@ -50,7 +50,7 @@
     <td width="20%" align="center" valign="top">
       <img src="docs/screen-settings.png" width="100%" alt="Settings, Themes and Remote Keys" /><br />
       <strong>⚙️ Settings &amp; Keys</strong><br />
-      <sub>Live theme swatches, SSH MAC auto-detect, remote <code>authorized_keys</code> inspector &amp; JSON sync</sub>
+      <sub>Live theme swatches, multi-host OS profiles, SSH MAC auto-detect, <code>authorized_keys</code> inspector &amp; JSON sync</sub>
     </td>
   </tr>
 </table>
@@ -67,16 +67,17 @@
         <li><strong>Smart Subnet-Bound WoL:</strong> Automatically binds UDP sockets to the matching local LAN NIC and sends 3-burst Magic Packets to your subnet broadcast address (ports <code>9</code> &amp; <code>7</code>) so VPNs or virtual adapters never interfere.</li>
         <li><strong>3-Stage Live Boot Tracker:</strong> Morphs the Wake button into a real-time <em>Packet Sent → LAN Ping → SSH Ready</em> progress tracker with countdown timer and millisecond latency readout.</li>
         <li><strong>Automatic MAC &amp; Broadcast Detection:</strong> One-click <strong>Auto-Detect</strong> queries your remote PC's physical Ethernet NIC over SSH and fills both MAC address and subnet broadcast IP automatically.</li>
-        <li><strong>True S3 Sleep, Full S5 Shut Down &amp; Sleep Guard:</strong> Spawns a detached Win32 <code>PowrProf.dll::SetSuspendState(false, false, false)</code> call for true S3 standby (keeping WoL armed), runs <code>shutdown /s /t 2</code> to bypass Fast Startup, and includes a built-in <strong>Sleep Guard</strong> that defeats Windows 11's hidden 2-minute unattended WoL sleep timer via a zero-GPU-wake <code>PowerRequestSystemRequired</code> lease (auto-armed on Wake &amp; Bridge, released on Sleep/Quit) plus a 1-click remote <code>UNATTENDSLEEP</code> safety-net timer selector.</li>
+        <li><strong>True S3 Sleep, Full S5 Shut Down &amp; Sleep Guard:</strong> Supports both Windows (<code>SetSuspendState</code> / <code>PowerRequestSystemRequired</code> / <code>UNATTENDSLEEP</code>) and Ubuntu/Linux (<code>systemctl suspend</code> / <code>systemd-inhibit</code> sleep locks / persistent WoL), defeating unattended sleep timers with zero GPU wake.</li>
+        <li><strong>Multi-Host Switcher &amp; Dual-Boot Awareness:</strong> Click the footer host pill to switch seamlessly between Windows and Linux workspaces auto-discovered from <code>~/.ssh/config</code> (respecting <code>HostKeyAlias</code> for same-IP dual-boot hosts). Detects OS mismatches via SSH banner sniffing and offers one-click GRUB <strong>Reboot to Windows</strong>.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>🎛️ Services &amp; Local AI Servers</h3>
       <ul>
         <li><strong>Pinned Quick Glance on Home:</strong> Pin favorite Windows services (e.g. <strong>Sunshine</strong>) and background servers (e.g. <strong>InferZero LLM</strong>) directly to the Power tab for one-click Start/Stop toggles.</li>
-        <li><strong>Windows Services Browser:</strong> One-click <strong>Enable &amp; Start</strong>, <strong>Stop &amp; Disable</strong>, and <strong>Restart</strong>, plus a searchable <strong>Browse PC Services</strong> picker for every service on the remote PC.</li>
-        <li><strong>Remote File Explorer &amp; Smart Script Auto-Detect:</strong> Click <strong>Browse Script</strong> to navigate drives &amp; folders on your remote PC over SSH and pick any <code>.ps1</code>, <code>.bat</code>, <code>.cmd</code>, <code>.py</code>, <code>.js</code>, <code>.exe</code>, or <code>.lnk</code> file — PC Control Desktop automatically resolves shortcuts, detects <code>.venv</code>/<code>pwsh</code>, discovers sibling multi-script globs (<code>start-*.ps1</code>), extracts the real child process &amp; port, and fills <code>/health</code>/<code>/props</code> URLs.</li>
-        <li><strong>Detect Running Apps, Live Popup Terminal &amp; Bridge Link:</strong> Click <strong>Detect Running</strong> to capture any live user server, click <strong><code>&gt;_</code></strong> on any App, Running Process, or Windows Service to open a non-modal <strong>Live Popup Console</strong> (streams PC Control logs unbuffered, inspects redirected stdout/stderr handles, attaches directly to external <code>conhost</code> &amp; Windows Terminal buffers, or auto-tails app logs — closing the terminal never stops the remote app), and click <strong><code>:PORT</code></strong> to bridge its port.</li>
+        <li><strong>Services Browser (Windows &amp; systemd):</strong> One-click <strong>Enable &amp; Start</strong>, <strong>Stop &amp; Disable</strong>, and <strong>Restart</strong> across Windows Services and Linux <code>systemd</code> units (both system and <code>user:</code> scopes), plus a searchable full-list browser.</li>
+        <li><strong>Remote File Explorer &amp; Smart Script Auto-Detect:</strong> Click <strong>Browse Script</strong> to navigate Windows drives or Linux folders over SSH and pick any <code>.ps1</code>, <code>.bat</code>, <code>.cmd</code>, <code>.sh</code>, <code>.py</code>, <code>.js</code>, <code>.exe</code>, or <code>.lnk</code> file — auto-detects <code>.venv</code>/<code>pwsh</code>, sibling globs (<code>start-*.ps1</code>/<code>start-*.sh</code>), child process &amp; port (including <code>${VAR:-PORT}</code> defaults), and <code>/health</code>/<code>/props</code> URLs (including XeDeek).</li>
+        <li><strong>Detect Running Apps, Live Popup Terminal &amp; Graceful Stop:</strong> Click <strong>Detect Running</strong> to capture live servers, click <strong><code>&gt;_</code></strong> on any App or Service to open a non-modal <strong>Live Popup Console</strong> (streams unbuffered logs, redirected handles, live Windows consoles, or Linux <code>journalctl</code>), and stop Linux launchers gracefully with <code>SIGTERM</code>-first so model unloads finish cleanly.</li>
       </ul>
     </td>
   </tr>
@@ -86,15 +87,15 @@
       <ul>
         <li><strong>Multiple Port Forwards &amp; Grouped App Cards:</strong> Map any number of local <code>127.0.0.1:&lt;local&gt;</code> ports to remote ports (1:1 or custom redirects like <code>:3000 ⇢ :8188</code>). Multiple ports sharing the same app name automatically group into a sleek collapsible section with a group-level master toggle alongside per-port switches.</li>
         <li><strong>Automatic HTTP &amp; HTTPS Detection (Self-Signed Loopback TLS):</strong> Both <strong>Auto-Scan</strong> and the live loopback monitor automatically detect <code>HTTPS</code> web UIs (including self-signed TLS services like Sunshine on <code>:47990</code>), badge them clearly, and launch/copy <code>https://127.0.0.1:&lt;port&gt;</code> automatically.</li>
-        <li><strong>Non-Hardcoded Remote Port Auto-Scan:</strong> One-click <strong>Auto-Scan</strong> discovers live non-system TCP, HTTP, HTTPS, and LLM listeners on your remote PC via Windows process metadata &amp; live local header/<code>/props</code> introspection — zero hardcoded app lists!</li>
+        <li><strong>Non-Hardcoded Remote Port Auto-Scan:</strong> One-click <strong>Auto-Scan</strong> discovers live non-system TCP, HTTP, HTTPS, and LLM listeners on Windows or Linux (<code>ss -tlnp</code> + local header/<code>/props</code>/<code>/v1/models</code> introspection) — zero hardcoded app lists!</li>
         <li><strong>Zero Orphaned Processes:</strong> Wraps every spawned <code>ssh.exe</code> inside a shared Windows Kernel Job Object (<code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code>) with <code>-o RemoteCommand=none</code> and PID-verified <code>iphlpapi.dll</code> binding.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>🪟 Display Modes, GPU VRAM &amp; Windows 11 Craft</h3>
       <ul>
-        <li><strong>3 One-Click Display Modes:</strong> Switch seamlessly between <strong>Desk Monitor Only</strong> (disables Virtual Display Driver, restores desktop &amp; wakes physical screen), <strong>Moonlight / Sunshine (VDD)</strong> (enables VDD, isolates virtual display, auto-syncs <code>sunshine.conf</code> <code>output_name</code> &amp; starts streaming), and <strong>Headless Server</strong> (disables VDD, powers off monitor, suspends Explorer/overlays &amp; recycles DWM to cut idle VRAM from ~300 MB down to ~20 MB).</li>
-        <li><strong>Real-Time GPU VRAM Monitor (<code>htop</code>-Style):</strong> Click the Live pill to cycle between <strong>5s</strong>, <strong>1s</strong>, <strong>0.1s (10 Hz)</strong> native PDH streaming, and <strong>Paused</strong> — tracks dedicated/shared VRAM, D0/D3 power state, and top per-process GPU memory consumers with zero Session 1 monitor wake, alongside quick <strong>Wake Screen</strong>, <strong>Monitor Off</strong>, and <strong>Restore Desktop</strong> tools.</li>
+        <li><strong>3 One-Click Display Modes (Windows &amp; Linux):</strong> On Windows, switches between <strong>Desk Monitor Only</strong>, <strong>Moonlight / Sunshine (VDD)</strong>, and <strong>Headless Server</strong> (disables VDD, suspends Explorer/overlays, recycles DWM &amp; sends Session 1 monitor-off so GPUs enter true D3 sleep). On Linux, toggles <code>gdm3</code>/display manager, <code>multi-user.target</code> headless boot default, and Sunshine seamlessly.</li>
+        <li><strong>Real-Time GPU VRAM Monitor (<code>htop</code>-Style):</strong> Click the Live pill to cycle between <strong>5s</strong>, <strong>1s</strong>, <strong>0.1s (10 Hz)</strong>, and <strong>Paused</strong> — short-circuits before touching PDH counters or DRM <code>fdinfo</code> when the GPU is in D3 sleep so monitoring never wakes an idle GPU, and shows console display state (<code>Screen: On/Off</code>) plus top VRAM consumers.</li>
         <li><strong>Native Windows 11 Fluent UI &amp; Floating Toasts:</strong> True DWM Mica backdrop, rounded corners, non-shifting floating glass toast notifications (hover-to-pause + auto-dismiss countdown), keyboard shortcuts (<code>Ctrl+1..5</code>, <code>F5</code>, <code>Esc</code>), and 4 live themes.</li>
         <li><strong>Remote SSH Key Inspector &amp; JSON Sync:</strong> Inspect/revoke remote <code>authorized_keys</code> with SHA-256 fingerprints and export/import unified JSON compatible with <a href="https://github.com/imesha10/pc-control"><strong>PC Control Android</strong></a>, <em>Wake and Sleep Console</em>, and <em>LoopBridge</em>.</li>
       </ul>
@@ -219,7 +220,7 @@ pc-control-desktop/
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (27 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (33 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
     ├── Dialogs/                           # ScriptConsoleWindow, RemoteFileBrowserDialog, ScriptEditorDialog, PortForwardDialog & JsonImportDialog

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -96,15 +97,106 @@ public sealed class PowerController
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly ConcurrentDictionary<string, RemoteOsKind> OsCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void ClearOsCache(string? sshTarget = null)
+    {
+        if (string.IsNullOrWhiteSpace(sshTarget))
+            OsCache.Clear();
+        else
+            OsCache.TryRemove(sshTarget.Trim(), out _);
+    }
+
+    public static RemoteOsKind DetectOsFromSshBanner(string? banner)
+    {
+        if (string.IsNullOrWhiteSpace(banner))
+            return RemoteOsKind.Auto;
+
+        if (banner.Contains("Windows", StringComparison.OrdinalIgnoreCase))
+            return RemoteOsKind.Windows;
+
+        if (banner.Contains("Ubuntu", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("Debian", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("Linux", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("Fedora", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("Arch", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("Alpine", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("RHEL", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("CentOS", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("SUSE", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("FreeBSD", StringComparison.OrdinalIgnoreCase) ||
+            banner.Contains("Raspbian", StringComparison.OrdinalIgnoreCase))
+        {
+            return RemoteOsKind.Linux;
+        }
+
+        return RemoteOsKind.Auto;
+    }
+
+    public async Task<RemoteOsKind> ResolveRemoteOsAsync(PcProfile profile, CancellationToken ct)
+    {
+        if (profile.OsKind != RemoteOsKind.Auto)
+            return profile.OsKind;
+
+        if (profile.RuntimeDetectedOs != RemoteOsKind.Auto)
+            return profile.RuntimeDetectedOs;
+
+        string target = profile.EffectiveSshTarget;
+        if (string.IsNullOrWhiteSpace(target))
+            return RemoteOsKind.Windows;
+
+        if (OsCache.TryGetValue(target, out var cached) && cached != RemoteOsKind.Auto)
+        {
+            profile.RuntimeDetectedOs = cached;
+            return cached;
+        }
+
+        // Fast SSH banner sniff first (no shell execution cost)
+        if (profile.IsNetworkConfigured)
+        {
+            var (ok, _, banner) = await ProbeSshPortAsync(profile.HostIp.Trim(), profile.SshPort, 1200, ct);
+            if (ok)
+            {
+                var bannerOs = DetectOsFromSshBanner(banner);
+                if (bannerOs != RemoteOsKind.Auto)
+                {
+                    OsCache[target] = bannerOs;
+                    profile.RuntimeDetectedOs = bannerOs;
+                    return bannerOs;
+                }
+            }
+        }
+
+        // Fallback uname probe over SSH
+        var (sshOk, stdOut, _) = await RunSshRawAsync(profile, "uname -s 2>/dev/null || echo WINDOWS", 8, ct);
+        if (sshOk)
+        {
+            RemoteOsKind detected = stdOut.Contains("Linux", StringComparison.OrdinalIgnoreCase) ||
+                                    stdOut.Contains("Darwin", StringComparison.OrdinalIgnoreCase)
+                ? RemoteOsKind.Linux
+                : RemoteOsKind.Windows;
+            OsCache[target] = detected;
+            profile.RuntimeDetectedOs = detected;
+            return detected;
+        }
+
+        return RemoteOsKind.Windows;
+    }
+
     public async Task<ProbeResult> CheckStatusAsync(PcProfile profile, CancellationToken ct)
     {
         if (!profile.IsNetworkConfigured)
             return new ProbeResult(PcState.NotConfigured);
 
-        // 1. Check SSH TCP port first — proves OS & sshd are ready + records latency
-        var (tcpOk, latencyMs) = await CanConnectTcpAsync(profile.HostIp.Trim(), profile.SshPort, 1200, ct);
+        // 1. Check SSH TCP port first — proves OS & sshd are ready, records latency, and sniffs OS banner
+        var (tcpOk, latencyMs, banner) = await ProbeSshPortAsync(profile.HostIp.Trim(), profile.SshPort, 1200, ct);
         if (tcpOk)
-            return new ProbeResult(PcState.Online, latencyMs);
+        {
+            RemoteOsKind bannerOs = DetectOsFromSshBanner(banner);
+            if (bannerOs != RemoteOsKind.Auto && !string.IsNullOrWhiteSpace(profile.EffectiveSshTarget))
+                OsCache[profile.EffectiveSshTarget] = bannerOs;
+            return new ProbeResult(PcState.Online, latencyMs, bannerOs, banner);
+        }
 
         // 2. Fallback ICMP ping — detects PC booting before sshd comes online
         try
@@ -197,8 +289,28 @@ public sealed class PowerController
             : new CommandResult(false, "Failed to send Wake-on-LAN packet on any active network adapter.");
     }
 
-    public Task<CommandResult> SleepAsync(PcProfile profile, CancellationToken ct)
+    public async Task<CommandResult> SleepAsync(PcProfile profile, CancellationToken ct)
     {
+        if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            const string script = """
+set -euo pipefail
+state="$(systemctl is-enabled suspend.target 2>/dev/null || true)"
+if [ "$state" = "masked" ]; then
+  echo "ERR:suspend.target is masked on this Linux host. Unmask it or use Shut Down / Restart." >&2
+  exit 1
+fi
+if sudo -n true 2>/dev/null; then
+  nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl suspend' >/dev/null 2>&1 </dev/null &
+  echo "Sleep command sent (Linux suspend — WoL stays armed)."
+else
+  nohup sh -c 'sleep 2; systemctl suspend' >/dev/null 2>&1 </dev/null &
+  echo "Sleep command sent via polkit (Linux suspend)."
+fi
+""";
+            return await RunRemoteBashOutcomeAsync(profile, script, 12, "Sleep command sent (Linux suspend).", ct);
+        }
+
         // Detached WMI process survives SSH disconnect, waits 2s, then triggers true S3 Standby (keeps WoL armed)
         const string innerScript =
             "Start-Sleep -Seconds 2; " +
@@ -209,20 +321,79 @@ public sealed class PowerController
         string launcher =
             $"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = 'powershell.exe -NoProfile -WindowStyle Hidden -EncodedCommand {encoded}' }} | Out-Null";
 
-        return RunRemotePowerShellOutcomeAsync(profile, launcher, 12, "Sleep command sent (true S3 standby — WoL stays armed).", ct);
+        return await RunRemotePowerShellOutcomeAsync(profile, launcher, 12, "Sleep command sent (true S3 standby — WoL stays armed).", ct);
     }
 
-    public Task<CommandResult> ShutdownAsync(PcProfile profile, CancellationToken ct)
-        => RunSshOutcomeAsync(profile, "shutdown /s /t 2", 12, "Full S5 shutdown command sent (Fast Startup bypassed).", ct);
+    public async Task<CommandResult> ShutdownAsync(PcProfile profile, CancellationToken ct)
+    {
+        if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            const string script = """
+set -euo pipefail
+if ! sudo -n true 2>/dev/null; then
+  echo "Passwordless sudo is not configured for systemctl poweroff on this Linux host." >&2
+  exit 1
+fi
+nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl poweroff' >/dev/null 2>&1 </dev/null &
+echo "Full poweroff command sent (Linux)."
+""";
+            return await RunRemoteBashOutcomeAsync(profile, script, 12, "Full poweroff command sent (Linux).", ct);
+        }
 
-    public Task<CommandResult> RestartAsync(PcProfile profile, CancellationToken ct)
-        => RunSshOutcomeAsync(profile, "shutdown /r /t 2", 12, "Clean restart command sent.", ct);
+        return await RunSshOutcomeAsync(profile, "shutdown /s /t 2", 12, "Full S5 shutdown command sent (Fast Startup bypassed).", ct);
+    }
+
+    public async Task<CommandResult> RestartAsync(PcProfile profile, CancellationToken ct)
+    {
+        if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            const string script = """
+set -euo pipefail
+if ! sudo -n true 2>/dev/null; then
+  echo "Passwordless sudo is not configured for systemctl reboot on this Linux host." >&2
+  exit 1
+fi
+nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl reboot' >/dev/null 2>&1 </dev/null &
+echo "Clean restart command sent (Linux)."
+""";
+            return await RunRemoteBashOutcomeAsync(profile, script, 12, "Clean restart command sent (Linux).", ct);
+        }
+
+        return await RunSshOutcomeAsync(profile, "shutdown /r /t 2", 12, "Clean restart command sent.", ct);
+    }
+
+    public async Task<CommandResult> RebootToBootEntryAsync(PcProfile profile, string grubMenuEntry, CancellationToken ct)
+    {
+        string cleaned = (grubMenuEntry ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(cleaned) || cleaned.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            return new CommandResult(false, "Invalid GRUB boot entry name.");
+
+        string esc = EscapeBashSingleQuoted(cleaned);
+        string script = $@"
+set -euo pipefail
+sudo -n /usr/sbin/grub-reboot '{esc}'
+nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl reboot' >/dev/null 2>&1 </dev/null &
+echo 'Rebooting into {esc}...'
+";
+        return await RunRemoteBashOutcomeAsync(profile, script, 14, $"Rebooting into '{cleaned}'…", ct);
+    }
 
     public async Task<CommandResult> TestSshConnectionAsync(PcProfile profile, CancellationToken ct)
     {
-        var (ok, stdOut, err) = await RunSshRawAsync(profile, "echo PC_CONTROL_SSH_OK", 10, ct);
+        var (ok, stdOut, err) = await RunSshRawAsync(profile, "echo PC_CONTROL_SSH_OK && (uname -s 2>/dev/null || echo Windows)", 10, ct);
         if (ok && stdOut.Contains("PC_CONTROL_SSH_OK", StringComparison.Ordinal))
-            return new CommandResult(true, $"SSH connection to '{profile.EffectiveSshTarget}' verified!");
+        {
+            RemoteOsKind os = stdOut.Contains("Linux", StringComparison.OrdinalIgnoreCase)
+                ? RemoteOsKind.Linux
+                : (stdOut.Contains("Windows", StringComparison.OrdinalIgnoreCase) ? RemoteOsKind.Windows : RemoteOsKind.Auto);
+            if (os != RemoteOsKind.Auto)
+            {
+                OsCache[profile.EffectiveSshTarget] = os;
+                profile.RuntimeDetectedOs = os;
+            }
+            string osNote = os != RemoteOsKind.Auto ? $" ({os})" : string.Empty;
+            return new CommandResult(true, $"SSH connection to '{profile.EffectiveSshTarget}' verified{osNote}!");
+        }
         return new CommandResult(false, string.IsNullOrWhiteSpace(err) ? "SSH connection failed." : err);
     }
 
@@ -230,6 +401,98 @@ public sealed class PowerController
         PcProfile profile,
         CancellationToken ct)
     {
+        if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string targetEsc = EscapeBashSingleQuoted(profile.HostIp?.Trim() ?? string.Empty);
+            string bash = $@"
+python3 - '{targetEsc}' <<'PYEOF'
+import json, os, socket, subprocess, sys
+target_ip = sys.argv[1].strip()
+raw = subprocess.check_output(['ip', '-j', 'addr'], text=True, timeout=5)
+ifaces = json.loads(raw)
+
+chosen = None
+chosen_addr = None
+
+def pick_ipv4(iface):
+    for ai in iface.get('addr_info') or []:
+        if ai.get('family') == 'inet' and ai.get('local'):
+            return ai
+    return None
+
+if target_ip:
+    for iface in ifaces:
+        for ai in iface.get('addr_info') or []:
+            if ai.get('family') == 'inet' and ai.get('local') == target_ip:
+                if iface.get('address') and iface.get('ifname') != 'lo':
+                    chosen, chosen_addr = iface, ai
+                    break
+        if chosen:
+            break
+
+if not chosen:
+    candidates = []
+    for iface in ifaces:
+        name = iface.get('ifname', '')
+        mac = iface.get('address', '')
+        if not mac or mac == '00:00:00:00:00:00' or name == 'lo':
+            continue
+        if iface.get('operstate') != 'UP':
+            continue
+        if name.startswith(('docker', 'br-', 'veth', 'virbr', 'tun', 'tap')):
+            continue
+        is_eth = 0 if name.startswith(('en', 'eth')) else 1
+        candidates.append((is_eth, name, iface, pick_ipv4(iface)))
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    if candidates:
+        _, _, chosen, chosen_addr = candidates[0]
+
+if not chosen:
+    sys.stderr.write('Could not locate an active network adapter with a MAC address on the remote Linux host.\n')
+    sys.exit(1)
+
+ifname = chosen.get('ifname', '')
+desc = ''
+try:
+    uevent = open(f'/sys/class/net/{{ifname}}/device/uevent').read()
+    for line in uevent.splitlines():
+        if line.startswith('DRIVER='):
+            desc = line.split('=', 1)[1]
+            break
+except OSError:
+    pass
+
+print(json.dumps({{
+    'macAddress': chosen.get('address', ''),
+    'ipAddress': (chosen_addr or {{}}).get('local', target_ip),
+    'prefixLength': int((chosen_addr or {{}}).get('prefixlen', 24)),
+    'adapterName': ifname,
+    'adapterDescription': desc or 'Ethernet',
+    'computerName': socket.gethostname()
+}}))
+PYEOF
+";
+            var (lOk, lOut, lErr) = await RunRemoteBashAsync(profile, bash, 14, ct);
+            if (!lOk)
+                return (false, null, lErr);
+
+            try
+            {
+                string jsonObj = ExtractJsonObject(lOut);
+                var info = JsonSerializer.Deserialize<RemoteNetworkInfo>(jsonObj, JsonOptions);
+                if (info is null || string.IsNullOrWhiteSpace(info.MacAddress))
+                    return (false, null, "Remote host returned empty adapter info.");
+
+                info.MacAddress = WakeOnLanMath.FormatMacAddress(info.MacAddress);
+                info.BroadcastAddress = WakeOnLanMath.CalculateBroadcastAddress(info.IpAddress, info.PrefixLength) ?? string.Empty;
+                return (true, info, $"Detected MAC {info.MacAddress} ({info.AdapterName}).");
+            }
+            catch (Exception ex)
+            {
+                return (false, null, $"Could not parse remote network info: {ex.Message}");
+            }
+        }
+
         string hostEsc = EscapePsSingleQuoted(profile.HostIp?.Trim() ?? string.Empty);
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
@@ -498,6 +761,88 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         return File.Exists(sys32) ? sys32 : "ssh.exe";
     }
 
+    internal static (string RemoteCommand, string? StdInLine) BuildRemoteBashInvocation(string bashScript)
+    {
+        string normalized = (bashScript ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\r", "\n", StringComparison.Ordinal);
+        string payloadUtf8B64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(normalized));
+        return ("bash -c 'IFS= read -r b; printf \"%s\" \"$b\" | base64 -d | bash'", payloadUtf8B64);
+    }
+
+    internal static Task<(bool Success, string StdOut, string Error)> RunRemoteBashAsync(
+        PcProfile profile,
+        string bashScript,
+        int timeoutSeconds,
+        CancellationToken ct)
+    {
+        var (remoteCommand, stdInLine) = BuildRemoteBashInvocation(bashScript);
+        return RunSshRawAsync(profile, remoteCommand, timeoutSeconds, ct, stdInLine);
+    }
+
+    internal static async Task<CommandResult> RunRemoteBashOutcomeAsync(
+        PcProfile profile,
+        string bashScript,
+        int timeoutSeconds,
+        string fallbackSuccess,
+        CancellationToken ct)
+    {
+        var (ok, stdOut, err) = await RunRemoteBashAsync(profile, bashScript, timeoutSeconds, ct);
+        return ok
+            ? new CommandResult(true, string.IsNullOrWhiteSpace(stdOut) ? fallbackSuccess : stdOut)
+            : new CommandResult(false, err);
+    }
+
+    internal static (ProcessStartInfo? Psi, string Error) CreateStreamingLinuxPythonStartInfo(
+        PcProfile profile,
+        string pythonScript)
+    {
+        string target = profile.EffectiveSshTarget;
+        if (string.IsNullOrWhiteSpace(target))
+            return (null, "Configure an SSH host alias or IP + username in Settings first.");
+
+        string normalized = (pythonScript ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\r", "\n", StringComparison.Ordinal);
+        string payloadB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(normalized));
+        string remoteCmd = $"python3 -u -c \"import base64; exec(base64.b64decode('{payloadB64}').decode('utf-8'))\"";
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = ResolveSshExecutable(),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add("-T");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RemoteCommand=none");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("RequestTTY=no");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("BatchMode=yes");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ConnectTimeout=8");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("StrictHostKeyChecking=accept-new");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ServerAliveInterval=15");
+        psi.ArgumentList.Add("-o");
+        psi.ArgumentList.Add("ServerAliveCountMax=3");
+
+        if (string.IsNullOrWhiteSpace(profile.SshHost) && profile.SshPort is > 0 and not 22)
+        {
+            psi.ArgumentList.Add("-p");
+            psi.ArgumentList.Add(profile.SshPort.ToString());
+        }
+
+        psi.ArgumentList.Add(target);
+        psi.ArgumentList.Add(remoteCmd);
+        return (psi, string.Empty);
+    }
+
+    internal static string EscapeBashSingleQuoted(string value) => value.Replace("'", "'\"'\"'");
+
     internal static string EscapePsSingleQuoted(string value) => value.Replace("'", "''");
 
     internal static string ExtractJsonArray(string raw)
@@ -587,7 +932,7 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             .Replace("_x000D_", "\r", StringComparison.Ordinal)
             .Replace("_x0009_", " ", StringComparison.Ordinal);
 
-    private static async Task<(bool Ok, long? LatencyMs)> CanConnectTcpAsync(string host, int port, int timeoutMs, CancellationToken ct)
+    private static async Task<(bool Ok, long? LatencyMs, string Banner)> ProbeSshPortAsync(string host, int port, int timeoutMs, CancellationToken ct)
     {
         try
         {
@@ -597,7 +942,29 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             timeoutCts.CancelAfter(timeoutMs);
             await client.ConnectAsync(host, port, timeoutCts.Token);
             sw.Stop();
-            return (client.Connected, Math.Max(1, sw.ElapsedMilliseconds));
+            long latency = Math.Max(1, sw.ElapsedMilliseconds);
+
+            string banner = string.Empty;
+            try
+            {
+                using var bannerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                bannerCts.CancelAfter(450);
+                NetworkStream stream = client.GetStream();
+                byte[] buf = new byte[256];
+                int read = await stream.ReadAsync(buf.AsMemory(0, buf.Length), bannerCts.Token);
+                if (read > 0)
+                {
+                    banner = Encoding.ASCII.GetString(buf, 0, read)
+                        .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                        .FirstOrDefault() ?? string.Empty;
+                }
+            }
+            catch
+            {
+                // Port is still open even if banner read timed out
+            }
+
+            return (client.Connected, latency, banner.Trim());
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -605,7 +972,7 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
         }
         catch
         {
-            return (false, null);
+            return (false, null, string.Empty);
         }
     }
 

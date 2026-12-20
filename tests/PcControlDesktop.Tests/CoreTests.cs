@@ -635,4 +635,164 @@ public sealed class CoreTests
         Assert.Equal(2, snap.TopVramProcesses.Count);
         Assert.Equal("LogonUI", snap.TopVramProcesses[0].Name);
     }
+
+    [Fact]
+    public void SshConfigService_ParsesHostKeyAliasAndClassifiesActionShortcuts()
+    {
+        string[] lines =
+        [
+            "Host linux-box",
+            "  HostName 192.168.1.50",
+            "  User serveruser",
+            "  HostKeyAlias linux-host-key",
+            "",
+            "Host win-box win-alias",
+            "  HostName 192.168.1.50",
+            "  User winuser",
+            "  RemoteCommand pwsh",
+            "  HostKeyAlias win-host-key",
+            "",
+            "Host win-box-Off",
+            "  HostName 192.168.1.50",
+            "  User winuser",
+            "  RemoteCommand cd shortcuts; ./shutdown",
+            "  HostKeyAlias win-host-key"
+        ];
+
+        var primaries = SshConfigService.ParsePrimaryHosts(lines, includeActionShortcuts: false);
+        Assert.Equal(2, primaries.Count);
+        Assert.Equal("linux-box", primaries[0].Alias);
+        Assert.Equal("linux-host-key", primaries[0].HostKeyAlias);
+        Assert.False(primaries[0].IsActionShortcut);
+
+        Assert.Equal("win-box", primaries[1].Alias);
+        Assert.Equal("win-host-key", primaries[1].HostKeyAlias);
+        Assert.True(primaries[1].HasRemoteCommand);
+        Assert.False(primaries[1].IsActionShortcut);
+
+        var withShortcuts = SshConfigService.ParsePrimaryHosts(lines, includeActionShortcuts: true);
+        Assert.Equal(3, withShortcuts.Count);
+        Assert.True(withShortcuts[2].IsActionShortcut);
+    }
+
+    [Fact]
+    public void PowerController_DetectsOsFromSshBannerAndBuildsBashBase64Invocation()
+    {
+        Assert.Equal(RemoteOsKind.Linux, PowerController.DetectOsFromSshBanner("SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"));
+        Assert.Equal(RemoteOsKind.Linux, PowerController.DetectOsFromSshBanner("SSH-2.0-OpenSSH_9.6p1 Debian-1"));
+        Assert.Equal(RemoteOsKind.Windows, PowerController.DetectOsFromSshBanner("SSH-2.0-OpenSSH_for_Windows_9.5"));
+        Assert.Equal(RemoteOsKind.Auto, PowerController.DetectOsFromSshBanner("SSH-2.0-OpenSSH_9.9"));
+
+        var (cmd, stdin) = PowerController.BuildRemoteBashInvocation("echo line1\r\necho line2");
+        Assert.Contains("base64 -d | bash", cmd);
+        Assert.NotNull(stdin);
+        string decoded = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(stdin!));
+        Assert.Equal("echo line1\necho line2", decoded);
+    }
+
+    [Fact]
+    public void AppConfig_MultiHostMigrationSwitchingAndDualBootMacInheritance()
+    {
+        var cfg = new AppConfig
+        {
+            Profile = new PcProfile
+            {
+                DisplayName = "Main Win",
+                SshHost = "win-box",
+                HostIp = "192.168.1.50",
+                OsKind = RemoteOsKind.Windows,
+                MacAddress = "AA-BB-CC-DD-EE-FF",
+                BroadcastAddress = "192.168.1.255",
+                WolPort = 9
+            },
+            Bridge = new BridgeSettings
+            {
+                SshHost = "win-box",
+                Forwards = [new PortForwardRule { Id = "f1", Name = "API", LocalPort = 18080, RemotePort = 18080 }]
+            }
+        };
+
+        cfg.EnsureHostsMigrated();
+        Assert.Single(cfg.Hosts);
+
+        var entry = new SshConfigService.SshHostEntry("linux-box", "192.168.1.50", "server", 22, false, "linux-key");
+        var linuxWs = cfg.AddOrSwitchSshHost(entry, RemoteOsKind.Linux);
+        Assert.Equal(2, cfg.Hosts.Count);
+        Assert.Equal("linux-box", cfg.Profile.SshHost);
+        Assert.Equal(RemoteOsKind.Linux, cfg.Profile.OsKind);
+        // Inherits WoL MAC/Broadcast from sibling Windows host on same IP!
+        Assert.Equal("AA-BB-CC-DD-EE-FF", linuxWs.Profile.MacAddress);
+        Assert.Equal("192.168.1.255", linuxWs.Profile.BroadcastAddress);
+
+        Assert.True(cfg.SwitchToHost(cfg.Hosts[0].Id));
+        Assert.Equal("win-box", cfg.Profile.SshHost);
+        Assert.Single(cfg.Bridge.Forwards);
+    }
+
+    [Fact]
+    public void RemoteDisplayController_WindowsD3ShortCircuitAndLinuxSnapshotInference()
+    {
+        // v1.7.3 Windows D3 short-circuit before PDH
+        string winStream = RemoteDisplayController.BuildGpuVramStreamScript(string.Empty, 100);
+        int powerIdx = winStream.IndexOf("gpuPower = ReadGpuPower", StringComparison.Ordinal);
+        int guardIdx = winStream.IndexOf("!string.Equals(gpuPower, \"D3\"", StringComparison.Ordinal);
+        int pdhIdx = winStream.IndexOf("PdhCollectQueryData(q)", StringComparison.Ordinal);
+        Assert.True(powerIdx > 0 && guardIdx > powerIdx && pdhIdx > guardIdx);
+
+        // Linux headless & desktop mode inference
+        const string linuxHeadlessJson = """
+        {
+          "isLinux": true,
+          "gpuName": "Intel(R) Arc(TM) A770 Graphics",
+          "gpuPowerState": "D3",
+          "totalVramMb": 16384,
+          "usedDedicatedVramMb": 0.0,
+          "usedSharedVramMb": 0.0,
+          "consoleDisplayState": 0,
+          "displayManagerName": "gdm3",
+          "displayManagerRunning": false,
+          "systemdDefaultTarget": "multi-user.target",
+          "sunshineInstalled": false,
+          "sunshineRunning": false,
+          "topVramProcesses": []
+        }
+        """;
+        var lSnap = RemoteDisplayController.ParseDisplaySnapshotJson(linuxHeadlessJson);
+        Assert.NotNull(lSnap);
+        Assert.True(lSnap!.IsLinux);
+        Assert.Equal(0, lSnap.ConsoleDisplayState);
+        Assert.Equal(DisplayModePreset.HeadlessServer, RemoteDisplayController.InferDisplayMode(lSnap));
+
+        lSnap.DisplayManagerRunning = true;
+        Assert.Equal(DisplayModePreset.DeskMonitor, RemoteDisplayController.InferDisplayMode(lSnap));
+
+        lSnap.SunshineRunning = true;
+        Assert.Equal(DisplayModePreset.MoonlightVdd, RemoteDisplayController.InferDisplayMode(lSnap));
+    }
+
+    [Fact]
+    public void RemoteServicesController_AndKeepAwake_SupportLinuxUnitsScriptsAndLeases()
+    {
+        Assert.True(RemoteServicesController.IsSafeServiceName("user:xedeek.service"));
+        Assert.True(RemoteServicesController.IsSafeServiceName("user@1000.service"));
+        Assert.False(RemoteServicesController.IsSafeServiceName("foo; rm -rf /"));
+
+        var shSvc = new ManagedScriptService
+        {
+            Id = "sh-test",
+            DisplayName = "XeDeek",
+            StartCommand = "bash \"{script}\"",
+            ScriptGlob = "start-*.sh",
+            SelectedScript = "start-heretic-webui.sh"
+        };
+        Assert.Equal("bash \"start-heretic-webui.sh\"", RemoteServicesController.ResolveEffectiveScriptCommand(shSvc));
+
+        string linuxLease = RemoteKeepAwakeService.BuildLinuxAcquireOrRenewLeaseScript(95);
+        Assert.Contains("systemd-inhibit", linuxLease);
+        Assert.Contains("keepawake.lease", linuxLease);
+        Assert.Contains("kill -0 \"$newPid\"", linuxLease);
+
+        string linuxRel = RemoteKeepAwakeService.BuildLinuxReleaseLeaseScript();
+        Assert.Contains("RELEASED", linuxRel);
+    }
 }

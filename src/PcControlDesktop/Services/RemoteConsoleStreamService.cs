@@ -84,6 +84,28 @@ public sealed partial class RemoteConsoleStreamService
         string winSvc = target.WindowsServiceName?.Trim() ?? string.Empty;
         int explicitPid = target.TargetPid ?? 0;
 
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string py = BuildLinuxResolveSourcePython(safeId, procName, cmdMatch, workDir, winSvc, explicitPid);
+            string pyB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(py));
+            var (lOk, lOut, lErr) = await PowerController.RunRemoteBashAsync(
+                profile, $"python3 -c \"import base64; exec(base64.b64decode('{pyB64}').decode('utf-8'))\"", 18, ct);
+            if (!lOk)
+                return new ConsoleResolveResult(false, lErr, null);
+
+            try
+            {
+                var lSrc = ParseConsoleSourceJson(lOut);
+                return lSrc is null
+                    ? new ConsoleResolveResult(false, "Remote console probe returned an empty response.", null)
+                    : new ConsoleResolveResult(true, lSrc.Detail, lSrc);
+            }
+            catch (Exception ex)
+            {
+                return new ConsoleResolveResult(false, $"Could not parse remote console info: {ex.Message}", null);
+            }
+        }
+
         string ps = BuildResolveSourceScript(safeId, procName, cmdMatch, workDir, winSvc, explicitPid);
         var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 20, ct);
         if (!ok)
@@ -480,30 +502,303 @@ if ($isRunning) {{
     /// Cancelling kills ONLY the local ssh.exe viewer (via ChildProcessJob); the remote app/service
     /// is never closed or sent Ctrl+C.
     /// </summary>
+    private static string BuildLinuxResolveSourcePython(
+        string safeId,
+        string procName,
+        string cmdMatch,
+        string workDir,
+        string unitName,
+        int explicitPid)
+    {
+        string cfgJson = JsonSerializer.Serialize(new
+        {
+            safeId,
+            procName,
+            cmdMatch,
+            workDir,
+            unitName,
+            explicitPid
+        });
+        string cfgB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(cfgJson));
+
+        return $@"
+import base64, glob, json, os, subprocess
+
+cfg = json.loads(base64.b64decode('{cfgB64}').decode('utf-8'))
+safe_id = cfg['safeId']
+proc_name = cfg['procName'].strip().lower()
+cmd_match = cfg['cmdMatch'].strip().lower()
+work_dir_raw = cfg['workDir'].strip()
+unit_name = cfg['unitName'].strip()
+explicit_pid = int(cfg['explicitPid'] or 0)
+user = os.environ.get('USER') or str(os.getuid())
+log_dir = f'/tmp/pccontrol-logs-{{user}}'
+
+def resolve_dir(p):
+    if not p: return ''
+    if p == '~': return os.path.expanduser('~')
+    if p.startswith('~/'): return os.path.expanduser(p)
+    return os.path.expandvars(p)
+
+if unit_name:
+    is_user = unit_name.startswith('user:')
+    real_unit = unit_name[5:] if is_user else unit_name
+    cmd = ['systemctl'] + (['--user'] if is_user else []) + ['show', real_unit, '-p', 'ActiveState,MainPID', '--value']
+    try:
+        vals = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=4).splitlines()
+        active = vals[0].strip() if vals else ''
+        pid = int(vals[1].strip()) if len(vals) > 1 and vals[1].strip().isdigit() else 0
+    except Exception:
+        active, pid = '', 0
+    is_running = (active == 'active')
+    scope_lbl = 'user ' if is_user else ''
+    print(json.dumps({{
+        'sourceKind': 'ServiceEventLog',
+        'isRunning': is_running,
+        'targetPid': pid,
+        'targetSessionId': 0,
+        'currentSessionId': 0,
+        'interactiveSessionActive': False,
+        'logFilePath': '',
+        'fallbackLogPath': '',
+        'serviceName': unit_name,
+        'detail': f'Live systemd {{scope_lbl}}journalctl stream for {{real_unit}}'
+    }}))
+    raise SystemExit(0)
+
+# Locate captured launcher log
+cap_log = ''
+if safe_id:
+    cand = os.path.join(log_dir, f'{{safe_id}}.log')
+    if os.path.isfile(cand):
+        cap_log = cand
+
+# Match live processes
+matched = []
+for pdir in glob.glob('/proc/[0-9]*'):
+    try:
+        pid = int(os.path.basename(pdir))
+        comm = open(os.path.join(pdir, 'comm'), encoding='utf-8', errors='replace').read().strip()
+        raw_cmd = open(os.path.join(pdir, 'cmdline'), 'rb').read().replace(b'\x00', b' ').decode('utf-8', errors='replace').strip()
+        stat_ctime = os.stat(pdir).st_mtime
+    except OSError:
+        continue
+    if explicit_pid > 0:
+        if pid == explicit_pid:
+            matched.append((pid, comm, raw_cmd, stat_ctime))
+            break
+    else:
+        cl = raw_cmd.lower()
+        name_ok = (not proc_name) or (comm.lower() == proc_name) or (proc_name == 'python3' and comm.lower().startswith('python')) or (proc_name == 'python' and comm.lower().startswith('python'))
+        cmd_ok = (not cmd_match) or (cmd_match in cl)
+        cap_ok = bool(safe_id) and (f'{{safe_id}}.sh' in cl)
+        if (name_ok and cmd_ok and (proc_name or cmd_match)) or cap_ok:
+            matched.append((pid, comm, raw_cmd, stat_ctime))
+
+is_running = len(matched) > 0
+primary_pid = matched[0][0] if is_running else 0
+proc_mtime = matched[0][3] if is_running else 0.0
+
+# Inspect /proc/<pid>/fd/1 & fd/2 for redirected regular disk file
+redir_log = ''
+if is_running:
+    for pid, _c, _r, _t in matched:
+        for fdn in ('1', '2'):
+            try:
+                tgt = os.readlink(f'/proc/{{pid}}/fd/{{fdn}}')
+                if tgt.startswith('/') and not tgt.startswith(('/dev/', '/proc/', '/sys/')) and os.path.isfile(tgt):
+                    redir_log = tgt
+                    break
+            except OSError:
+                pass
+        if redir_log:
+            break
+
+# Discover latest .log file in working directory / common subfolders
+cand_logs = []
+wd = resolve_dir(work_dir_raw)
+if wd and os.path.isdir(wd):
+    for d in [wd] + [os.path.join(wd, s) for s in ('logs', 'log', 'data')]:
+        if os.path.isdir(d):
+            for fp in glob.glob(os.path.join(d, '*.log')):
+                if os.path.isfile(fp):
+                    try:
+                        cand_logs.append((os.path.getmtime(fp), fp))
+                    except OSError:
+                        pass
+cand_logs.sort(reverse=True)
+best_log = cand_logs[0][1] if cand_logs else ''
+
+cap_fresh = False
+if cap_log:
+    try:
+        cap_fresh = (redir_log == cap_log) or (is_running and os.path.getmtime(cap_log) >= proc_mtime - 5.0)
+    except OSError:
+        cap_fresh = False
+
+if is_running:
+    if cap_fresh:
+        kind, path, detail = 'CapturedLog', cap_log, f'Live PC Control stdout/stderr stream (PID {{primary_pid}})'
+    elif redir_log:
+        kind, path, detail = 'RedirectedLog', redir_log, f'Auto-detected process stdout/stderr file (PID {{primary_pid}})'
+    elif best_log:
+        kind, path, detail = 'AppLogFile', best_log, f'Live tailing app log: {{os.path.basename(best_log)}}'
+    else:
+        kind, path, detail = 'Unavailable', '', f'PID {{primary_pid}} is running without a captured log file.'
+else:
+    if cap_log:
+        kind, path, detail = 'CapturedLog', cap_log, 'Last captured PC Control launcher log (app is stopped — watching for next Start)'
+    elif best_log:
+        kind, path, detail = 'AppLogFile', best_log, f'Latest app log (stopped): {{os.path.basename(best_log)}}'
+    else:
+        kind, path, detail = 'Unavailable', '', 'App is currently stopped and no log output has been captured yet.'
+
+print(json.dumps({{
+    'sourceKind': kind,
+    'isRunning': is_running,
+    'targetPid': primary_pid,
+    'targetSessionId': 0,
+    'currentSessionId': 0,
+    'interactiveSessionActive': False,
+    'logFilePath': path,
+    'fallbackLogPath': best_log,
+    'serviceName': '',
+    'detail': detail
+}}))
+";
+    }
+
+    private static string BuildLinuxFileTailStreamPython(string logFilePath, bool isRunning)
+    {
+        string pathB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(logFilePath));
+        double pollSec = isRunning ? 0.15 : 0.4;
+        return $@"
+import base64, os, sys, time
+
+path = base64.b64decode('{pathB64}').decode('utf-8')
+POLL = {pollSec.ToString(System.Globalization.CultureInfo.InvariantCulture)}
+MAX_INIT = 131072
+offset = 0
+initialized = False
+
+def send_frame(code, text):
+    b64 = base64.b64encode(text.encode('utf-8', errors='replace')).decode('ascii')
+    sys.stdout.write(f'{{code}}:{{b64}}\n')
+    sys.stdout.flush()
+
+while True:
+    if os.path.isfile(path):
+        try:
+            with open(path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                length = f.tell()
+                if not initialized:
+                    initialized = True
+                    if length > MAX_INIT:
+                        offset = length - MAX_INIT
+                        f.seek(offset)
+                        while offset < length:
+                            ch = f.read(1)
+                            offset += 1
+                            if ch == b'\n':
+                                break
+                        send_frame('M', 'Showing last 128 KB — live streaming new output')
+                elif length < offset:
+                    offset = 0
+                    sys.stdout.write('C:\n')
+                    sys.stdout.flush()
+                    send_frame('M', 'Log file restarted — streaming fresh run')
+                if length > offset:
+                    f.seek(offset)
+                    chunk = f.read(min(16384, length - offset))
+                    if chunk:
+                        offset += len(chunk)
+                        send_frame('K', chunk.decode('utf-8', errors='replace'))
+        except OSError:
+            pass
+    time.sleep(POLL)
+";
+    }
+
+    private static string BuildLinuxJournalStreamPython(string unitName)
+    {
+        string unitB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(unitName));
+        return $@"
+import base64, subprocess, sys
+
+raw_unit = base64.b64decode('{unitB64}').decode('utf-8').strip()
+is_user = raw_unit.startswith('user:')
+unit = raw_unit[5:] if is_user else raw_unit
+
+def send_frame(code, text):
+    b64 = base64.b64encode(text.encode('utf-8', errors='replace')).decode('ascii')
+    sys.stdout.write(f'{{code}}:{{b64}}\n')
+    sys.stdout.flush()
+
+send_frame('M', f'Streaming journalctl for {{unit}}')
+cmd = ['journalctl', '--user', '-u', unit, '-n', '120', '-f', '--no-pager'] if is_user else ['journalctl', '-u', unit, '-n', '120', '-f', '--no-pager']
+try:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in proc.stdout:
+        send_frame('L', line.rstrip('\r\n'))
+    proc.wait()
+except Exception as exc:
+    send_frame('E', str(exc))
+";
+    }
+
     public async Task RunStreamAsync(
         PcProfile profile,
         RemoteConsoleSource source,
         Action<ConsoleStreamEvent> onEvent,
         CancellationToken ct)
     {
-        string psScript = source.Kind switch
-        {
-            ConsoleSourceKind.CapturedLog or ConsoleSourceKind.RedirectedLog or ConsoleSourceKind.AppLogFile
-                => BuildFileTailStreamScript(source.LogFilePath, source.IsRunning),
-            ConsoleSourceKind.LiveConsole
-                => BuildLiveConsoleAttachStreamScript(source.TargetPid, source.TargetSessionId, source.FallbackLogPath),
-            ConsoleSourceKind.ServiceEventLog
-                => BuildServiceEventLogStreamScript(source.ServiceName),
-            _ => string.Empty
-        };
+        bool isLinux = await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux;
+        ProcessStartInfo? psi;
+        string? stdInLine = null;
+        string err;
 
-        if (string.IsNullOrWhiteSpace(psScript))
+        if (isLinux)
         {
-            onEvent(new ConsoleStreamEvent(ConsoleStreamEventKind.StreamEnded, source.Detail));
-            return;
+            string pyScript = source.Kind switch
+            {
+                ConsoleSourceKind.CapturedLog or ConsoleSourceKind.RedirectedLog or ConsoleSourceKind.AppLogFile
+                    => BuildLinuxFileTailStreamPython(source.LogFilePath, source.IsRunning),
+                ConsoleSourceKind.ServiceEventLog
+                    => BuildLinuxJournalStreamPython(source.ServiceName),
+                _ => string.Empty
+            };
+
+            if (string.IsNullOrWhiteSpace(pyScript))
+            {
+                onEvent(new ConsoleStreamEvent(ConsoleStreamEventKind.StreamEnded, source.Detail));
+                return;
+            }
+
+            (psi, err) = PowerController.CreateStreamingLinuxPythonStartInfo(profile, pyScript);
+        }
+        else
+        {
+            string psScript = source.Kind switch
+            {
+                ConsoleSourceKind.CapturedLog or ConsoleSourceKind.RedirectedLog or ConsoleSourceKind.AppLogFile
+                    => BuildFileTailStreamScript(source.LogFilePath, source.IsRunning),
+                ConsoleSourceKind.LiveConsole
+                    => BuildLiveConsoleAttachStreamScript(source.TargetPid, source.TargetSessionId, source.FallbackLogPath),
+                ConsoleSourceKind.ServiceEventLog
+                    => BuildServiceEventLogStreamScript(source.ServiceName),
+                _ => string.Empty
+            };
+
+            if (string.IsNullOrWhiteSpace(psScript))
+            {
+                onEvent(new ConsoleStreamEvent(ConsoleStreamEventKind.StreamEnded, source.Detail));
+                return;
+            }
+
+            (psi, stdInLine, err) = PowerController.CreateStreamingPowerShellStartInfo(profile, psScript);
         }
 
-        var (psi, stdInLine, err) = PowerController.CreateStreamingPowerShellStartInfo(profile, psScript);
         if (psi is null)
         {
             onEvent(new ConsoleStreamEvent(ConsoleStreamEventKind.Warning, err));

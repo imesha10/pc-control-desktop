@@ -27,7 +27,8 @@ public partial class MainWindow
 
     private void UpdateServicesSubTabStyles()
     {
-        SubTabWinText.Text = $"Windows Services ({_config.WindowsServices.Count})";
+        string svcLabel = _config.Profile.IsLinux ? "Systemd Services" : "Windows Services";
+        SubTabWinText.Text = $"{svcLabel} ({_config.WindowsServices.Count})";
         SubTabAppsText.Text = $"Apps & Scripts ({_config.ScriptServices.Count})";
 
         SubTabWinBtn.Background = _servicesSubTab == 0 ? GetBrush("NavPillActiveBgBrush") : Brushes.Transparent;
@@ -762,6 +763,12 @@ public partial class MainWindow
     {
         ScriptTemplatesPopup.IsOpen = false;
         OpenScriptEditor(ConfigImportExport.SillyTavernTemplate(), isEdit: false);
+    }
+
+    private void OnAddXeDeekTemplateClick(object sender, RoutedEventArgs e)
+    {
+        ScriptTemplatesPopup.IsOpen = false;
+        OpenScriptEditor(ConfigImportExport.XeDeekTemplate(), isEdit: false);
     }
 
     private void OnAddManualBlankScriptClick(object sender, RoutedEventArgs e)

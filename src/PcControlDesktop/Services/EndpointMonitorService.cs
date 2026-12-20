@@ -147,6 +147,13 @@ public sealed partial class EndpointMonitorService : IDisposable
                         serviceName = ReadString(root, "engine");
                         contextLength = ReadInt(root, "n_ctx");
 
+                        if (root.TryGetProperty("xedeek", out JsonElement xed) && xed.ValueKind == JsonValueKind.Object)
+                        {
+                            modelName ??= ReadString(xed, "model");
+                            serviceName ??= "XeDeek";
+                            if (contextLength == 0) contextLength = ReadInt(xed, "max_ctx");
+                        }
+
                         if (root.TryGetProperty("modalities", out JsonElement mod) && mod.ValueKind == JsonValueKind.Object)
                         {
                             hasVision = ReadBool(mod, "vision");
@@ -180,11 +187,19 @@ public sealed partial class EndpointMonitorService : IDisposable
                             && data.ValueKind == JsonValueKind.Array
                             && data.GetArrayLength() > 0)
                         {
-                            JsonElement first = data[0];
-                            modelName = ReadString(first, "id") ?? ReadString(first, "name");
-                            serviceName ??= ReadString(first, "owned_by") ?? "OpenAI-Compatible API";
+                            JsonElement chosen = data[0];
+                            foreach (JsonElement item in data.EnumerateArray())
+                            {
+                                if (ReadBool(item, "loaded"))
+                                {
+                                    chosen = item;
+                                    break;
+                                }
+                            }
+                            modelName = ReadString(chosen, "id") ?? ReadString(chosen, "name");
+                            serviceName ??= ReadString(chosen, "owned_by") ?? "OpenAI-Compatible API";
                             if (contextLength == 0)
-                                contextLength = ReadInt(first, "context_length");
+                                contextLength = ReadInt(chosen, "context_length");
                         }
                     }
                 }

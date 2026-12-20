@@ -20,7 +20,7 @@ public sealed partial class RemoteServicesController
         PropertyNameCaseInsensitive = true
     };
 
-    [GeneratedRegex(@"^[A-Za-z0-9._\-\$ ]{1,128}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9._\-:$@ ]{1,128}$")]
     private static partial Regex SafeServiceNameRegex();
 
     public static bool IsSafeServiceName(string? name) =>
@@ -39,6 +39,8 @@ public sealed partial class RemoteServicesController
 
         if (!string.IsNullOrWhiteSpace(scriptChoice) && !string.IsNullOrWhiteSpace(service.ScriptGlob))
         {
+            if (scriptChoice.EndsWith(".sh", StringComparison.OrdinalIgnoreCase))
+                return $"bash \"{scriptChoice}\"";
             return scriptChoice.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
                 ? $"pwsh -NoProfile -ExecutionPolicy Bypass -File \"{scriptChoice}\""
                 : $"cmd.exe /c \"{scriptChoice}\"";
@@ -57,7 +59,10 @@ public sealed partial class RemoteServicesController
         CancellationToken ct)
     {
         if (entries.Count == 0)
-            return new ServicesQueryResult(true, "No Windows services configured.", []);
+            return new ServicesQueryResult(true, "No services configured.", []);
+
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await GetLinuxServicesStatusAsync(profile, entries, ct);
 
         string namesLiteral = string.Join(",",
             entries.Select(e => $"'{PowerController.EscapePsSingleQuoted(e.ServiceName.Trim())}'"));
@@ -117,6 +122,9 @@ ConvertTo-Json -InputObject @($results) -Compress
 
     public async Task<ServicesQueryResult> ListAllRemoteServicesAsync(PcProfile profile, CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await ListAllLinuxServicesAsync(profile, ct);
+
         const string script = @"
 $ProgressPreference = 'SilentlyContinue'
 $svcs = Get-CimInstance -ClassName Win32_Service |
@@ -150,10 +158,13 @@ ConvertTo-Json -InputObject @($svcs) -Compress
         }
     }
 
-    public Task<CommandResult> EnableServiceAsync(PcProfile profile, string serviceName, CancellationToken ct)
+    public async Task<CommandResult> EnableServiceAsync(PcProfile profile, string serviceName, CancellationToken ct)
     {
         if (!IsSafeServiceName(serviceName))
-            return Task.FromResult(new CommandResult(false, $"Invalid service name: '{serviceName}'."));
+            return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
+
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await ControlLinuxServiceAsync(profile, serviceName, "enable", ct);
 
         string esc = PowerController.EscapePsSingleQuoted(serviceName.Trim());
         string script = $@"
@@ -170,13 +181,16 @@ if ($svc.Status -ne 'Running') {{
 }}
 Write-Output ""$($svc.Name) enabled and running.""
 ";
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} enabled and running.", ct);
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} enabled and running.", ct);
     }
 
-    public Task<CommandResult> DisableServiceAsync(PcProfile profile, string serviceName, CancellationToken ct)
+    public async Task<CommandResult> DisableServiceAsync(PcProfile profile, string serviceName, CancellationToken ct)
     {
         if (!IsSafeServiceName(serviceName))
-            return Task.FromResult(new CommandResult(false, $"Invalid service name: '{serviceName}'."));
+            return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
+
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await ControlLinuxServiceAsync(profile, serviceName, "disable", ct);
 
         string esc = PowerController.EscapePsSingleQuoted(serviceName.Trim());
         string script = $@"
@@ -193,13 +207,16 @@ if ($svc.Status -ne 'Stopped') {{
 Set-Service -Name $svc.Name -StartupType Disabled
 Write-Output ""$($svc.Name) stopped and disabled.""
 ";
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} stopped and disabled.", ct);
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} stopped and disabled.", ct);
     }
 
-    public Task<CommandResult> RestartServiceAsync(PcProfile profile, string serviceName, CancellationToken ct)
+    public async Task<CommandResult> RestartServiceAsync(PcProfile profile, string serviceName, CancellationToken ct)
     {
         if (!IsSafeServiceName(serviceName))
-            return Task.FromResult(new CommandResult(false, $"Invalid service name: '{serviceName}'."));
+            return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
+
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await ControlLinuxServiceAsync(profile, serviceName, "restart", ct);
 
         string esc = PowerController.EscapePsSingleQuoted(serviceName.Trim());
         string script = $@"
@@ -217,7 +234,7 @@ Restart-Service -Name $svc.Name -Force
 $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
 Write-Output ""$($svc.Name) restarted.""
 ";
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} restarted.", ct);
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} restarted.", ct);
     }
 
     // -------------------------------------------------------------------------
@@ -231,6 +248,9 @@ Write-Output ""$($svc.Name) restarted.""
     {
         if (scripts.Count == 0)
             return new ScriptServicesQueryResult(true, "No app/script launchers configured.", []);
+
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await GetLinuxScriptServicesStatusAsync(profile, scripts, ct);
 
         string specBlocks = string.Join(",\n", scripts.Select(s => $@"
 [PSCustomObject]@{{
@@ -377,12 +397,15 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         ]);
     }
 
-    public Task<CommandResult> StartScriptServiceAsync(
+    public async Task<CommandResult> StartScriptServiceAsync(
         PcProfile profile,
         ManagedScriptService service,
         string? overrideScriptFile,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await StartLinuxScriptServiceAsync(profile, service, overrideScriptFile, ct);
+
         string effectiveCommand = ResolveEffectiveScriptCommand(service, overrideScriptFile);
         string workDirEsc = PowerController.EscapePsSingleQuoted(service.WorkingDirectory);
         string cmdEsc = PowerController.EscapePsSingleQuoted(effectiveCommand);
@@ -454,14 +477,17 @@ try {{
 }}
 Write-Output ""Started {labelEsc} in user session ($logonType).""
 ";
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 22, $"Started {service.DisplayName}.", ct);
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 22, $"Started {service.DisplayName}.", ct);
     }
 
-    public Task<CommandResult> StopScriptServiceAsync(
+    public async Task<CommandResult> StopScriptServiceAsync(
         PcProfile profile,
         ManagedScriptService service,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await StopLinuxScriptServiceAsync(profile, service, ct);
+
         string safeId = SanitizeSafeFileToken(service.Id);
         string labelEsc = PowerController.EscapePsSingleQuoted(service.DisplayName);
         string ps;
@@ -544,7 +570,7 @@ if ($procs.Count -eq 0) {{
 ";
         }
 
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 26, $"Stopped {service.DisplayName}.", ct);
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 26, $"Stopped {service.DisplayName}.", ct);
     }
 
     public async Task<CommandResult> GetScriptLogTailAsync(
@@ -553,6 +579,9 @@ if ($procs.Count -eq 0) {{
         int tailLines,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await GetLinuxScriptLogTailAsync(profile, service, tailLines, ct);
+
         string safeId = SanitizeSafeFileToken(service.Id);
         int lines = Math.Clamp(tailLines, 10, 200);
         string ps = $@"
@@ -584,6 +613,9 @@ if (-not (Test-Path -LiteralPath $logFile)) {{
 
     public async Task<AuthorizedKeysQueryResult> ListRemoteAuthorizedKeysAsync(PcProfile profile, CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await ListLinuxAuthorizedKeysAsync(profile, ct);
+
         const string ps = @"
 $ProgressPreference = 'SilentlyContinue'
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -646,11 +678,14 @@ if (Test-Path -LiteralPath $targetPath) {
         }
     }
 
-    public Task<CommandResult> RevokeRemoteAuthorizedKeyAsync(
+    public async Task<CommandResult> RevokeRemoteAuthorizedKeyAsync(
         PcProfile profile,
         string keyBase64,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await RevokeLinuxAuthorizedKeyAsync(profile, keyBase64, ct);
+
         string b64Esc = PowerController.EscapePsSingleQuoted(keyBase64.Trim());
         string ps = $@"
 $ErrorActionPreference = 'Stop'
@@ -692,7 +727,7 @@ if ($removed -le 0) {{
     Write-Output ""Revoked $removed key entry from $targetPath.""
 }}
 ";
-        return PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 16, "Authorized key revoked.", ct);
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 16, "Authorized key revoked.", ct);
     }
 
     public static RemoteAuthorizedKeyEntry? ParseAuthorizedKeyLine(string rawLine, string sourceFile)
@@ -747,6 +782,9 @@ if ($removed -le 0) {{
         bool includeHighPorts,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await ScanLinuxListeningPortsAsync(profile, includeHighPorts, ct);
+
         string includeHighLiteral = includeHighPorts ? "$true" : "$false";
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
@@ -1036,6 +1074,9 @@ ConvertTo-Json -InputObject @($results) -Depth 3 -Compress
         string? targetPath,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await BrowseLinuxDirectoryAsync(profile, targetPath, ct);
+
         string pathEsc = PowerController.EscapePsSingleQuoted(targetPath?.Trim() ?? "~");
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
@@ -1130,6 +1171,9 @@ foreach ($it in ($dirs + $files | Select-Object -First 320)) {{
         string selectedPath,
         CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await AnalyzeLinuxScriptAsync(profile, selectedPath, ct);
+
         string pathEsc = PowerController.EscapePsSingleQuoted(selectedPath.Trim());
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
@@ -1451,6 +1495,9 @@ if ($scriptGlob) {{ $parts += ""$matchCount scripts ($scriptGlob)"" }}
 
     public async Task<RunningAppsQueryResult> DetectRunningUserAppsAsync(PcProfile profile, CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+            return await DetectLinuxRunningUserAppsAsync(profile, ct);
+
         const string ps = """
 $ProgressPreference = 'SilentlyContinue'
 $winRoot = [Environment]::GetFolderPath('Windows').TrimEnd('\')

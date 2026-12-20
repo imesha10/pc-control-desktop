@@ -426,7 +426,54 @@ public partial class MainWindow
     private void RenderDisplayUi()
     {
         var snap = _displaySnapshot;
+        bool isLinux = _config.Profile.IsLinux || snap?.IsLinux == true;
         DisplayModePreset mode = RemoteDisplayController.InferDisplayMode(snap);
+
+        // Adapt labels & toggles dynamically for Linux (gdm3 / systemd target) vs Windows (VDD / Explorer / DWM)
+        if (isLinux)
+        {
+            string dm = !string.IsNullOrWhiteSpace(snap?.DisplayManagerName) ? snap.DisplayManagerName : "gdm3";
+            DisplaySubtitleText.Text = $"Desktop ({dm}), headless boot target, Sunshine & live VRAM";
+            ModeDeskTitleText.Text = "Desktop Session";
+            ModeDeskSubText.Text = $"Local PC · Starts {dm} desktop & stops Sunshine streaming";
+            ModeMoonlightTitleText.Text = "Desktop + Sunshine Stream";
+            ModeMoonlightSubText.Text = $"Remote stream · Starts {dm} and Sunshine service (if installed)";
+            ModeServerTitleText.Text = "Headless Server (Min VRAM)";
+            ModeServerSubText.Text = $"No GUI · Stops Sunshine & {dm} to free 100% of GPU VRAM for compute/LLMs";
+            DispWakeScreenText.Text = $"Start {dm}";
+            DispMonitorOffText.Text = $"Stop {dm}";
+            DispRestartExplorerText.Text = $"Restart {dm}";
+            DispSyncSunshineRow.Visibility = Visibility.Collapsed;
+            DispSuspendShellRow.Visibility = Visibility.Collapsed;
+            DispTrimOverlaysRow.Visibility = Visibility.Collapsed;
+            DispRecycleDwmRow.Visibility = Visibility.Collapsed;
+            DispLinuxHeadlessBootRow.Visibility = Visibility.Visible;
+            if (!string.IsNullOrWhiteSpace(snap?.SystemdDefaultTarget))
+            {
+                bool isMulti = snap.SystemdDefaultTarget.Contains("multi-user", StringComparison.OrdinalIgnoreCase);
+                _suppressInputEvents = true;
+                DispLinuxHeadlessBootCheck.IsChecked = isMulti;
+                _suppressInputEvents = false;
+            }
+        }
+        else
+        {
+            DisplaySubtitleText.Text = "Physical monitor, Virtual Display (VDD), Sunshine & live VRAM";
+            ModeDeskTitleText.Text = "Desk Monitor Only";
+            ModeDeskSubText.Text = "Local PC · Disables VDD, restores desktop shell, wakes physical monitor & stops Sunshine";
+            ModeMoonlightTitleText.Text = "Moonlight / Sunshine (VDD)";
+            ModeMoonlightSubText.Text = "Remote stream · Enables VDD, isolates virtual display, syncs Sunshine output & starts streaming";
+            ModeServerTitleText.Text = "Headless Server (Min VRAM)";
+            ModeServerSubText.Text = "No desktop · Stops Sunshine, disables VDD, powers off monitor, suspends Explorer & recycles DWM";
+            DispWakeScreenText.Text = "Wake Screen";
+            DispMonitorOffText.Text = "Monitor Off";
+            DispRestartExplorerText.Text = "Restore Desktop";
+            DispSyncSunshineRow.Visibility = Visibility.Visible;
+            DispSuspendShellRow.Visibility = Visibility.Visible;
+            DispTrimOverlaysRow.Visibility = Visibility.Visible;
+            DispRecycleDwmRow.Visibility = Visibility.Visible;
+            DispLinuxHeadlessBootRow.Visibility = Visibility.Collapsed;
+        }
 
         var (modeBgKey, modeBorderKey, modeFgKey, modeLabel) = mode switch
         {
@@ -519,16 +566,54 @@ public partial class MainWindow
             firstChip = false;
         }
 
-        string vddLabel = !snap.VddDetected ? "VDD: Not found" : (snap.VddEnabled ? "VDD: Active" : "VDD: Disabled");
-        DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
-            snap.VddEnabled ? GetBrush("SleepBgBrush") : GetBrush("OfflineBgBrush"),
-            snap.VddEnabled ? GetBrush("SleepAccentBrush") : GetBrush("OfflineAccentBrush"),
-            vddLabel, marginLeft: firstChip ? 0 : 6));
+        if (snap.ConsoleDisplayState.HasValue)
+        {
+            string screenLabel = snap.ConsoleDisplayState.Value switch
+            {
+                0 => "Screen: Off",
+                2 => "Screen: Dimmed",
+                _ => "Screen: On"
+            };
+            bool isOff = snap.ConsoleDisplayState.Value == 0;
+            DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                isOff ? GetBrush("OnlineBgBrush") : GetBrush("ChipFillBrush"),
+                isOff ? GetBrush("OnlineAccentBrush") : GetBrush("ChipTextBrush"),
+                screenLabel,
+                marginLeft: firstChip ? 0 : 6));
+            firstChip = false;
+        }
 
-        DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
-            snap.ExplorerRunning ? GetBrush("ChipFillBrush") : GetBrush("OnlineBgBrush"),
-            snap.ExplorerRunning ? GetBrush("ChipTextBrush") : GetBrush("OnlineAccentBrush"),
-            snap.ExplorerRunning ? "Shell: Running" : "Shell: Suspended", marginLeft: 6));
+        if (isLinux)
+        {
+            string dm = string.IsNullOrWhiteSpace(snap.DisplayManagerName) ? "gdm3" : snap.DisplayManagerName;
+            DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                snap.DisplayManagerRunning ? GetBrush("ChipFillBrush") : GetBrush("OnlineBgBrush"),
+                snap.DisplayManagerRunning ? GetBrush("ChipTextBrush") : GetBrush("OnlineAccentBrush"),
+                snap.DisplayManagerRunning ? $"{dm}: Running" : $"{dm}: Stopped",
+                marginLeft: firstChip ? 0 : 6));
+            if (!string.IsNullOrWhiteSpace(snap.SystemdDefaultTarget))
+            {
+                bool isMulti = snap.SystemdDefaultTarget.Contains("multi-user", StringComparison.OrdinalIgnoreCase);
+                DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                    isMulti ? GetBrush("OnlineBgBrush") : GetBrush("OfflineBgBrush"),
+                    isMulti ? GetBrush("OnlineAccentBrush") : GetBrush("OfflineAccentBrush"),
+                    isMulti ? "Boot: Headless" : "Boot: GUI",
+                    marginLeft: 6));
+            }
+        }
+        else
+        {
+            string vddLabel = !snap.VddDetected ? "VDD: Not found" : (snap.VddEnabled ? "VDD: Active" : "VDD: Disabled");
+            DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                snap.VddEnabled ? GetBrush("SleepBgBrush") : GetBrush("OfflineBgBrush"),
+                snap.VddEnabled ? GetBrush("SleepAccentBrush") : GetBrush("OfflineAccentBrush"),
+                vddLabel, marginLeft: firstChip ? 0 : 6));
+
+            DisplayHardwareChipsPanel.Children.Add(CreateStatusPill(
+                snap.ExplorerRunning ? GetBrush("ChipFillBrush") : GetBrush("OnlineBgBrush"),
+                snap.ExplorerRunning ? GetBrush("ChipTextBrush") : GetBrush("OnlineAccentBrush"),
+                snap.ExplorerRunning ? "Shell: Running" : "Shell: Suspended", marginLeft: 6));
+        }
 
         if (snap.SunshineInstalled)
         {
@@ -696,6 +781,15 @@ public partial class MainWindow
 
             DisplayVramProcsPanel.Children.Add(item);
         }
+    }
+
+    private async void OnLinuxHeadlessBootToggleClick(object sender, RoutedEventArgs e)
+    {
+        if (_suppressInputEvents || _demoMode || _isDisplayBusy || !_config.Profile.IsSshConfigured) return;
+        bool wantHeadless = DispLinuxHeadlessBootCheck.IsChecked == true;
+        await ExecuteDisplayQuickToolAsync(
+            wantHeadless ? "Setting default boot to multi-user.target…" : "Setting default boot to graphical.target…",
+            ct => _displayController.SetLinuxBootTargetAsync(_config.Profile, wantHeadless, ct));
     }
 
     private void ApplyModeCardStyle(Border card, Border activePill, bool isActive, string borderKey, string pillBgKey, string pillFgKey)

@@ -223,6 +223,68 @@ Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
 Write-Output 'RELEASED'
 """;
 
+    internal static string BuildLinuxAcquireOrRenewLeaseScript(int ttlSeconds = LeaseTtlSeconds)
+    {
+        int safeTtl = Math.Clamp(ttlSeconds, 30, 600);
+        return $@"
+set -euo pipefail
+dir=""/tmp/pccontrol-logs-${{USER:-$(id -un)}}""
+mkdir -p ""$dir""
+leaseFile=""$dir/keepawake.lease""
+pidFile=""$dir/keepawake.pid""
+nowUnix=""$(date +%s)""
+expUnix=$((nowUnix + {safeTtl}))
+printf '%s\n' ""$expUnix"" > ""$leaseFile""
+
+alivePid=0
+if [ -f ""$pidFile"" ]; then
+  cand=""$(tr -dc '0-9' < ""$pidFile"" || true)""
+  if [ -n ""$cand"" ] && kill -0 ""$cand"" 2>/dev/null; then
+    alivePid=""$cand""
+  fi
+fi
+
+if [ ""$alivePid"" -gt 0 ]; then
+  echo ""RENEWED:$alivePid""
+else
+  setsid systemd-inhibit --what=sleep:idle --who=""PC Control Desktop"" --why=""Remote session active"" --mode=block \
+    bash -c 'while [ -f ""$1"" ] && [ ""$(date +%s)"" -lt ""$(cat ""$1"" 2>/dev/null || echo 0)"" ]; do sleep 1; done; rm -f ""$2""' \
+    _ ""$leaseFile"" ""$pidFile"" >/dev/null 2>&1 < /dev/null &
+  newPid=$!
+  sleep 0.4
+  if kill -0 ""$newPid"" 2>/dev/null; then
+    printf '%s\n' ""$newPid"" > ""$pidFile""
+    echo ""STARTED:$newPid""
+  else
+    rm -f ""$pidFile""
+    echo 'systemd-inhibit exited immediately (check polkit permissions)' >&2
+    exit 1
+  fi
+fi
+";
+    }
+
+    internal static string BuildLinuxReleaseLeaseScript() => """
+dir="/tmp/pccontrol-logs-${USER:-$(id -un)}"
+leaseFile="$dir/keepawake.lease"
+pidFile="$dir/keepawake.pid"
+holderPid=""
+if [ -f "$pidFile" ]; then
+  holderPid="$(tr -dc '0-9' < "$pidFile" || true)"
+fi
+rm -f "$leaseFile"
+if [ -n "$holderPid" ] && kill -0 "$holderPid" 2>/dev/null; then
+  kill -TERM "$holderPid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do
+    kill -0 "$holderPid" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill -KILL "$holderPid" 2>/dev/null || true
+fi
+rm -f "$pidFile"
+echo 'RELEASED'
+""";
+
     public Task StartAsync(PcProfile profile, string reason)
     {
         if (_disposed) return Task.CompletedTask;
@@ -303,11 +365,23 @@ Write-Output 'RELEASED'
             try
             {
                 using var relCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-                await PowerController.RunRemotePowerShellAsync(
-                    profileToRelease,
-                    BuildReleaseLeaseScript(),
-                    8,
-                    relCts.Token);
+                var os = await new PowerController().ResolveRemoteOsAsync(profileToRelease, relCts.Token);
+                if (os == RemoteOsKind.Linux)
+                {
+                    await PowerController.RunRemoteBashAsync(
+                        profileToRelease,
+                        BuildLinuxReleaseLeaseScript(),
+                        8,
+                        relCts.Token);
+                }
+                else
+                {
+                    await PowerController.RunRemotePowerShellAsync(
+                        profileToRelease,
+                        BuildReleaseLeaseScript(),
+                        8,
+                        relCts.Token);
+                }
             }
             catch
             {
@@ -321,21 +395,33 @@ Write-Output 'RELEASED'
 
     private async Task RunLeaseLoopAsync(PcProfile profile, CancellationToken ct)
     {
-        string acquireScript = BuildAcquireOrRenewLeaseScript(LeaseTtlSeconds);
+        var os = await new PowerController().ResolveRemoteOsAsync(profile, ct);
+        bool isLinux = os == RemoteOsKind.Linux;
+        string acquireScript = isLinux
+            ? BuildLinuxAcquireOrRenewLeaseScript(LeaseTtlSeconds)
+            : BuildAcquireOrRenewLeaseScript(LeaseTtlSeconds);
         int failures = 0;
 
         while (!ct.IsCancellationRequested && IsStillCurrentRun(ct))
         {
-            var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, acquireScript, 15, ct);
+            var (ok, stdOut, err) = isLinux
+                ? await PowerController.RunRemoteBashAsync(profile, acquireScript, 15, ct)
+                : await PowerController.RunRemotePowerShellAsync(profile, acquireScript, 15, ct);
             if (ct.IsCancellationRequested || !IsStillCurrentRun(ct)) break;
 
             if (ok && (stdOut.Contains("STARTED:", StringComparison.Ordinal) || stdOut.Contains("RENEWED:", StringComparison.Ordinal)))
             {
                 bool firstAcquire = State != KeepAwakeState.Active;
                 failures = 0;
-                SetState(KeepAwakeState.Active, "Holding SYSTEM power request (no display/GPU wake)", ActiveSince ?? DateTime.Now);
+                SetState(KeepAwakeState.Active,
+                    isLinux
+                        ? "Holding systemd-inhibit sleep lock (no display/GPU wake)"
+                        : "Holding SYSTEM power request (no display/GPU wake)",
+                    ActiveSince ?? DateTime.Now);
                 if (firstAcquire)
-                    EmitLog(LogLevel.Success, "Keep-Awake active on remote PC (PowerRequestSystemRequired).");
+                    EmitLog(LogLevel.Success, isLinux
+                        ? "Keep-Awake active on remote Linux host (systemd-inhibit)."
+                        : "Keep-Awake active on remote PC (PowerRequestSystemRequired).");
 
                 try { await Task.Delay(TimeSpan.FromSeconds(LeaseRenewIntervalSeconds), ct); }
                 catch (OperationCanceledException) { break; }
@@ -352,11 +438,114 @@ Write-Output 'RELEASED'
     }
 
     // -------------------------------------------------------------------------
-    // 2. Remote Windows Sleep Policy Query & UNATTENDSLEEP Configurator
+    // 2. Remote Sleep Policy Query (Windows powercfg / Linux logind + WoL + GRUB)
     // -------------------------------------------------------------------------
 
     public async Task<SleepPolicyQueryResult> QuerySleepPolicyAsync(PcProfile profile, CancellationToken ct)
     {
+        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            const string bash = """
+python3 - <<'PYEOF'
+import glob, json, os, re, subprocess
+
+def run(cmd):
+    try:
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=4).strip()
+    except Exception:
+        return ""
+
+suspend_state = run(["systemctl", "is-enabled", "suspend.target"]).lower()
+sleep_masked = suspend_state == "masked"
+
+idle_action = ""
+idle_sec = 0
+for cfg in ["/etc/systemd/logind.conf"] + sorted(glob.glob("/etc/systemd/logind.conf.d/*.conf")):
+    try:
+        for line in open(cfg, encoding="utf-8", errors="replace"):
+            t = line.strip()
+            if not t or t.startswith("#"):
+                continue
+            if "=" in t:
+                k, v = [x.strip() for x in t.split("=", 1)]
+                if k == "IdleAction":
+                    idle_action = v.lower()
+                elif k == "IdleActionSec":
+                    m = re.match(r"(\d+)\s*([smh])?", v.lower())
+                    if m:
+                        n = int(m.group(1))
+                        u = m.group(2) or "s"
+                        idle_sec = n * (3600 if u == "h" else (60 if u == "m" else 1))
+    except OSError:
+        pass
+
+if sleep_masked or idle_action == "ignore":
+    normal_sec = 0
+else:
+    normal_sec = idle_sec if idle_sec > 0 else 0
+
+wol_enabled = False
+try:
+    raw = run(["ip", "-j", "link"])
+    ifaces = json.loads(raw) if raw else []
+    eths = [i.get("ifname") for i in ifaces if i.get("operstate") == "UP" and i.get("ifname", "").startswith(("en", "eth"))]
+    for eth in eths[:2]:
+        out = run(["sudo", "-n", "/usr/sbin/ethtool", eth])
+        if re.search(r"Wake-on:\s*[^\s]*g", out, re.IGNORECASE):
+            wol_enabled = True
+            break
+except Exception:
+    pass
+
+reqs = []
+inh = run(["systemd-inhibit", "--list", "--no-legend"])
+for line in inh.splitlines():
+    if "PC Control Desktop" in line or "sleep" in line.lower():
+        reqs.append(line.strip()[:120])
+
+dual_boot = ""
+grub_txt = run(["sudo", "-n", "/usr/local/bin/pccontrol-boot-entries"])
+if not grub_txt:
+    try:
+        with open("/boot/grub/grub.cfg", encoding="utf-8", errors="replace") as f:
+            grub_txt = "\n".join(l for l in f if l.startswith("menuentry "))
+    except OSError:
+        grub_txt = ""
+for line in grub_txt.splitlines():
+    m = re.match(r"^menuentry\s+['\"]([^'\"]+)['\"]", line.strip())
+    if m and "windows" in m.group(1).lower():
+        dual_boot = m.group(1)
+        break
+
+print(json.dumps({
+    "activeSchemeName": "systemd-logind",
+    "unattendedSleepSeconds": 0,
+    "normalSleepSeconds": normal_sec,
+    "activeSystemRequests": reqs,
+    "isLinux": True,
+    "wakeOnLanEnabled": wol_enabled,
+    "sleepMasked": sleep_masked,
+    "dualBootTargetEntry": dual_boot
+}))
+PYEOF
+""";
+            var (lOk, lOut, lErr) = await PowerController.RunRemoteBashAsync(profile, bash, 16, ct);
+            if (!lOk)
+                return new SleepPolicyQueryResult(false, lErr, null);
+
+            try
+            {
+                var policy = ParseSleepPolicyJson(lOut);
+                return policy is null
+                    ? new SleepPolicyQueryResult(false, "Remote Linux host returned an empty sleep policy.", null)
+                    : new SleepPolicyQueryResult(true, "Linux sleep & WoL policy refreshed.", policy);
+            }
+            catch (Exception ex)
+            {
+                return new SleepPolicyQueryResult(false, $"Could not parse Linux sleep policy: {ex.Message}", null);
+            }
+        }
+
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
 $schemeRaw = (& powercfg.exe /getactivescheme 2>$null) -join ""`n""
