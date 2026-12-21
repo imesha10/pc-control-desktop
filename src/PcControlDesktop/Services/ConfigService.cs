@@ -109,7 +109,9 @@ public static class ConfigImportExport
                 stopCommand = s.StopCommand,
                 localHealthUrl = s.LocalHealthUrl,
                 localPropsUrl = s.LocalPropsUrl,
-                pinnedToHome = s.PinnedToHome
+                pinnedToHome = s.PinnedToHome,
+                optionValues = s.OptionValues is { Count: > 0 } ? s.OptionValues : null,
+                detectedOptions = s.DetectedOptions is { Count: > 0 } ? s.DetectedOptions : null
             }).ToList(),
             bridge = new
             {
@@ -205,6 +207,10 @@ public static class ConfigImportExport
                     {
                         if (string.IsNullOrWhiteSpace(s.Id))
                             s.Id = $"script-{Guid.NewGuid():N}"[..15];
+                        s.OptionValues = s.OptionValues is not null
+                            ? new Dictionary<string, string>(s.OptionValues, StringComparer.OrdinalIgnoreCase)
+                            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        s.DetectedOptions ??= [];
                     }
                     result.ScriptServices = list.Where(s => !string.IsNullOrWhiteSpace(s.DisplayName)).ToList();
                 }
@@ -501,6 +507,13 @@ public sealed class ConfigService
             h.Profile ??= new PcProfile();
             h.WindowsServices ??= [];
             h.ScriptServices ??= [];
+            foreach (var sc in h.ScriptServices)
+            {
+                sc.OptionValues = sc.OptionValues is not null
+                    ? new Dictionary<string, string>(sc.OptionValues, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                sc.DetectedOptions ??= [];
+            }
             h.Bridge ??= new BridgeSettings();
             if (h.Bridge.Forwards is { Count: > 0 } || h.Bridge.LocalPort > 0 || h.Bridge.RemotePort > 0)
                 h.Bridge.EnsureMigrated();

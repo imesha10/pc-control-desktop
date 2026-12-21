@@ -80,6 +80,58 @@ public sealed class ManagedWindowsService
         string.IsNullOrWhiteSpace(DisplayName) ? ServiceName : DisplayName;
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ScriptOptionKind
+{
+    Choice,
+    Bool,
+    Text
+}
+
+public sealed class ScriptOptionChoice
+{
+    public string Value { get; set; } = string.Empty;
+    public string Label { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string EffectiveLabel => string.IsNullOrWhiteSpace(Label) ? Value : Label;
+}
+
+public sealed class ScriptOptionDefinition
+{
+    public string Name { get; set; } = string.Empty;
+    public string Label { get; set; } = string.Empty;
+    public ScriptOptionKind Kind { get; set; } = ScriptOptionKind.Choice;
+    public string DefaultValue { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public bool AllowCustom { get; set; }
+    public string ArgTemplate { get; set; } = string.Empty;
+    public List<ScriptOptionChoice> Choices { get; set; } = [];
+
+    [JsonIgnore]
+    public string EffectiveLabel => string.IsNullOrWhiteSpace(Label) ? Name : Label;
+
+    public string FormatValueLabel(string? value)
+    {
+        string raw = (value ?? string.Empty).Trim();
+        if (Kind == ScriptOptionKind.Bool)
+            return IsTruthy(raw) ? "On" : "Off";
+
+        var match = Choices.FirstOrDefault(c => c.Value.Equals(raw, StringComparison.OrdinalIgnoreCase));
+        if (match is not null)
+            return match.EffectiveLabel;
+
+        return string.IsNullOrWhiteSpace(raw) ? "(unset)" : raw;
+    }
+
+    public static bool IsTruthy(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        return raw.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
+    }
+}
+
 public sealed class ManagedScriptService
 {
     public string Id { get; set; } = string.Empty;
@@ -94,6 +146,8 @@ public sealed class ManagedScriptService
     public string LocalHealthUrl { get; set; } = string.Empty;
     public string LocalPropsUrl { get; set; } = string.Empty;
     public bool PinnedToHome { get; set; } = true;
+    public Dictionary<string, string> OptionValues { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<ScriptOptionDefinition> DetectedOptions { get; set; } = [];
 }
 
 public sealed class PortForwardRule
@@ -602,6 +656,12 @@ public sealed class RemoteScriptServiceStatus
     public int ContextLength { get; set; }
     public string Detail { get; set; } = string.Empty;
     public List<string> DiscoveredScripts { get; set; } = [];
+    public bool ScriptMetadataScanned { get; set; }
+    public string ScriptMetadataHeader { get; set; } = string.Empty;
+    public Dictionary<string, string> AppliedOptionValues { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public List<ScriptOptionDefinition> ParsedOptions { get; set; } = [];
 }
 
 public sealed class DiscoveredRemotePort
@@ -653,6 +713,10 @@ public sealed class ScriptAutoDetectResult
     public string LocalPropsUrl { get; set; } = string.Empty;
     public int DetectedPort { get; set; }
     public string Summary { get; set; } = string.Empty;
+    public string ScriptMetadataHeader { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public List<ScriptOptionDefinition> DetectedOptions { get; set; } = [];
 }
 
 public sealed class DiscoveredRunningApp

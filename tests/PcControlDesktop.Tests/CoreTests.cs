@@ -864,4 +864,168 @@ Operation inhibited by "unattended-upgrades" (PID 1234, user root)
         Assert.Contains("inhibitor", inhibitDiag, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("unattended-upgrades", inhibitDiag);
     }
+
+    [Fact]
+    public void ScriptOptionParser_ParsesDirectivesInlineChoicesJsonAndDefaultsAcrossCommentStyles()
+    {
+        const string bashScript = """
+        #!/usr/bin/env bash
+        # @pccontrol:option name=CONTEXT_LEVEL label="Context Size" custom="true" desc="Model context window"
+        # @pccontrol:choice for=CONTEXT_LEVEL value="4k"  label="4K"  desc="Fastest"
+        # @pccontrol:choice for=CONTEXT_LEVEL value="32k" label="32K" desc="Balanced"
+        # @pccontrol:choice value="64k" label="64K" desc="Extended"
+        # @pccontrol:option name=ENABLE_CACHE label="KV Cache" type="bool" default="true"
+        # @pccontrol:option name=BAD-NAME! label="Should Ignore" default="x"
+        CONTEXT_LEVEL="${CONTEXT_LEVEL:-32k}"
+        """;
+
+        var opts = ScriptOptionParser.Parse(bashScript);
+        Assert.Equal(2, opts.Count);
+
+        var ctx = opts[0];
+        Assert.Equal("CONTEXT_LEVEL", ctx.Name);
+        Assert.Equal("Context Size", ctx.Label);
+        Assert.Equal(ScriptOptionKind.Choice, ctx.Kind);
+        Assert.Equal("32k", ctx.DefaultValue); // inferred from CONTEXT_LEVEL="${CONTEXT_LEVEL:-32k}"
+        Assert.True(ctx.AllowCustom);
+        Assert.Equal(3, ctx.Choices.Count);
+        Assert.Equal("64K", ctx.Choices[2].Label);
+
+        var cache = opts[1];
+        Assert.Equal("ENABLE_CACHE", cache.Name);
+        Assert.Equal(ScriptOptionKind.Bool, cache.Kind);
+        Assert.Equal("true", cache.DefaultValue);
+        Assert.Equal("On", cache.FormatValueLabel("true"));
+        Assert.Equal("Off", cache.FormatValueLabel("false"));
+
+        // Windows Batch (:: and REM) + compact inline choices + JSON format
+        const string batAndJson = """
+        @echo off
+        :: @pccontrol:option name=PRESET label="Preset" choices="fast:Fast,balanced:Balanced,max:Max" default="balanced"
+        REM @pccontrol:option-json {"name":"WORKERS","label":"Workers","type":"text","default":"4","arg":"--workers {value}"}
+        """;
+        var batOpts = ScriptOptionParser.Parse(batAndJson);
+        Assert.Equal(2, batOpts.Count);
+        Assert.Equal(3, batOpts[0].Choices.Count);
+        Assert.Equal("Balanced", batOpts[0].FormatValueLabel("balanced"));
+        Assert.Equal(ScriptOptionKind.Text, batOpts[1].Kind);
+        Assert.Equal("--workers {value}", batOpts[1].ArgTemplate);
+    }
+
+    [Fact]
+    public void ScriptOptionParser_ExtractsPathsBuildsSafeEnvWrappersAndTracksPendingRestart()
+    {
+        Assert.Equal("~/apps/server/start-app.sh",
+            ScriptOptionParser.ExtractScriptFilePath("~/apps/server", "bash \"start-app.sh\""));
+        Assert.Equal("~/Desktop/my run.bat",
+            ScriptOptionParser.ExtractScriptFilePath("~/Desktop", "cmd.exe /c \"my run.bat\""));
+        Assert.Equal("/opt/server/launch.sh",
+            ScriptOptionParser.ExtractScriptFilePath("~", "bash \"/opt/server/launch.sh\" --serve"));
+        Assert.Equal(@"C:\Apps\Demo\start.ps1",
+            ScriptOptionParser.ExtractScriptFilePath(@"C:\Apps\Demo", "pwsh -NoProfile -File \"./start.ps1\""));
+
+        var svc = new ManagedScriptService
+        {
+            Id = "llm-app",
+            DisplayName = "Demo LLM",
+            WorkingDirectory = "~/apps/llm",
+            StartCommand = "bash \"start.sh\"",
+            DetectedOptions =
+            [
+                new ScriptOptionDefinition
+                {
+                    Name = "CONTEXT_LEVEL",
+                    Label = "Context Size",
+                    Kind = ScriptOptionKind.Choice,
+                    DefaultValue = "32k",
+                    AllowCustom = true,
+                    Choices =
+                    [
+                        new ScriptOptionChoice { Value = "32k", Label = "32K" },
+                        new ScriptOptionChoice { Value = "64k", Label = "64K" },
+                        new ScriptOptionChoice { Value = "128k", Label = "128K" }
+                    ]
+                },
+                new ScriptOptionDefinition
+                {
+                    Name = "EXTRA_NOTE",
+                    Label = "Note",
+                    Kind = ScriptOptionKind.Text,
+                    DefaultValue = "a'b$(rm)",
+                    ArgTemplate = "--note {value}"
+                }
+            ]
+        };
+
+        ScriptOptionParser.SetOptionValue(svc, "CONTEXT_LEVEL", "64k");
+        var resolved = ScriptOptionParser.ResolveLaunchOptions(svc);
+        Assert.Equal("64k", resolved["CONTEXT_LEVEL"]);
+
+        string linuxEnv = ScriptOptionParser.BuildLinuxEnvExports(resolved);
+        Assert.Contains("export CONTEXT_LEVEL='64k'", linuxEnv);
+        Assert.Contains("export EXTRA_NOTE='a'\"'\"'b$(rm)'", linuxEnv);
+
+        string winBat = RemoteServicesController.BuildScriptWrapperBatContent(@"C:\Apps\Demo", "cmd.exe /c \"run.bat\"", resolved);
+        Assert.Contains("set \"CONTEXT_LEVEL=64k\"", winBat);
+
+        string linuxCmdWithArgs = ScriptOptionParser.AppendCliOptionArgs("bash \"start.sh\"", svc, isLinux: true);
+        Assert.Contains("--note 'a'\"'\"'b$(rm)'", linuxCmdWithArgs);
+
+        // Running at 32K (via live ContextLength telemetry without .opts.json) while user selected 64k -> pending restart!
+        var live32k = new RemoteScriptServiceStatus { Id = "llm-app", Running = true, ContextLength = 32768 };
+        Assert.Equal("32k", ScriptOptionParser.TryInferRunningOptionValue(svc.DetectedOptions[0], live32k));
+        Assert.True(ScriptOptionParser.HasPendingOptionChanges(svc, live32k));
+
+        // Running at 64K (65536) matches "64k" -> no pending restart!
+        var live64k = new RemoteScriptServiceStatus
+        {
+            Id = "llm-app",
+            Running = true,
+            ContextLength = 65536,
+            AppliedOptionValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["CONTEXT_LEVEL"] = "64k",
+                ["EXTRA_NOTE"] = "a'b$(rm)"
+            }
+        };
+        Assert.False(ScriptOptionParser.HasPendingOptionChanges(svc, live64k));
+
+        // First-time discovery seeds live running value so user doesn't see a false pending-restart warning
+        var freshSvc = new ManagedScriptService { Id = "fresh", DisplayName = "Fresh" };
+        var liveScan = new RemoteScriptServiceStatus
+        {
+            Id = "fresh",
+            Running = true,
+            ContextLength = 131072,
+            ScriptMetadataScanned = true,
+            ScriptMetadataHeader = "# @pccontrol:option name=CONTEXT_LEVEL label=\"Context Size\" choices=\"32k:32K,128k:128K\" default=\"32k\""
+        };
+        Assert.True(ScriptOptionParser.SyncDetectedOptions(freshSvc, liveScan));
+        Assert.Single(freshSvc.DetectedOptions);
+        Assert.Equal("128k", ScriptOptionParser.GetEffectiveOptionValue(freshSvc, freshSvc.DetectedOptions[0]));
+        Assert.False(ScriptOptionParser.HasPendingOptionChanges(freshSvc, liveScan));
+
+        // ConfigImportExport round-trips OptionValues & DetectedOptions
+        var cfg = new AppConfig { ScriptServices = [svc] };
+        string exported = ConfigImportExport.ExportUnifiedJson(cfg);
+        var reimported = ConfigImportExport.ImportJson(exported, new AppConfig());
+        Assert.Equal("64k", reimported.ScriptServices[0].OptionValues["CONTEXT_LEVEL"]);
+        Assert.Equal(2, reimported.ScriptServices[0].DetectedOptions.Count);
+
+        // ParseScriptAutoDetectJson parses header metadata and annotates Summary
+        const string detectJson = """
+        {
+          "displayName": "LLM Server",
+          "workingDirectory": "~/apps/llm",
+          "startCommand": "bash \"start.sh\"",
+          "processName": "python3",
+          "summary": "Process: python3 · Port :8090",
+          "scriptMetadataHeader": "# @pccontrol:option name=CONTEXT_LEVEL label=\"Context Size\" choices=\"4k:4K,32k:32K\" default=\"32k\""
+        }
+        """;
+        var parsedDetect = RemoteServicesController.ParseScriptAutoDetectJson(detectJson);
+        Assert.NotNull(parsedDetect);
+        Assert.Single(parsedDetect!.DetectedOptions);
+        Assert.Contains("1 option (Context Size)", parsedDetect.Summary);
+    }
 }

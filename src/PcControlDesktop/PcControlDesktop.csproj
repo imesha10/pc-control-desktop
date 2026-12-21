@@ -14,9 +14,9 @@
     <Product>PC Control Desktop</Product>
     <Company>imesha10</Company>
     <Description>Unified Windows 11 control hub for Wake-on-LAN, SSH power controls, Windows services, local AI server launchers, and loopback SSH port forwarding.</Description>
-    <Version>1.8.2</Version>
-    <AssemblyVersion>1.8.2.0</AssemblyVersion>
-    <FileVersion>1.8.2.0</FileVersion>
+    <Version>1.9.0</Version>
+    <AssemblyVersion>1.9.0.0</AssemblyVersion>
+    <FileVersion>1.9.0.0</FileVersion>
     <!-- WPF requires PerMonitorV2 in app.manifest; suppress WinForms-only WFO0003 false positive -->
     <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>
     <DefaultItemExcludes>$(DefaultItemExcludes);tools\**;tests\**;dist\**;docs\**;installer\**</DefaultItemExcludes>

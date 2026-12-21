@@ -76,16 +76,38 @@ public partial class MainWindow
                 {
                     _scriptStatuses = scRes.Scripts.ToDictionary(s => s.Id, s => s, StringComparer.OrdinalIgnoreCase);
 
-                    // Auto-select first discovered script if user hasn't picked one yet
+                    // Auto-select first discovered script and sync any @pccontrol script options
                     bool updatedSelection = false;
                     foreach (var sc in _config.ScriptServices)
                     {
-                        if (string.IsNullOrWhiteSpace(sc.SelectedScript) &&
-                            _scriptStatuses.TryGetValue(sc.Id, out var live) &&
-                            live.DiscoveredScripts.Count > 0)
+                        if (_scriptStatuses.TryGetValue(sc.Id, out var live))
                         {
-                            sc.SelectedScript = live.DiscoveredScripts[0];
-                            updatedSelection = true;
+                            if (string.IsNullOrWhiteSpace(sc.SelectedScript) && live.DiscoveredScripts.Count > 0)
+                            {
+                                sc.SelectedScript = live.DiscoveredScripts[0];
+                                updatedSelection = true;
+                            }
+
+                            if (ScriptOptionParser.SyncDetectedOptions(sc, live))
+                                updatedSelection = true;
+
+                            if (live.Running && sc.DetectedOptions.Count > 0)
+                            {
+                                if (!_scriptSessionOptionBaselines.ContainsKey(sc.Id))
+                                {
+                                    var baseline = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                    foreach (var opt in sc.DetectedOptions)
+                                    {
+                                        baseline[opt.Name] = ScriptOptionParser.TryInferRunningOptionValue(opt, live)
+                                            ?? ScriptOptionParser.GetEffectiveOptionValue(sc, opt);
+                                    }
+                                    _scriptSessionOptionBaselines[sc.Id] = baseline;
+                                }
+                            }
+                            else
+                            {
+                                _scriptSessionOptionBaselines.Remove(sc.Id);
+                            }
                         }
                     }
                     if (updatedSelection) SaveConfigSafe();
@@ -185,10 +207,20 @@ public partial class MainWindow
             {
                 sub = sc.SelectedScript;
             }
+            else if (sc.DetectedOptions is { Count: > 0 })
+            {
+                var firstOpt = sc.DetectedOptions[0];
+                string valLbl = firstOpt.FormatValueLabel(ScriptOptionParser.GetEffectiveOptionValue(sc, firstOpt));
+                sub = $"{firstOpt.EffectiveLabel}: {valLbl}";
+            }
             else
             {
                 sub = sc.ProcessName;
             }
+
+            UIElement? optionsPill = sc.DetectedOptions is { Count: > 0 }
+                ? BuildScriptOptionsControl(sc, live, compact: true)
+                : null;
 
             PinnedServicesListPanel.Children.Add(BuildPinnedRow(
                 iconGlyph: !string.IsNullOrWhiteSpace(sc.LocalPropsUrl) ? "\uE734" : "\uE756",
@@ -206,7 +238,8 @@ public partial class MainWindow
                     ScriptService: sc,
                     ProcessName: sc.ProcessName,
                     ProcessCommandMatch: sc.ProcessCommandMatch,
-                    WorkingDirectory: sc.WorkingDirectory))));
+                    WorkingDirectory: sc.WorkingDirectory)),
+                extraControl: optionsPill));
 
             idx++;
             if (idx < total) PinnedServicesListPanel.Children.Add(CreateRowDivider());
@@ -223,11 +256,13 @@ public partial class MainWindow
         bool isRunning,
         bool enabled,
         Action onToggle,
-        Action onOpenConsole)
+        Action onOpenConsole,
+        UIElement? extraControl = null)
     {
         var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -277,6 +312,12 @@ public partial class MainWindow
         Grid.SetColumn(textStack, 1);
         row.Children.Add(textStack);
 
+        if (extraControl is not null)
+        {
+            Grid.SetColumn(extraControl, 2);
+            row.Children.Add(extraControl);
+        }
+
         var consoleBtn = new Button
         {
             Style = (Style)Application.Current.Resources["SubtleButton"],
@@ -294,7 +335,7 @@ public partial class MainWindow
             }
         };
         consoleBtn.Click += (_, _) => onOpenConsole();
-        Grid.SetColumn(consoleBtn, 2);
+        Grid.SetColumn(consoleBtn, 3);
         row.Children.Add(consoleBtn);
 
         var actionBtn = new Button
@@ -309,7 +350,7 @@ public partial class MainWindow
             Content = isRunning ? "Stop" : "Start"
         };
         actionBtn.Click += (_, _) => onToggle();
-        Grid.SetColumn(actionBtn, 3);
+        Grid.SetColumn(actionBtn, 4);
         row.Children.Add(actionBtn);
 
         return row;
@@ -1316,6 +1357,8 @@ public partial class MainWindow
                     selectedLabel.Text = capturedVariant;
                     SaveConfigSafe();
                     RenderPinnedServicesOnHome();
+                    if (_pcState == PcState.Online && !_demoMode)
+                        _ = RefreshAllServicesAsync(quiet: true);
                 };
                 popupItems.Children.Add(itemBtn);
             }
@@ -1324,6 +1367,12 @@ public partial class MainWindow
             variantContainer.Children.Add(selectorBtn);
             variantContainer.Children.Add(popup);
             root.Children.Add(variantContainer);
+        }
+
+        // Auto-detected @pccontrol Script Options selector + popup menu (e.g. Context Size)
+        if (sc.DetectedOptions is { Count: > 0 })
+        {
+            root.Children.Add(BuildScriptOptionsControl(sc, live, compact: false));
         }
 
         // Start / Stop / Restart + Optional Quick Bridge Port Link (uses live listening port OR configured health/props port)
@@ -1483,6 +1532,8 @@ public partial class MainWindow
 
             CommandResult res = await _servicesController.StartScriptServiceAsync(
                 _config.Profile, sc, sc.SelectedScript, _windowCts.Token);
+            if (res.Success)
+                _scriptSessionOptionBaselines[sc.Id] = ScriptOptionParser.ResolveLaunchOptions(sc);
             AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
             ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error,
                 res.Success ? (wasRunning ? $"Restarted {sc.DisplayName} via PC Control." : $"Started {sc.DisplayName}.") : res.Message);
@@ -1541,6 +1592,8 @@ public partial class MainWindow
         {
             CommandResult res = await _servicesController.StartScriptServiceAsync(
                 _config.Profile, sc, sc.SelectedScript, _windowCts.Token);
+            if (res.Success)
+                _scriptSessionOptionBaselines[sc.Id] = ScriptOptionParser.ResolveLaunchOptions(sc);
             AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
             ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
             if (res.Success) await Task.Delay(1600, _windowCts.Token);
@@ -1563,6 +1616,8 @@ public partial class MainWindow
         try
         {
             CommandResult res = await _servicesController.StopScriptServiceAsync(_config.Profile, sc, _windowCts.Token);
+            if (res.Success)
+                _scriptSessionOptionBaselines.Remove(sc.Id);
             AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
             ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message);
             if (res.Success) await Task.Delay(1000, _windowCts.Token);
@@ -1579,14 +1634,18 @@ public partial class MainWindow
     {
         if (_isServicesBusy) return;
         _isServicesBusy = true;
+        RenderPinnedServicesOnHome();
         RenderScriptServiceCards();
 
         try
         {
             await _servicesController.StopScriptServiceAsync(_config.Profile, sc, _windowCts.Token);
+            _scriptSessionOptionBaselines.Remove(sc.Id);
             await Task.Delay(900, _windowCts.Token);
             CommandResult res = await _servicesController.StartScriptServiceAsync(
                 _config.Profile, sc, sc.SelectedScript, _windowCts.Token);
+            if (res.Success)
+                _scriptSessionOptionBaselines[sc.Id] = ScriptOptionParser.ResolveLaunchOptions(sc);
             AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Apps", res.Message));
             ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error,
                 res.Success ? $"Restarted {sc.DisplayName}." : res.Message);
@@ -1599,6 +1658,814 @@ public partial class MainWindow
             await RefreshAllServicesAsync(quiet: true);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Auto-Detected Script Options Button & Fluent Popup Menu (@pccontrol)
+    // -------------------------------------------------------------------------
+
+    private UIElement BuildScriptOptionsControl(ManagedScriptService sc, RemoteScriptServiceStatus? live, bool compact)
+    {
+        var container = new Grid
+        {
+            Margin = compact ? new Thickness(0, 0, 5, 0) : new Thickness(0, 8, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var triggerBtn = new Button
+        {
+            Style = (Style)Application.Current.Resources[compact ? "ChipButton" : "SecondaryButton"],
+            HorizontalContentAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Stretch,
+            Padding = compact ? new Thickness(8, 4.5, 8, 4.5) : new Thickness(10, 6.5, 10, 6.5),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var popupRootStack = new StackPanel();
+        var popupBorder = new Border
+        {
+            Background = GetBrush("MenuBackgroundBrush"),
+            BorderBrush = GetBrush("MenuBorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(11),
+            MinWidth = 322,
+            MaxWidth = 374,
+            Margin = new Thickness(0, 5, 0, 0),
+            Child = popupRootStack
+        };
+
+        var popup = new System.Windows.Controls.Primitives.Popup
+        {
+            PlacementTarget = triggerBtn,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+            StaysOpen = false,
+            AllowsTransparency = true,
+            Child = popupBorder
+        };
+
+        popupBorder.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                popup.IsOpen = false;
+                e.Handled = true;
+            }
+        };
+
+        bool changedWhileOpen = false;
+        bool suppressCloseRerender = false;
+
+        bool IsPendingRestart()
+        {
+            _scriptSessionOptionBaselines.TryGetValue(sc.Id, out var baseline);
+            return ScriptOptionParser.HasPendingOptionChanges(sc, live, baseline);
+        }
+
+        void UpdateTriggerVisual()
+        {
+            bool pending = IsPendingRestart();
+            var opts = sc.DetectedOptions;
+
+            var tipLines = opts.Select(o => $"{o.EffectiveLabel}: {o.FormatValueLabel(ScriptOptionParser.GetEffectiveOptionValue(sc, o))}").ToList();
+            if (pending) tipLines.Add("Restart required to apply changes.");
+            tipLines.Add("Click to change script options or restart.");
+            triggerBtn.ToolTip = string.Join("\n", tipLines);
+
+            if (compact)
+            {
+                triggerBtn.Background = pending ? GetBrush("BootingBgBrush") : GetBrush("ChipFillBrush");
+                triggerBtn.BorderBrush = pending ? GetBrush("BootingBorderBrush") : GetBrush("NavPillActiveBorderBrush");
+                Brush fg = pending ? GetBrush("BootingAccentBrush") : GetBrush("ChipTextBrush");
+
+                string label = opts.Count == 1
+                    ? opts[0].FormatValueLabel(ScriptOptionParser.GetEffectiveOptionValue(sc, opts[0]))
+                    : "Options";
+                if (pending) label += " •";
+
+                var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                sp.Children.Add(new TextBlock
+                {
+                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    Text = "\uE713",
+                    FontSize = 10.5,
+                    Foreground = fg,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 4.5, 0)
+                });
+                sp.Children.Add(new TextBlock
+                {
+                    Text = label,
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = fg,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                sp.Children.Add(new TextBlock
+                {
+                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    Text = "\uE70D",
+                    FontSize = 8.5,
+                    Foreground = fg,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(4, 1, 0, 0)
+                });
+                triggerBtn.Content = sp;
+                return;
+            }
+
+            triggerBtn.Background = pending ? GetBrush("BootingBgBrush") : GetBrush("InputFillBrush");
+            triggerBtn.BorderBrush = pending ? GetBrush("BootingBorderBrush") : GetBrush("InputBorderBrush");
+
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            g.Children.Add(new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE713",
+                FontSize = 12,
+                Foreground = pending ? GetBrush("BootingAccentBrush") : GetBrush("ChipTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            });
+
+            var mid = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (opts.Count == 1)
+            {
+                var o = opts[0];
+                string valLabel = o.FormatValueLabel(ScriptOptionParser.GetEffectiveOptionValue(sc, o));
+                mid.Children.Add(new TextBlock
+                {
+                    Text = o.EffectiveLabel,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = GetBrush("TextSecondaryBrush"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 7, 0)
+                });
+                mid.Children.Add(CreateOptionValueChip(valLabel, highlightPending: pending));
+                if (pending)
+                {
+                    mid.Children.Add(new TextBlock
+                    {
+                        Text = "· Restart to apply",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = GetBrush("BootingAccentBrush"),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(7, 0, 0, 0)
+                    });
+                }
+            }
+            else
+            {
+                mid.Children.Add(new TextBlock
+                {
+                    Text = "Options",
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = GetBrush("TextSecondaryBrush"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 6, 0)
+                });
+
+                int shown = Math.Min(2, opts.Count);
+                for (int i = 0; i < shown; i++)
+                {
+                    var o = opts[i];
+                    string valLabel = o.FormatValueLabel(ScriptOptionParser.GetEffectiveOptionValue(sc, o));
+                    var chip = CreateOptionValueChip($"{o.EffectiveLabel}: {valLabel}", highlightPending: pending);
+                    if (i > 0) chip.Margin = new Thickness(5, 0, 0, 0);
+                    mid.Children.Add(chip);
+                }
+                if (opts.Count > shown)
+                {
+                    mid.Children.Add(new TextBlock
+                    {
+                        Text = $"+{opts.Count - shown}",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = GetBrush("TextMutedBrush"),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(5, 0, 0, 0)
+                    });
+                }
+                if (pending)
+                {
+                    mid.Children.Add(new TextBlock
+                    {
+                        Text = "· Restart",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = GetBrush("BootingAccentBrush"),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(6, 0, 0, 0)
+                    });
+                }
+            }
+
+            Grid.SetColumn(mid, 1);
+            g.Children.Add(mid);
+
+            var chev = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Text = "\uE70D",
+                FontSize = 9.5,
+                Foreground = pending ? GetBrush("BootingAccentBrush") : GetBrush("TextSecondaryBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            Grid.SetColumn(chev, 2);
+            g.Children.Add(chev);
+
+            triggerBtn.Content = g;
+        }
+
+        void RebuildPopupContent()
+        {
+            popupRootStack.Children.Clear();
+
+            bool running = live?.Running == true;
+            bool pending = IsPendingRestart();
+            bool sshReady = !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured && !_demoMode;
+
+            // Header bar
+            var headerGrid = new Grid { Margin = new Thickness(2, 0, 2, 8) };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            headerGrid.Children.Add(new TextBlock
+            {
+                Text = $"SCRIPT OPTIONS · {sc.DisplayName.ToUpperInvariant()}",
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = GetBrush("TextMutedBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+
+            var statusPill = CreateStatusPill(
+                running ? GetBrush("OnlineBgBrush") : GetBrush("OfflineBgBrush"),
+                running ? GetBrush("OnlineAccentBrush") : GetBrush("OfflineAccentBrush"),
+                running ? "Running" : "Stopped");
+            Grid.SetColumn(statusPill, 1);
+            headerGrid.Children.Add(statusPill);
+            popupRootStack.Children.Add(headerGrid);
+
+            var optionsScroll = new ScrollViewer
+            {
+                MaxHeight = 350,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            var optionsStack = new StackPanel();
+
+            for (int optIdx = 0; optIdx < sc.DetectedOptions.Count; optIdx++)
+            {
+                var opt = sc.DetectedOptions[optIdx];
+                if (optIdx > 0)
+                {
+                    optionsStack.Children.Add(new Border
+                    {
+                        Height = 1,
+                        Background = GetBrush("DividerBrush"),
+                        Margin = new Thickness(0, 9, 0, 9)
+                    });
+                }
+
+                string selectedVal = ScriptOptionParser.GetEffectiveOptionValue(sc, opt);
+                string? liveVal = ScriptOptionParser.TryInferRunningOptionValue(opt, live);
+
+                // Option Title + Active Chip
+                var optHeader = new Grid { Margin = new Thickness(2, 0, 2, 3) };
+                optHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                optHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                optHeader.Children.Add(new TextBlock
+                {
+                    Text = opt.EffectiveLabel,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = GetBrush("TextPrimaryBrush"),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+
+                bool optPending = running && liveVal is not null && !ScriptOptionParser.ValuesEquivalent(opt, selectedVal, liveVal);
+                var activeChip = CreateOptionValueChip(opt.FormatValueLabel(selectedVal), highlightPending: optPending);
+                Grid.SetColumn(activeChip, 1);
+                optHeader.Children.Add(activeChip);
+                optionsStack.Children.Add(optHeader);
+
+                if (!string.IsNullOrWhiteSpace(opt.Description))
+                {
+                    optionsStack.Children.Add(new TextBlock
+                    {
+                        Text = opt.Description,
+                        FontSize = 10.5,
+                        Foreground = GetBrush("TextSecondaryBrush"),
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(2, 0, 2, 7)
+                    });
+                }
+
+                if (opt.Kind == ScriptOptionKind.Bool)
+                {
+                    bool isOn = ScriptOptionDefinition.IsTruthy(selectedVal);
+                    var toggleRow = new Border
+                    {
+                        Background = GetBrush("SubtleSurfaceBrush"),
+                        BorderBrush = GetBrush("DividerBrush"),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(8),
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Margin = new Thickness(0, 2, 0, 0)
+                    };
+                    var tg = new Grid();
+                    tg.Children.Add(new TextBlock
+                    {
+                        Text = isOn ? "Enabled" : "Disabled",
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.Medium,
+                        Foreground = isOn ? GetBrush("ChipTextBrush") : GetBrush("TextSecondaryBrush"),
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    var cb = new CheckBox
+                    {
+                        Style = (Style)Application.Current.Resources["ToggleSwitchStyle"],
+                        IsChecked = isOn,
+                        HorizontalAlignment = HorizontalAlignment.Right
+                    };
+                    var capturedOpt = opt;
+                    cb.Click += (_, _) =>
+                    {
+                        string nextVal = cb.IsChecked == true ? "true" : "false";
+                        ScriptOptionParser.SetOptionValue(sc, capturedOpt.Name, nextVal);
+                        SaveConfigSafe();
+                        changedWhileOpen = true;
+                        UpdateTriggerVisual();
+                        RebuildPopupContent();
+                    };
+                    tg.Children.Add(cb);
+                    toggleRow.Child = tg;
+                    optionsStack.Children.Add(toggleRow);
+                }
+                else if (opt.Kind == ScriptOptionKind.Choice && opt.Choices.Count > 0)
+                {
+                    var choicesPanel = new StackPanel();
+                    bool matchedPreset = false;
+
+                    foreach (var choice in opt.Choices)
+                    {
+                        bool isSelected = ScriptOptionParser.ValuesEquivalent(opt, selectedVal, choice.Value);
+                        if (isSelected) matchedPreset = true;
+                        bool isLiveNow = running && liveVal is not null && ScriptOptionParser.ValuesEquivalent(opt, liveVal, choice.Value);
+
+                        var rowGrid = new Grid();
+                        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        // Radio indicator
+                        var radioOuter = new Border
+                        {
+                            Width = 14,
+                            Height = 14,
+                            CornerRadius = new CornerRadius(7),
+                            BorderBrush = isSelected ? GetBrush("ChipTextBrush") : GetBrush("TextMutedBrush"),
+                            BorderThickness = new Thickness(isSelected ? 1.5 : 1.2),
+                            Margin = new Thickness(0, 2, 9, 0),
+                            VerticalAlignment = VerticalAlignment.Top,
+                            Child = isSelected
+                                ? new Ellipse
+                                {
+                                    Width = 6,
+                                    Height = 6,
+                                    Fill = GetBrush("ChipTextBrush"),
+                                    HorizontalAlignment = HorizontalAlignment.Center,
+                                    VerticalAlignment = VerticalAlignment.Center
+                                }
+                                : null
+                        };
+                        Grid.SetColumn(radioOuter, 0);
+                        rowGrid.Children.Add(radioOuter);
+
+                        var txtStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                        var lblLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                        lblLine.Children.Add(new TextBlock
+                        {
+                            Text = choice.EffectiveLabel,
+                            FontSize = 12,
+                            FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Medium,
+                            Foreground = isSelected ? GetBrush("TextPrimaryBrush") : GetBrush("TextPrimaryBrush"),
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+
+                        if (isLiveNow)
+                        {
+                            lblLine.Children.Add(new Border
+                            {
+                                Background = GetBrush("OnlineBgBrush"),
+                                BorderBrush = GetBrush("OnlineBorderBrush"),
+                                BorderThickness = new Thickness(1),
+                                CornerRadius = new CornerRadius(6),
+                                Padding = new Thickness(5, 0.5, 5, 0.5),
+                                Margin = new Thickness(6, 0, 0, 0),
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Child = new TextBlock
+                                {
+                                    Text = "live",
+                                    FontSize = 9.5,
+                                    FontWeight = FontWeights.SemiBold,
+                                    Foreground = GetBrush("OnlineAccentBrush")
+                                }
+                            });
+                        }
+                        txtStack.Children.Add(lblLine);
+
+                        if (!string.IsNullOrWhiteSpace(choice.Description))
+                        {
+                            txtStack.Children.Add(new TextBlock
+                            {
+                                Text = choice.Description,
+                                FontSize = 10.5,
+                                Foreground = GetBrush("TextSecondaryBrush"),
+                                TextWrapping = TextWrapping.Wrap,
+                                Margin = new Thickness(0, 1.5, 0, 0)
+                            });
+                        }
+
+                        Grid.SetColumn(txtStack, 1);
+                        rowGrid.Children.Add(txtStack);
+
+                        if (isSelected)
+                        {
+                            var checkGlyph = new TextBlock
+                            {
+                                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                                Text = "\uE73E",
+                                FontSize = 11.5,
+                                Foreground = GetBrush("ChipTextBrush"),
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Margin = new Thickness(8, 0, 0, 0)
+                            };
+                            Grid.SetColumn(checkGlyph, 2);
+                            rowGrid.Children.Add(checkGlyph);
+                        }
+
+                        var choiceBtn = new Button
+                        {
+                            Style = (Style)Application.Current.Resources["TrayMenuItemStyle"],
+                            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                            Padding = new Thickness(8, 6.5, 8, 6.5),
+                            Margin = new Thickness(0, 0, 0, 3),
+                            Background = isSelected ? GetBrush("NavPillActiveBgBrush") : Brushes.Transparent,
+                            Content = rowGrid
+                        };
+
+                        var capturedOpt = opt;
+                        var capturedVal = choice.Value;
+                        choiceBtn.Click += (_, _) =>
+                        {
+                            ScriptOptionParser.SetOptionValue(sc, capturedOpt.Name, capturedVal);
+                            SaveConfigSafe();
+                            changedWhileOpen = true;
+                            UpdateTriggerVisual();
+                            RebuildPopupContent();
+                        };
+
+                        var choiceWrap = new Border
+                        {
+                            BorderBrush = isSelected ? GetBrush("NavPillActiveBorderBrush") : Brushes.Transparent,
+                            BorderThickness = new Thickness(1),
+                            CornerRadius = new CornerRadius(8),
+                            Margin = new Thickness(0, 0, 0, 3),
+                            Child = choiceBtn
+                        };
+                        choiceBtn.Margin = new Thickness(0);
+                        choicesPanel.Children.Add(choiceWrap);
+                    }
+
+                    optionsStack.Children.Add(choicesPanel);
+
+                    if (opt.AllowCustom)
+                    {
+                        var customRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+                        customRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        customRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                        customRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        var customBox = new TextBox
+                        {
+                            Style = (Style)Application.Current.Resources["ModernTextBox"],
+                            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                            FontSize = 11.5,
+                            MinHeight = 29,
+                            Padding = new Thickness(8, 4, 8, 4),
+                            Text = !matchedPreset ? selectedVal : string.Empty,
+                            ToolTip = "Enter a custom value (e.g. 48k, 96k, or exact integer)"
+                        };
+
+                        // Clean subtle watermark when empty
+                        var boxHost = new Grid();
+                        boxHost.Children.Add(customBox);
+                        var placeholder = new TextBlock
+                        {
+                            Text = ScriptOptionParser.IsContextLikeOption(opt)
+                                ? "Custom value (e.g. 48k, 96k)…"
+                                : "Custom value…",
+                            FontSize = 11,
+                            Foreground = GetBrush("TextMutedBrush"),
+                            IsHitTestVisible = false,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(10, 0, 8, 0),
+                            Visibility = string.IsNullOrEmpty(customBox.Text) ? Visibility.Visible : Visibility.Collapsed
+                        };
+                        customBox.TextChanged += (_, _) =>
+                            placeholder.Visibility = string.IsNullOrEmpty(customBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                        boxHost.Children.Add(placeholder);
+
+                        Grid.SetColumn(boxHost, 0);
+                        customRow.Children.Add(boxHost);
+
+                        var setBtn = new Button
+                        {
+                            Style = (Style)Application.Current.Resources["SecondaryButton"],
+                            Content = "Set",
+                            Padding = new Thickness(10, 5, 10, 5),
+                            FontSize = 11.5
+                        };
+
+                        var capturedOpt = opt;
+                        void ApplyCustom()
+                        {
+                            string raw = ScriptOptionParser.SanitizeOptionValue(customBox.Text);
+                            if (string.IsNullOrWhiteSpace(raw)) return;
+                            ScriptOptionParser.SetOptionValue(sc, capturedOpt.Name, raw);
+                            SaveConfigSafe();
+                            changedWhileOpen = true;
+                            UpdateTriggerVisual();
+                            RebuildPopupContent();
+                        }
+
+                        setBtn.Click += (_, _) => ApplyCustom();
+                        customBox.KeyDown += (_, e) =>
+                        {
+                            if (e.Key == Key.Enter)
+                            {
+                                ApplyCustom();
+                                e.Handled = true;
+                            }
+                        };
+
+                        Grid.SetColumn(setBtn, 2);
+                        customRow.Children.Add(setBtn);
+                        optionsStack.Children.Add(customRow);
+                    }
+                }
+                else
+                {
+                    var textRow = new Grid { Margin = new Thickness(0, 2, 0, 0) };
+                    textRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    textRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                    textRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    var valBox = new TextBox
+                    {
+                        Style = (Style)Application.Current.Resources["ModernTextBox"],
+                        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                        FontSize = 11.5,
+                        MinHeight = 29,
+                        Padding = new Thickness(8, 4, 8, 4),
+                        Text = selectedVal
+                    };
+                    Grid.SetColumn(valBox, 0);
+                    textRow.Children.Add(valBox);
+
+                    var setBtn = new Button
+                    {
+                        Style = (Style)Application.Current.Resources["SecondaryButton"],
+                        Content = "Set",
+                        Padding = new Thickness(10, 5, 10, 5),
+                        FontSize = 11.5
+                    };
+
+                    var capturedOpt = opt;
+                    void ApplyText()
+                    {
+                        string raw = ScriptOptionParser.SanitizeOptionValue(valBox.Text);
+                        ScriptOptionParser.SetOptionValue(sc, capturedOpt.Name, raw);
+                        SaveConfigSafe();
+                        changedWhileOpen = true;
+                        UpdateTriggerVisual();
+                        RebuildPopupContent();
+                    }
+
+                    setBtn.Click += (_, _) => ApplyText();
+                    valBox.KeyDown += (_, e) =>
+                    {
+                        if (e.Key == Key.Enter)
+                        {
+                            ApplyText();
+                            e.Handled = true;
+                        }
+                    };
+
+                    Grid.SetColumn(setBtn, 2);
+                    textRow.Children.Add(setBtn);
+                    optionsStack.Children.Add(textRow);
+                }
+            }
+
+            optionsScroll.Content = optionsStack;
+            popupRootStack.Children.Add(optionsScroll);
+
+            // Pending restart callout when running and changed
+            if (running && pending)
+            {
+                popupRootStack.Children.Add(new Border
+                {
+                    Background = GetBrush("BootingBgBrush"),
+                    BorderBrush = GetBrush("BootingBorderBrush"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(9, 6, 9, 6),
+                    Margin = new Thickness(0, 8, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = "Saved — restart now or stop/start manually to apply.",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = GetBrush("BootingAccentBrush"),
+                        TextWrapping = TextWrapping.Wrap
+                    }
+                });
+            }
+
+            popupRootStack.Children.Add(new Border
+            {
+                Height = 1,
+                Background = GetBrush("DividerBrush"),
+                Margin = new Thickness(0, 9, 0, 8)
+            });
+
+            // Footer: Done (keep queued for manual stop/restart) + Restart / Start action
+            var footer = new Grid();
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var closeBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["SubtleButton"],
+                Content = "Done",
+                Padding = new Thickness(10, 5, 10, 5),
+                FontSize = 11.5
+            };
+            closeBtn.Click += (_, _) => popup.IsOpen = false;
+            Grid.SetColumn(closeBtn, 0);
+            footer.Children.Add(closeBtn);
+
+            if (running)
+            {
+                var restartMenuBtn = new Button
+                {
+                    Style = (Style)Application.Current.Resources[pending ? "PrimaryGradientButton" : "SecondaryButton"],
+                    Padding = new Thickness(11, 5.5, 11, 5.5),
+                    FontSize = 11.5,
+                    IsEnabled = sshReady,
+                    ToolTip = "Stop and relaunch this script with the selected options",
+                    Content = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Children =
+                        {
+                            new TextBlock
+                            {
+                                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                                Text = "\uE72C",
+                                FontSize = 11,
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Margin = new Thickness(0, 0, 5, 0)
+                            },
+                            new TextBlock
+                            {
+                                Text = pending ? "Restart to Apply" : "Restart",
+                                FontWeight = FontWeights.SemiBold,
+                                VerticalAlignment = VerticalAlignment.Center
+                            }
+                        }
+                    }
+                };
+                restartMenuBtn.Click += (_, _) =>
+                {
+                    suppressCloseRerender = true;
+                    popup.IsOpen = false;
+                    _ = RestartScriptAsync(sc);
+                };
+                Grid.SetColumn(restartMenuBtn, 2);
+                footer.Children.Add(restartMenuBtn);
+            }
+            else
+            {
+                var startMenuBtn = new Button
+                {
+                    Style = (Style)Application.Current.Resources["SecondaryButton"],
+                    Padding = new Thickness(11, 5.5, 11, 5.5),
+                    FontSize = 11.5,
+                    IsEnabled = sshReady,
+                    Background = GetBrush("OnlineBgBrush"),
+                    BorderBrush = GetBrush("OnlineBorderBrush"),
+                    Foreground = GetBrush("OnlineAccentBrush"),
+                    ToolTip = "Launch this script now with the selected options",
+                    Content = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Children =
+                        {
+                            new TextBlock
+                            {
+                                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                                Text = "\uE768",
+                                FontSize = 10.5,
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Margin = new Thickness(0, 0, 5, 0)
+                            },
+                            new TextBlock
+                            {
+                                Text = "Start Now",
+                                FontWeight = FontWeights.SemiBold,
+                                VerticalAlignment = VerticalAlignment.Center
+                            }
+                        }
+                    }
+                };
+                startMenuBtn.Click += (_, _) =>
+                {
+                    suppressCloseRerender = true;
+                    popup.IsOpen = false;
+                    _ = StartScriptAsync(sc);
+                };
+                Grid.SetColumn(startMenuBtn, 2);
+                footer.Children.Add(startMenuBtn);
+            }
+
+            popupRootStack.Children.Add(footer);
+        }
+
+        UpdateTriggerVisual();
+
+        triggerBtn.Click += (_, _) =>
+        {
+            if (!popup.IsOpen)
+            {
+                changedWhileOpen = false;
+                suppressCloseRerender = false;
+                RebuildPopupContent();
+            }
+            popup.IsOpen = !popup.IsOpen;
+        };
+
+        popup.Closed += (_, _) =>
+        {
+            if (changedWhileOpen && !suppressCloseRerender)
+            {
+                RenderPinnedServicesOnHome();
+                RenderScriptServiceCards();
+            }
+        };
+
+        container.Children.Add(triggerBtn);
+        container.Children.Add(popup);
+        return container;
+    }
+
+    private Border CreateOptionValueChip(string text, bool highlightPending = false) => new()
+    {
+        Background = highlightPending ? GetBrush("BootingBgBrush") : GetBrush("ChipFillBrush"),
+        BorderBrush = highlightPending ? GetBrush("BootingBorderBrush") : GetBrush("NavPillActiveBorderBrush"),
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(6),
+        Padding = new Thickness(6, 1, 6, 1),
+        VerticalAlignment = VerticalAlignment.Center,
+        Child = new TextBlock
+        {
+            Text = text,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = highlightPending ? GetBrush("BootingAccentBrush") : GetBrush("ChipTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        }
+    };
 
     // -------------------------------------------------------------------------
     // UI Builders

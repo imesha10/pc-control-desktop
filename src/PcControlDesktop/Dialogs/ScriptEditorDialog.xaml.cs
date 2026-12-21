@@ -16,6 +16,8 @@ public partial class ScriptEditorDialog : Window
     private readonly CancellationTokenSource _cts = new();
     private string _selectedScript;
     private string? _lastPickedRemotePath;
+    private List<ScriptOptionDefinition> _detectedOptions;
+    private Dictionary<string, string> _optionValues;
     private bool _advancedExpanded;
     private bool _isBusy;
 
@@ -33,6 +35,10 @@ public partial class ScriptEditorDialog : Window
         _profile = profile;
         _controller = controller;
         _selectedScript = initial.SelectedScript;
+        _detectedOptions = initial.DetectedOptions?.ToList() ?? [];
+        _optionValues = initial.OptionValues is not null
+            ? new Dictionary<string, string>(initial.OptionValues, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         DialogTitleText.Text = isEdit ? $"Edit {initial.DisplayName}" : "Add App / Script Launcher";
         DisplayNameBox.Text = initial.DisplayName;
@@ -56,6 +62,12 @@ public partial class ScriptEditorDialog : Window
             || !string.IsNullOrWhiteSpace(initial.LocalHealthUrl)
             || !string.IsNullOrWhiteSpace(initial.LocalPropsUrl);
         SetAdvancedExpanded(hasAdvanced);
+
+        if (_detectedOptions.Count > 0)
+        {
+            string labels = string.Join(", ", _detectedOptions.Select(o => o.EffectiveLabel));
+            ShowDetectStatus($"⚙ Auto-detected script options: {labels}", isError: false);
+        }
 
         if (openFileBrowserOnLoad && canUseSsh)
         {
@@ -183,6 +195,7 @@ public partial class ScriptEditorDialog : Window
             CmdMatchBox.Text = a.ProcessCommandMatch;
             ScriptGlobBox.Text = a.ScriptGlob;
             _selectedScript = a.SelectedScript;
+            _detectedOptions = a.DetectedOptions?.ToList() ?? [];
             HealthUrlBox.Text = a.LocalHealthUrl;
             PropsUrlBox.Text = a.LocalPropsUrl;
 
@@ -244,7 +257,9 @@ public partial class ScriptEditorDialog : Window
             StopCommand = StopCmdBox.Text.Trim(),
             LocalHealthUrl = HealthUrlBox.Text.Trim(),
             LocalPropsUrl = PropsUrlBox.Text.Trim(),
-            PinnedToHome = PinToHomeCheck.IsChecked == true
+            PinnedToHome = PinToHomeCheck.IsChecked == true,
+            OptionValues = new Dictionary<string, string>(_optionValues, StringComparer.OrdinalIgnoreCase),
+            DetectedOptions = _detectedOptions.ToList()
         };
 
         DialogResult = true;

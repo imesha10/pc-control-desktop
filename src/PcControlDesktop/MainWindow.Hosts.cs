@@ -380,6 +380,7 @@ public partial class MainWindow
     {
         _winStatuses.Clear();
         _scriptStatuses.Clear();
+        _scriptSessionOptionBaselines.Clear();
         _allRemoteServices.Clear();
         _detectedRunningApps.Clear();
         _scannedRemotePorts.Clear();

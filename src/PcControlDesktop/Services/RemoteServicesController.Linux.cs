@@ -217,20 +217,26 @@ print(json.dumps(results))
         IReadOnlyList<ManagedScriptService> scripts,
         CancellationToken ct)
     {
-        string specsJson = JsonSerializer.Serialize(scripts.Select(s => new
+        string specsJson = JsonSerializer.Serialize(scripts.Select(s =>
         {
-            id = s.Id,
-            workDir = s.WorkingDirectory,
-            glob = s.ScriptGlob,
-            procName = s.ProcessName,
-            cmdMatch = s.ProcessCommandMatch,
-            healthUrl = s.LocalHealthUrl,
-            propsUrl = s.LocalPropsUrl
+            string effCmd = ResolveEffectiveScriptCommand(s);
+            string scriptPath = ScriptOptionParser.ExtractScriptFilePath(s.WorkingDirectory, effCmd) ?? string.Empty;
+            return new
+            {
+                id = s.Id,
+                workDir = s.WorkingDirectory,
+                glob = s.ScriptGlob,
+                scriptPath,
+                procName = s.ProcessName,
+                cmdMatch = s.ProcessCommandMatch,
+                healthUrl = s.LocalHealthUrl,
+                propsUrl = s.LocalPropsUrl
+            };
         }));
         string specsB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(specsJson));
 
         string py = $@"
-import base64, glob, json, os, re, subprocess, urllib.request, ssl
+import base64, glob, json, os, pwd, re, subprocess, urllib.request, ssl
 
 specs = json.loads(base64.b64decode('{specsB64}').decode('utf-8'))
 
@@ -372,6 +378,34 @@ for spec in specs:
         if os.path.isdir(wd):
             discovered = sorted(os.path.basename(f) for f in glob.glob(os.path.join(wd, sg)) if os.path.isfile(f))
 
+    meta_scanned = False
+    meta_header = ''
+    sp_raw = (spec.get('scriptPath') or '').strip()
+    if sp_raw:
+        sp = resolve_dir(sp_raw)
+        if os.path.isfile(sp):
+            meta_scanned = True
+            try:
+                with open(sp, encoding='utf-8', errors='replace') as sf:
+                    chunk = sf.read(24576)
+                if '@pccontrol:' in chunk.lower():
+                    hdr_lines = chunk.splitlines()[:200]
+                    meta_header = '\n'.join(hdr_lines)[:16384]
+            except OSError:
+                pass
+
+    applied_opts = {{}}
+    if running:
+        try:
+            user_tok = os.environ.get('USER') or pwd.getpwuid(os.getuid()).pw_name
+            opts_path = f'/tmp/pccontrol-logs-{{user_tok}}/{{safe_id}}.opts.json'
+            if os.path.isfile(opts_path):
+                loaded_opts = json.loads(open(opts_path, encoding='utf-8', errors='replace').read())
+                if isinstance(loaded_opts, dict):
+                    applied_opts = {{str(k): str(v) for k, v in loaded_opts.items()}}
+        except Exception:
+            pass
+
     results.append({{
         'id': sid,
         'running': running,
@@ -381,7 +415,10 @@ for spec in specs:
         'loadedModel': loaded_model,
         'contextLength': ctx_len,
         'detail': detail,
-        'discoveredScripts': discovered
+        'discoveredScripts': discovered,
+        'scriptMetadataScanned': meta_scanned,
+        'scriptMetadataHeader': meta_header,
+        'appliedOptionValues': applied_opts
     }})
 
 print(json.dumps(results))
@@ -393,6 +430,7 @@ print(json.dumps(results))
         {
             var parsed = JsonSerializer.Deserialize<List<RemoteScriptServiceStatus>>(
                 PowerController.ExtractJsonArray(stdOut), JsonOptions) ?? [];
+            FinalizeParsedScriptStatuses(parsed);
             return new ScriptServicesQueryResult(true, "App launchers refreshed.", parsed);
         }
         catch (Exception ex)
@@ -407,11 +445,20 @@ print(json.dumps(results))
         string? overrideScriptFile,
         CancellationToken ct)
     {
-        string effectiveCommand = ResolveEffectiveScriptCommand(service, overrideScriptFile);
+        var launchOptions = ScriptOptionParser.ResolveLaunchOptions(service);
+        string baseCommand = ResolveEffectiveScriptCommand(service, overrideScriptFile);
+        string effectiveCommand = ScriptOptionParser.AppendCliOptionArgs(baseCommand, service, isLinux: true);
         string safeId = SanitizeSafeFileToken(service.Id);
         string workDirEsc = PowerController.EscapeBashSingleQuoted(service.WorkingDirectory);
         string labelEsc = PowerController.EscapeBashSingleQuoted(service.DisplayName);
         string cmdB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(effectiveCommand));
+        string envExports = ScriptOptionParser.BuildLinuxEnvExports(launchOptions);
+        string envB64 = string.IsNullOrEmpty(envExports)
+            ? string.Empty
+            : Convert.ToBase64String(Encoding.UTF8.GetBytes(envExports));
+        string optsJsonB64 = launchOptions.Count > 0
+            ? Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(launchOptions)))
+            : string.Empty;
 
         string bash = $@"
 set -euo pipefail
@@ -432,17 +479,27 @@ mkdir -p ""$logDir""
 wrapSh=""$logDir/{safeId}.sh""
 logFile=""$logDir/{safeId}.log""
 pidFile=""$logDir/{safeId}.pid""
+optsFile=""$logDir/{safeId}.opts.json""
 rm -f ""$logFile""
 
+if [ -n '{optsJsonB64}' ]; then
+  echo '{optsJsonB64}' | base64 -d > ""$optsFile""
+else
+  rm -f ""$optsFile""
+fi
+
 cmdLine=""$(echo '{cmdB64}' | base64 -d)""
-cat > ""$wrapSh"" <<EOF
+cat > ""$wrapSh"" <<'EOF'
 #!/usr/bin/env bash
-export PATH=""\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH""
+export PATH=""$HOME/.local/bin:$HOME/.cargo/bin:$PATH""
 export PYTHONUNBUFFERED=1
 export PYTHONIOENCODING=utf-8
-cd ""$dir""
-exec $cmdLine
 EOF
+if [ -n '{envB64}' ]; then
+  echo '{envB64}' | base64 -d >> ""$wrapSh""
+fi
+printf 'cd %q\n' ""$dir"" >> ""$wrapSh""
+printf 'exec %s\n' ""$cmdLine"" >> ""$wrapSh""
 chmod +x ""$wrapSh""
 
 setsid bash ""$wrapSh"" > ""$logFile"" 2>&1 < /dev/null &
@@ -474,6 +531,7 @@ dir='{workDirEsc}'
 [ -d ""$dir"" ] && cd ""$dir""
 stopCmd=""$(echo '{stopB64}' | base64 -d)""
 bash -c ""$stopCmd""
+rm -f ""/tmp/pccontrol-logs-${{USER:-$(id -un)}}/{safeId}.opts.json""
 echo ""Stopped {labelEsc}.""
 ";
             return PowerController.RunRemoteBashOutcomeAsync(profile, bashCustom, 26, $"Stopped {service.DisplayName}.", ct);
@@ -526,7 +584,7 @@ for pdir in /proc/[0-9]*; do
 done
 
 if [ ""${{#pids[@]}}"" -eq 0 ]; then
-  rm -f ""$pidFile""
+  rm -f ""$pidFile"" ""$logDir/{safeId}.opts.json""
   echo ""{labelEsc} is already stopped.""
   exit 0
 fi
@@ -552,7 +610,7 @@ if [ ""${{#alive[@]}}"" -gt 0 ]; then
   sleep 0.5
 fi
 
-rm -f ""$pidFile""
+rm -f ""$pidFile"" ""$logDir/{safeId}.opts.json""
 echo ""Stopped {labelEsc} cleanly.""
 ";
         return PowerController.RunRemoteBashOutcomeAsync(profile, bash, 28, $"Stopped {service.DisplayName}.", ct);
@@ -1036,9 +1094,12 @@ elif f_name:
 
 port = 0
 looks_llm = False
+meta_header = ''
 if f_full and ext in ('.sh', '.py', '.js', '.mjs'):
     try:
-        content = open(f_full, encoding='utf-8', errors='replace').read(16384)
+        content = open(f_full, encoding='utf-8', errors='replace').read(24576)
+        if '@pccontrol:' in content.lower():
+            meta_header = '\n'.join(content.splitlines()[:200])[:16384]
         if re.search(r'(xedeek|llama-server|ollama|vllm|/props|/v1/models|--ctx-size)', content, re.IGNORECASE):
             looks_llm = True
         mp = re.search(r'(?:--port|-p)\s*[=\s]\s*(\d{{2,5}})\b', content)
@@ -1082,7 +1143,8 @@ print(json.dumps({{
     'localHealthUrl': hurl,
     'localPropsUrl': purl,
     'detectedPort': port,
-    'summary': ' · '.join(parts)
+    'summary': ' · '.join(parts),
+    'scriptMetadataHeader': meta_header
 }}))
 ";
         var (ok, stdOut, err) = await RunLinuxPythonJsonAsync(profile, py, 18, ct);

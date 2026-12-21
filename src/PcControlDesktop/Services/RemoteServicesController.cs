@@ -252,16 +252,24 @@ Write-Output ""$($svc.Name) restarted.""
         if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await GetLinuxScriptServicesStatusAsync(profile, scripts, ct);
 
-        string specBlocks = string.Join(",\n", scripts.Select(s => $@"
+        string specBlocks = string.Join(",\n", scripts.Select(s =>
+        {
+            string effCmd = ResolveEffectiveScriptCommand(s);
+            string scriptPath = ScriptOptionParser.ExtractScriptFilePath(s.WorkingDirectory, effCmd) ?? string.Empty;
+            string safeId = SanitizeSafeFileToken(s.Id);
+            return $@"
 [PSCustomObject]@{{
-    id        = '{PowerController.EscapePsSingleQuoted(s.Id)}'
-    workDir   = '{PowerController.EscapePsSingleQuoted(s.WorkingDirectory)}'
-    glob      = '{PowerController.EscapePsSingleQuoted(s.ScriptGlob)}'
-    procName  = '{PowerController.EscapePsSingleQuoted(s.ProcessName)}'
-    cmdMatch  = '{PowerController.EscapePsSingleQuoted(s.ProcessCommandMatch)}'
-    healthUrl = '{PowerController.EscapePsSingleQuoted(s.LocalHealthUrl)}'
-    propsUrl  = '{PowerController.EscapePsSingleQuoted(s.LocalPropsUrl)}'
-}}"));
+    id         = '{PowerController.EscapePsSingleQuoted(s.Id)}'
+    safeId     = '{PowerController.EscapePsSingleQuoted(safeId)}'
+    workDir    = '{PowerController.EscapePsSingleQuoted(s.WorkingDirectory)}'
+    glob       = '{PowerController.EscapePsSingleQuoted(s.ScriptGlob)}'
+    scriptPath = '{PowerController.EscapePsSingleQuoted(scriptPath)}'
+    procName   = '{PowerController.EscapePsSingleQuoted(s.ProcessName)}'
+    cmdMatch   = '{PowerController.EscapePsSingleQuoted(s.ProcessCommandMatch)}'
+    healthUrl  = '{PowerController.EscapePsSingleQuoted(s.LocalHealthUrl)}'
+    propsUrl   = '{PowerController.EscapePsSingleQuoted(s.LocalPropsUrl)}'
+}}";
+        }));
 
         string ps = $@"
 $ProgressPreference = 'SilentlyContinue'
@@ -344,19 +352,56 @@ $results = foreach ($spec in $specs) {{
         }}
     }}
 
+    $metaScanned = $false
+    $metaHeader = ''
+    if (-not [string]::IsNullOrWhiteSpace($spec.scriptPath)) {{
+        try {{
+            $resolvedScript = Resolve-UserPath $spec.scriptPath
+            if (Test-Path -LiteralPath $resolvedScript -PathType Leaf) {{
+                $metaScanned = $true
+                $hdrLines = @(Get-Content -LiteralPath $resolvedScript -TotalCount 200 -ErrorAction SilentlyContinue)
+                $hdrText = $hdrLines -join ""`n""
+                if ($hdrText.IndexOf('@pccontrol:', [StringComparison]::OrdinalIgnoreCase) -ge 0) {{
+                    $metaHeader = if ($hdrText.Length -gt 16384) {{ $hdrText.Substring(0, 16384) }} else {{ $hdrText }}
+                }}
+            }}
+        }} catch {{}}
+    }}
+
+    $appliedOpts = @{{}}
+    if ($running) {{
+        try {{
+            $optsFile = Join-Path (Join-Path $env:TEMP 'pccontrol-logs') ($spec.safeId + '.opts.json')
+            if (Test-Path -LiteralPath $optsFile -PathType Leaf) {{
+                $rawOpts = Get-Content -LiteralPath $optsFile -Raw -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($rawOpts)) {{
+                    $parsedOpts = ConvertFrom-Json -InputObject $rawOpts -ErrorAction SilentlyContinue
+                    if ($parsedOpts) {{
+                        foreach ($prop in $parsedOpts.PSObject.Properties) {{
+                            $appliedOpts[$prop.Name] = [string]$prop.Value
+                        }}
+                    }}
+                }}
+            }}
+        }} catch {{}}
+    }}
+
     [PSCustomObject]@{{
-        id                = $spec.id
-        running           = $running
-        pids              = $pids
-        listeningPort     = $listenPort
-        healthOk          = $healthOk
-        loadedModel       = $loadedModel
-        contextLength     = $ctxLen
-        detail            = $detail
-        discoveredScripts = $discovered
+        id                    = $spec.id
+        running               = $running
+        pids                  = $pids
+        listeningPort         = $listenPort
+        healthOk              = $healthOk
+        loadedModel           = $loadedModel
+        contextLength         = $ctxLen
+        detail                = $detail
+        discoveredScripts     = $discovered
+        scriptMetadataScanned = $metaScanned
+        scriptMetadataHeader  = $metaHeader
+        appliedOptionValues   = $appliedOpts
     }}
 }}
-ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
+ConvertTo-Json -InputObject @($results) -Depth 5 -Compress
 ";
 
         var (ok, stdOut, err) = await PowerController.RunRemotePowerShellAsync(profile, ps, 20, ct);
@@ -367,6 +412,7 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         {
             var parsed = JsonSerializer.Deserialize<List<RemoteScriptServiceStatus>>(
                 PowerController.ExtractJsonArray(stdOut), JsonOptions) ?? [];
+            FinalizeParsedScriptStatuses(parsed);
             return new ScriptServicesQueryResult(true, "App launchers refreshed.", parsed);
         }
         catch (Exception ex)
@@ -381,20 +427,26 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         return string.IsNullOrWhiteSpace(cleaned) ? "script" : cleaned;
     }
 
-    public static string BuildScriptWrapperBatContent(string workingDirectory, string commandLine)
+    public static string BuildScriptWrapperBatContent(
+        string workingDirectory,
+        string commandLine,
+        IReadOnlyDictionary<string, string>? optionValues = null)
     {
         // Set PYTHONUNBUFFERED=1 and PYTHONIOENCODING=utf-8 so Python-based apps (ComfyUI,
         // FastAPI, uvicorn, Gradio, PyTorch scripts) flush stdout line-by-line in real time
         // when redirected to the PC Control captured log instead of block-buffering 8 KB chunks.
-        return string.Join("\r\n",
-        [
+        var lines = new List<string>
+        {
             "@echo off",
             "set \"PYTHONUNBUFFERED=1\"",
-            "set \"PYTHONIOENCODING=utf-8\"",
-            $"cd /d \"{workingDirectory}\"",
-            commandLine,
-            string.Empty
-        ]);
+            "set \"PYTHONIOENCODING=utf-8\""
+        };
+        if (optionValues is { Count: > 0 })
+            lines.AddRange(ScriptOptionParser.BuildWindowsBatchEnvLines(optionValues));
+        lines.Add($"cd /d \"{workingDirectory}\"");
+        lines.Add(commandLine);
+        lines.Add(string.Empty);
+        return string.Join("\r\n", lines);
     }
 
     public async Task<CommandResult> StartScriptServiceAsync(
@@ -406,11 +458,21 @@ ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await StartLinuxScriptServiceAsync(profile, service, overrideScriptFile, ct);
 
-        string effectiveCommand = ResolveEffectiveScriptCommand(service, overrideScriptFile);
+        var launchOptions = ScriptOptionParser.ResolveLaunchOptions(service);
+        string baseCommand = ResolveEffectiveScriptCommand(service, overrideScriptFile);
+        string effectiveCommand = ScriptOptionParser.AppendCliOptionArgs(baseCommand, service, isLinux: false);
         string workDirEsc = PowerController.EscapePsSingleQuoted(service.WorkingDirectory);
         string cmdEsc = PowerController.EscapePsSingleQuoted(effectiveCommand);
         string safeId = SanitizeSafeFileToken(service.Id);
         string labelEsc = PowerController.EscapePsSingleQuoted(service.DisplayName);
+
+        var batchEnvLines = ScriptOptionParser.BuildWindowsBatchEnvLines(launchOptions);
+        string envBatB64 = batchEnvLines.Count > 0
+            ? Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(string.Join("\r\n", batchEnvLines)))
+            : string.Empty;
+        string optsJsonB64 = launchOptions.Count > 0
+            ? Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(launchOptions)))
+            : string.Empty;
 
         // Launches via a clean per-launcher .cmd wrapper inside a one-shot user Scheduled Task
         // (Interactive if user session is logged on, S4U fallback if pre-login).
@@ -438,17 +500,32 @@ $logDir = Join-Path $env:TEMP 'pccontrol-logs'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $wrapCmd = Join-Path $logDir '{safeId}.cmd'
 $logFile = Join-Path $logDir '{safeId}.log'
+$optsFile = Join-Path $logDir '{safeId}.opts.json'
 Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
 
 $cmdLine = '{cmdEsc}'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$batContent = @(
-    '@echo off'
-    'set ""PYTHONUNBUFFERED=1""'
-    'set ""PYTHONIOENCODING=utf-8""'
-    ""cd /d `""$dir`""""
-    $cmdLine
-) -join ""`r`n""
+$envBatB64 = '{envBatB64}'
+$optsJsonB64 = '{optsJsonB64}'
+if ($optsJsonB64) {{
+    [System.IO.File]::WriteAllText($optsFile, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($optsJsonB64)), $utf8NoBom)
+}} else {{
+    Remove-Item -LiteralPath $optsFile -Force -ErrorAction SilentlyContinue
+}}
+
+$batLines = New-Object System.Collections.Generic.List[string]
+$batLines.Add('@echo off')
+$batLines.Add('set ""PYTHONUNBUFFERED=1""')
+$batLines.Add('set ""PYTHONIOENCODING=utf-8""')
+if ($envBatB64) {{
+    $envBlock = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envBatB64))
+    foreach ($el in ($envBlock -split ""`r?`n"")) {{
+        if (-not [string]::IsNullOrWhiteSpace($el)) {{ $batLines.Add($el) }}
+    }}
+}}
+$batLines.Add(""cd /d `""$dir`"""")
+$batLines.Add($cmdLine)
+$batContent = $batLines -join ""`r`n""
 [System.IO.File]::WriteAllText($wrapCmd, $batContent + ""`r`n"", $utf8NoBom)
 
 $hasInteractive = $false
@@ -503,6 +580,7 @@ if ($dir.StartsWith('~/') -or $dir.StartsWith('~\')) {{ $dir = Join-Path $env:US
 if (Test-Path -LiteralPath $dir) {{ Set-Location -LiteralPath $dir }}
 & cmd.exe /d /c '{stopEsc}' 2>&1 | Out-Null
 $global:LASTEXITCODE = 0
+Remove-Item -LiteralPath (Join-Path (Join-Path $env:TEMP 'pccontrol-logs') '{safeId}.opts.json') -Force -ErrorAction SilentlyContinue
 Write-Output ""Stopped {labelEsc}.""
 ";
         }
@@ -527,6 +605,7 @@ $procs = @($allProcs | Where-Object {{
 }})
 
 if ($procs.Count -eq 0) {{
+    Remove-Item -LiteralPath (Join-Path (Join-Path $env:TEMP 'pccontrol-logs') '{safeId}.opts.json') -Force -ErrorAction SilentlyContinue
     Write-Output ""{labelEsc} is already stopped.""
 }} else {{
     $targetPids = @($procs | ForEach-Object {{ [int]$_.ProcessId }} | Sort-Object -Unique)
@@ -565,6 +644,7 @@ if ($procs.Count -eq 0) {{
     if ($survivors.Count -gt 0) {{
         throw ""Could not stop {labelEsc} (PID $($survivors -join ', ') did not exit within 8s).""
     }}
+    Remove-Item -LiteralPath (Join-Path (Join-Path $env:TEMP 'pccontrol-logs') '{safeId}.opts.json') -Force -ErrorAction SilentlyContinue
     Write-Output ""Stopped $($targetPids.Count) process(es) for {labelEsc}.""
 }}
 ";
@@ -1321,14 +1401,19 @@ switch ($ext) {{
     }}
 }}
 
-# Inspect script text (up to 16 KB) for launched process, command filter, port & LLM signals
+# Inspect script text (up to 16 KB) for launched process, command filter, port, @pccontrol options & LLM signals
 $detectedPort = 0
 $looksLikeLlm = $false
+$metaHeader = ''
 $ignoredExes = @('pwsh','powershell','cmd','conhost','where','taskkill','chcp','setx','git','pip','pip3','npm','npx','yarn','pnpm','winget','curl','wget','robocopy','xcopy','timeout','findstr','sc','net','netsh','reg','icacls','explorer','notepad','code','wt','start')
 
 if ($fileFull -and $ext -match '^\.(ps1|bat|cmd|py|js|mjs|sh)$') {{
     try {{
-        $rawLines = Get-Content -LiteralPath $fileFull -TotalCount 250 -ErrorAction SilentlyContinue
+        $rawLines = @(Get-Content -LiteralPath $fileFull -TotalCount 250 -ErrorAction SilentlyContinue)
+        $rawJoined = $rawLines -join ""`n""
+        if ($rawJoined.IndexOf('@pccontrol:', [StringComparison]::OrdinalIgnoreCase) -ge 0) {{
+            $metaHeader = if ($rawJoined.Length -gt 16384) {{ $rawJoined.Substring(0, 16384) }} else {{ $rawJoined }}
+        }}
         $activeLines = @($rawLines | Where-Object {{
             $t = $_.Trim()
             $t.Length -gt 0 -and -not $t.StartsWith('#') -and -not $t.StartsWith('::') -and -not ($t -match '^REM\b')
@@ -1465,10 +1550,11 @@ if ($scriptGlob) {{ $parts += ""$matchCount scripts ($scriptGlob)"" }}
     scriptGlob          = $scriptGlob
     selectedScript      = $selectedScript
     matchingScriptCount = $matchCount
-    localHealthUrl      = $healthUrl
-    localPropsUrl       = $propsUrl
-    detectedPort        = $finalPort
-    summary             = ($parts -join ' · ')
+    localHealthUrl       = $healthUrl
+    localPropsUrl        = $propsUrl
+    detectedPort         = $finalPort
+    summary              = ($parts -join ' · ')
+    scriptMetadataHeader = $metaHeader
 }} | ConvertTo-Json -Depth 3 -Compress
 ";
 
@@ -1646,9 +1732,37 @@ ConvertTo-Json -InputObject @($results | Sort-Object @{Expression={$_.port -eq 0
         return listing;
     }
 
+    private static void FinalizeParsedScriptStatuses(List<RemoteScriptServiceStatus> list)
+    {
+        foreach (var s in list)
+        {
+            s.AppliedOptionValues = s.AppliedOptionValues is not null
+                ? new Dictionary<string, string>(s.AppliedOptionValues, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            s.ParsedOptions = ScriptOptionParser.Parse(s.ScriptMetadataHeader);
+        }
+    }
+
     public static ScriptAutoDetectResult? ParseScriptAutoDetectJson(string rawStdOut)
-        => JsonSerializer.Deserialize<ScriptAutoDetectResult>(
+    {
+        var result = JsonSerializer.Deserialize<ScriptAutoDetectResult>(
             PowerController.ExtractJsonObject(rawStdOut), JsonOptions);
+        if (result is not null)
+        {
+            result.DetectedOptions = ScriptOptionParser.Parse(result.ScriptMetadataHeader);
+            if (result.DetectedOptions.Count > 0)
+            {
+                string names = string.Join(", ", result.DetectedOptions.Select(o => o.EffectiveLabel));
+                string tag = result.DetectedOptions.Count == 1
+                    ? $"1 option ({names})"
+                    : $"{result.DetectedOptions.Count} options ({names})";
+                result.Summary = string.IsNullOrWhiteSpace(result.Summary)
+                    ? tag
+                    : $"{result.Summary} · {tag}";
+            }
+        }
+        return result;
+    }
 
     public static List<DiscoveredRunningApp> ParseRunningAppsJson(string rawStdOut)
         => JsonSerializer.Deserialize<List<DiscoveredRunningApp>>(

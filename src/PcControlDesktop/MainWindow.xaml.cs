@@ -68,6 +68,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _powerActionCts;
     private Dictionary<string, RemoteServiceStatus> _winStatuses = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, RemoteScriptServiceStatus> _scriptStatuses = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, string>> _scriptSessionOptionBaselines = new(StringComparer.OrdinalIgnoreCase);
     private List<RemoteServiceStatus> _allRemoteServices = [];
     private List<DiscoveredRunningApp> _detectedRunningApps = [];
     private bool _isScanningRunningApps;
@@ -1647,7 +1648,30 @@ public partial class MainWindow : Window
                     ProcessName = "serverz",
                     LocalHealthUrl = "http://127.0.0.1:18080/health",
                     LocalPropsUrl = "http://127.0.0.1:18080/props",
-                    PinnedToHome = true
+                    PinnedToHome = true,
+                    OptionValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["CONTEXT_LEVEL"] = "64k"
+                    },
+                    DetectedOptions =
+                    [
+                        new ScriptOptionDefinition
+                        {
+                            Name = "CONTEXT_LEVEL",
+                            Label = "Context Size",
+                            Kind = ScriptOptionKind.Choice,
+                            DefaultValue = "32k",
+                            AllowCustom = true,
+                            Description = "Model context window (auto-detected from @pccontrol header)",
+                            Choices =
+                            [
+                                new ScriptOptionChoice { Value = "4k", Label = "4K", Description = "4,096 tokens · fastest, full VRAM residency" },
+                                new ScriptOptionChoice { Value = "32k", Label = "32K", Description = "32,768 tokens · balanced daily sweet spot" },
+                                new ScriptOptionChoice { Value = "64k", Label = "64K", Description = "65,536 tokens · extended sessions" },
+                                new ScriptOptionChoice { Value = "128k", Label = "128K", Description = "131,072 tokens · maximum context" }
+                            ]
+                        }
+                    ]
                 },
                 new ManagedScriptService
                 {
@@ -1752,7 +1776,11 @@ public partial class MainWindow : Window
                 LoadedModel = "Qwen4-35B-A3B-Q4_K_XL",
                 ContextLength = 65536,
                 Detail = "Health: ok",
-                DiscoveredScripts = ["start-qwen4-q4kxl.ps1", "start-deepseek-r1.ps1", "start-gemma3-27b.ps1"]
+                DiscoveredScripts = ["start-qwen4-q4kxl.ps1", "start-deepseek-r1.ps1", "start-gemma3-27b.ps1"],
+                AppliedOptionValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["CONTEXT_LEVEL"] = "64k"
+                }
             },
             ["sillytavern-demo"] = new RemoteScriptServiceStatus
             {

@@ -77,6 +77,7 @@
         <li><strong>Pinned Quick Glance on Home:</strong> Pin favorite Windows services (e.g. <strong>Sunshine</strong>) and background servers (e.g. <strong>InferZero LLM</strong>) directly to the Power tab for one-click Start/Stop toggles.</li>
         <li><strong>Services Browser (Windows &amp; systemd):</strong> One-click <strong>Enable &amp; Start</strong>, <strong>Stop &amp; Disable</strong>, and <strong>Restart</strong> across Windows Services and Linux <code>systemd</code> units (both system and <code>user:</code> scopes), plus a searchable full-list browser.</li>
         <li><strong>Remote File Explorer &amp; Smart Script Auto-Detect:</strong> Click <strong>Browse Script</strong> to navigate Windows drives or Linux folders over SSH and pick any <code>.ps1</code>, <code>.bat</code>, <code>.cmd</code>, <code>.sh</code>, <code>.py</code>, <code>.js</code>, <code>.exe</code>, or <code>.lnk</code> file — auto-detects <code>.venv</code>/<code>pwsh</code>, sibling globs (<code>start-*.ps1</code>/<code>start-*.sh</code>), child process &amp; port (including <code>${VAR:-PORT}</code> defaults), and <code>/health</code>/<code>/props</code> URLs (including XeDeek).</li>
+        <li><strong>Auto-Detected Script Options (<code>@pccontrol</code>):</strong> Any script (<code>.sh</code>, <code>.ps1</code>, <code>.bat</code>, <code>.py</code>, <code>.js</code>) declaring <code>@pccontrol:option</code> header comments automatically surfaces a sleek Fluent options button on both the Services card and pinned Home row — pick choices, toggles, or custom values, then stop/restart manually or click <strong>Restart to Apply</strong> right inside the menu.</li>
         <li><strong>Detect Running Apps, Live Popup Terminal &amp; Graceful Stop:</strong> Click <strong>Detect Running</strong> to capture live servers, click <strong><code>&gt;_</code></strong> on any App or Service to open a non-modal <strong>Live Popup Console</strong> (streams unbuffered logs, redirected handles, live Windows consoles, or Linux <code>journalctl</code>), and stop Linux launchers gracefully with <code>SIGTERM</code>-first so model unloads finish cleanly.</li>
       </ul>
     </td>
@@ -163,6 +164,45 @@ dotnet test -c Release
 
 ---
 
+## 🧩 Auto-Detected Script Options Spec (`@pccontrol`)
+
+Any script added under **Services → Apps & Scripts** can declare interactive launch options in its top header comments (`#`, `::`, `REM`, or `//`). **PC Control Desktop** automatically discovers them during **Auto-Detect** and **Refresh**, renders a Fluent options picker button (on both the script card and pinned Home row), tracks whether a running script has pending changes, and injects the selected values safely as environment variables (plus optional CLI flags via `arg="..."`) when starting or restarting.
+
+```bash
+#!/usr/bin/env bash
+# @pccontrol:option name=CONTEXT_LEVEL label="Context Size" default="32k" custom="true" desc="Model context window (tokens)"
+# @pccontrol:choice for=CONTEXT_LEVEL value="4k"   label="4K"   desc="4,096 tokens · fastest, full VRAM residency"
+# @pccontrol:choice for=CONTEXT_LEVEL value="32k"  label="32K"  desc="32,768 tokens · balanced sweet spot"
+# @pccontrol:choice for=CONTEXT_LEVEL value="64k"  label="64K"  desc="65,536 tokens · long sessions"
+# @pccontrol:choice for=CONTEXT_LEVEL value="128k" label="128K" desc="131,072 tokens · extended context"
+
+CONTEXT_LEVEL="${CONTEXT_LEVEL:-32k}"
+```
+
+<details>
+<summary><strong>📖 Full Directive Reference (Choice, Bool, Text, Inline &amp; JSON)</strong></summary>
+
+- **Compact one-line choices:**
+  ```powershell
+  # @pccontrol:option name=CONTEXT_LEVEL label="Context Size" choices="4k:4K,32k:32K,64k:64K,128k:128K" default="32k" custom="true"
+  $ctx = if ($env:CONTEXT_LEVEL) { $env:CONTEXT_LEVEL } else { "32k" }
+  ```
+- **Boolean toggle (`type="bool"`) &amp; freeform text (`type="text"`):**
+  ```bat
+  :: @pccontrol:option name=FLASH_ATTN label="Flash Attention" type="bool" default="true"
+  :: @pccontrol:option name=SERVER_PORT label="Port" type="text" default="8080"
+  if "%SERVER_PORT%"=="" set "SERVER_PORT=8080"
+  ```
+- **JSON alternative (`@pccontrol:option-json` / `@pccontrol:options-json`):**
+  ```bash
+  # @pccontrol:option-json {"name":"MODE","label":"Mode","default":"balanced","choices":[{"value":"fast","label":"Fast"},{"value":"balanced","label":"Balanced"}]}
+  ```
+- **Optional CLI flag forwarding:** add `arg="--ctx-size {value}"` to any option to also append the safely quoted argument to the start command.
+
+</details>
+
+---
+
 ## 🤖 Local LLMs (OpenCode) & 📱 Android Companion Sync
 
 - **OpenCode & AI Clients:** Start your remote LLM server (e.g., **InferZero** on `127.0.0.1:18080`) from the **Services → Apps & Scripts** tab, toggle the **Bridge** on, and click **Copy OpenCode Config** (or copy `http://127.0.0.1:18080/v1`). Point OpenCode, Cursor, Continue, Cline, or any OpenAI/Anthropic/Ollama client strictly at `127.0.0.1`.
@@ -220,7 +260,7 @@ pc-control-desktop/
 ├── Build.ps1                              # Local Release & Standalone publisher
 ├── Manage-Shortcuts.ps1 / .bat            # Interactive Start Menu & Desktop shortcut manager
 ├── tools/IconGen/                         # Vector app icon, tray sheet & hero banner generator
-├── tests/PcControlDesktop.Tests/          # xUnit test suite (33 tests)
+├── tests/PcControlDesktop.Tests/          # xUnit test suite (37 tests)
 └── src/PcControlDesktop/
     ├── Assets/Icons/                      # Multi-resolution app.ico & app_256.png
     ├── Dialogs/                           # ScriptConsoleWindow, RemoteFileBrowserDialog, ScriptEditorDialog, PortForwardDialog & JsonImportDialog
