@@ -1399,6 +1399,7 @@ public partial class MainWindow
         SetRdpArgsBox.Text = p.RemoteDesktopArgs;
         AutoKeepAwakeOnWakeCheck.IsChecked = _config.KeepAwake.AutoKeepAwakeOnWake;
         AutoKeepAwakeWithBridgeCheck.IsChecked = _config.KeepAwake.AutoKeepAwakeWithBridge;
+        UnloadVramBeforeLinuxSleepCheck.IsChecked = _config.KeepAwake.UnloadVramBeforeLinuxSleep;
         ConfirmShutdownCheck.IsChecked = p.ConfirmShutdown;
         StartWithWindowsCheck.IsChecked = _config.StartWithWindows;
     }
@@ -1408,6 +1409,7 @@ public partial class MainWindow
         if (_suppressInputEvents || _demoMode) return;
         _config.KeepAwake.AutoKeepAwakeOnWake = AutoKeepAwakeOnWakeCheck.IsChecked == true;
         _config.KeepAwake.AutoKeepAwakeWithBridge = AutoKeepAwakeWithBridgeCheck.IsChecked == true;
+        _config.KeepAwake.UnloadVramBeforeLinuxSleep = UnloadVramBeforeLinuxSleepCheck.IsChecked == true;
         SaveConfigSafe();
         _ = SyncKeepAwakeAsync();
     }

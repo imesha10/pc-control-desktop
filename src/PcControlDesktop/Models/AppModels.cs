@@ -227,6 +227,7 @@ public sealed class KeepAwakeSettings
 {
     public bool AutoKeepAwakeOnWake { get; set; } = true;
     public bool AutoKeepAwakeWithBridge { get; set; } = true;
+    public bool UnloadVramBeforeLinuxSleep { get; set; } = true;
 }
 
 public enum KeepAwakeState

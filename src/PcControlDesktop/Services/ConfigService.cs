@@ -138,7 +138,8 @@ public static class ConfigImportExport
             keepAwake = new
             {
                 autoKeepAwakeOnWake = config.KeepAwake.AutoKeepAwakeOnWake,
-                autoKeepAwakeWithBridge = config.KeepAwake.AutoKeepAwakeWithBridge
+                autoKeepAwakeWithBridge = config.KeepAwake.AutoKeepAwakeWithBridge,
+                unloadVramBeforeLinuxSleep = config.KeepAwake.UnloadVramBeforeLinuxSleep
             },
             themeMode = androidTheme
         };

@@ -487,9 +487,11 @@ public partial class MainWindow
 
         await RunBusyPowerActionAsync("Rebooting to Win…", showBootTracker: false, async ct =>
         {
-            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before dual-boot reboot.");
-            if (_tunnel.AnyRunningOrBusy)
-                await _tunnel.DisconnectAllAsync("Closed SSH tunnels before dual-boot reboot.");
+            Task keepAwakeTask = ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before dual-boot reboot.", releaseRemote: false);
+            Task tunnelTask = _tunnel.AnyRunningOrBusy
+                ? _tunnel.DisconnectAllAsync("Closed SSH tunnels before dual-boot reboot.")
+                : Task.CompletedTask;
+            await Task.WhenAll(keepAwakeTask, tunnelTask);
 
             PowerBusyText.Text = $"Setting GRUB next boot to '{targetEntry}'…";
             var res = await _powerController.RebootToBootEntryAsync(_config.Profile, targetEntry, ct);

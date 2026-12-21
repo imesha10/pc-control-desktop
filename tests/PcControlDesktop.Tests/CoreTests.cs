@@ -800,4 +800,68 @@ public sealed class CoreTests
         Assert.Contains("sudo -n /usr/bin/systemctl --version", poweroffCheck);
         Assert.Contains("poweroff", poweroffCheck);
     }
+
+    [Fact]
+    public void PowerController_LinuxSleepScript_UsesImmediateIgnoreInhibitorsAndOptionalVramUnload()
+    {
+        string sleepWithUnload = PowerController.BuildLinuxSleepScript(unloadGpuVram: true);
+        Assert.Contains("keepawake.pid", sleepWithUnload);
+        Assert.Contains("suspend.target", sleepWithUnload);
+        Assert.Contains("sleep.target", sleepWithUnload);
+        Assert.Contains("/sys/power/state", sleepWithUnload);
+        Assert.Contains("if [ \"1\" = \"1\" ]; then", sleepWithUnload);
+        Assert.Contains("unload", sleepWithUnload);
+        Assert.Contains("sudo -n /usr/bin/systemctl suspend -i --no-block", sleepWithUnload);
+        Assert.DoesNotContain("sleep 2", sleepWithUnload);
+
+        string sleepNoUnload = PowerController.BuildLinuxSleepScript(unloadGpuVram: false);
+        Assert.Contains("if [ \"0\" = \"1\" ]; then", sleepNoUnload);
+    }
+
+    [Fact]
+    public void PowerController_ParsesLinuxSuspendFailureDiagnosticsCleanly()
+    {
+        string oomSample = """
+===MEM_SLEEP===
+s2idle [deep]
+===INHIBIT===
+===SUSPEND_UNIT===
+systemd-suspend.service: Main process exited, code=exited, status=1/FAILURE
+===KERNEL_PM===
+xe 0000:28:00.0: [drm] *ERROR* Evicting VRAM failed: -12
+PM: dpm_run_callback(): pci_pm_suspend returns -12
+===GPU_STAT===
+{"gpuPowerState":"D0","usedDedicatedVramMb":15612.6}
+""";
+        string oomDiag = PowerController.ParseLinuxSleepDiagnostic(oomSample);
+        Assert.Contains("-ENOMEM", oomDiag);
+        Assert.Contains("15.2 GiB", oomDiag);
+
+        string wakeSample = """
+===MEM_SLEEP===
+s2idle [deep]
+===INHIBIT===
+===SUSPEND_UNIT===
+===KERNEL_PM===
+PM: suspend entry (deep)
+PM: suspend exit
+===GPU_STAT===
+""";
+        string wakeDiag = PowerController.ParseLinuxSleepDiagnostic(wakeSample);
+        Assert.Contains("immediately woke back up", wakeDiag);
+        Assert.Contains("/proc/acpi/wakeup", wakeDiag);
+
+        string inhibitSample = """
+===MEM_SLEEP===
+s2idle [deep]
+===INHIBIT===
+===SUSPEND_UNIT===
+Operation inhibited by "unattended-upgrades" (PID 1234, user root)
+===KERNEL_PM===
+===GPU_STAT===
+""";
+        string inhibitDiag = PowerController.ParseLinuxSleepDiagnostic(inhibitSample);
+        Assert.Contains("inhibitor", inhibitDiag, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("unattended-upgrades", inhibitDiag);
+    }
 }

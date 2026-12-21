@@ -274,12 +274,12 @@ if [ -f "$pidFile" ]; then
 fi
 rm -f "$leaseFile"
 if [ -n "$holderPid" ] && kill -0 "$holderPid" 2>/dev/null; then
-  kill -TERM "$holderPid" 2>/dev/null || true
+  kill -TERM -- -"$holderPid" 2>/dev/null || kill -TERM "$holderPid" 2>/dev/null || true
   for _ in 1 2 3 4 5 6; do
     kill -0 "$holderPid" 2>/dev/null || break
-    sleep 0.2
+    sleep 0.15
   done
-  kill -KILL "$holderPid" 2>/dev/null || true
+  kill -KILL -- -"$holderPid" 2>/dev/null || kill -KILL "$holderPid" 2>/dev/null || true
 fi
 rm -f "$pidFile"
 echo 'RELEASED'

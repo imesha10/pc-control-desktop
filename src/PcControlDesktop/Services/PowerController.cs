@@ -183,13 +183,36 @@ public sealed class PowerController
         return RemoteOsKind.Windows;
     }
 
-    public async Task<ProbeResult> CheckStatusAsync(PcProfile profile, CancellationToken ct)
+    public async Task<ProbeResult> CheckStatusAsync(PcProfile profile, CancellationToken ct, bool fastOfflineProbe = false)
     {
         if (!profile.IsNetworkConfigured)
             return new ProbeResult(PcState.NotConfigured);
 
+        string host = profile.HostIp.Trim();
+
+        if (fastOfflineProbe)
+        {
+            // During Sleep/Shutdown/Restart transitions, probe TCP and ICMP in parallel with tight timeouts
+            // so going offline is confirmed in ~550ms instead of serial 1200ms + 800ms = 2000ms.
+            Task<(bool Ok, long? LatencyMs, string Banner)> tcpTask = ProbeSshPortAsync(host, profile.SshPort, 550, ct);
+            Task<(bool Ok, long LatencyMs)> pingTask = SendFastPingAsync(host, 450, ct);
+            await Task.WhenAll(tcpTask, pingTask);
+
+            var (fastTcpOk, fastLatency, fastBanner) = await tcpTask;
+            if (fastTcpOk)
+            {
+                RemoteOsKind bannerOs = DetectOsFromSshBanner(fastBanner);
+                if (bannerOs != RemoteOsKind.Auto && !string.IsNullOrWhiteSpace(profile.EffectiveSshTarget))
+                    OsCache[profile.EffectiveSshTarget] = bannerOs;
+                return new ProbeResult(PcState.Online, fastLatency, bannerOs, fastBanner);
+            }
+
+            var (fastPingOk, pingMs) = await pingTask;
+            return fastPingOk ? new ProbeResult(PcState.Booting, pingMs) : new ProbeResult(PcState.Offline);
+        }
+
         // 1. Check SSH TCP port first — proves OS & sshd are ready, records latency, and sniffs OS banner
-        var (tcpOk, latencyMs, banner) = await ProbeSshPortAsync(profile.HostIp.Trim(), profile.SshPort, 1200, ct);
+        var (tcpOk, latencyMs, banner) = await ProbeSshPortAsync(host, profile.SshPort, 1200, ct);
         if (tcpOk)
         {
             RemoteOsKind bannerOs = DetectOsFromSshBanner(banner);
@@ -199,23 +222,32 @@ public sealed class PowerController
         }
 
         // 2. Fallback ICMP ping — detects PC booting before sshd comes online
+        var (pingOk, rttMs) = await SendFastPingAsync(host, 800, ct);
+        if (pingOk)
+            return new ProbeResult(PcState.Booting, rttMs);
+
+        return new ProbeResult(PcState.Offline);
+    }
+
+    private static async Task<(bool Ok, long LatencyMs)> SendFastPingAsync(string host, int timeoutMs, CancellationToken ct)
+    {
         try
         {
             using var ping = new Ping();
-            PingReply reply = await ping.SendPingAsync(profile.HostIp.Trim(), 800).WaitAsync(ct);
+            PingReply reply = await ping.SendPingAsync(host, timeoutMs).WaitAsync(ct);
             if (reply.Status == IPStatus.Success)
-                return new ProbeResult(PcState.Booting, reply.RoundtripTime);
+                return (true, reply.RoundtripTime);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
         catch
         {
-            // Report Offline below
+            // Report Offline
         }
 
-        return new ProbeResult(PcState.Offline);
+        return (false, 0);
     }
 
     public async Task<CommandResult> SendWakeOnLanAsync(PcProfile profile, CancellationToken ct)
@@ -292,32 +324,110 @@ public sealed class PowerController
     internal static string BuildLinuxSudoSystemctlPreflight(string action) =>
         $"sudo -n /usr/bin/systemctl --version >/dev/null 2>&1 || sudo -n true >/dev/null 2>&1 || sudo -n -l 2>/dev/null | grep -Eq 'NOPASSWD:.*(ALL|/systemctl([[:space:]]+{action}|[[:space:]]*,|[[:space:]]*$))'";
 
-    public async Task<CommandResult> SleepAsync(PcProfile profile, CancellationToken ct)
+    private const string LinuxInBandKeepAwakeCleanup = """
+dir="/tmp/pccontrol-logs-${USER:-$(id -un)}"
+if [ -f "$dir/keepawake.pid" ]; then
+  holderPid="$(tr -dc '0-9' < "$dir/keepawake.pid" || true)"
+  if [ -n "$holderPid" ] && kill -0 "$holderPid" 2>/dev/null; then
+    kill -KILL -- -"$holderPid" 2>/dev/null || kill -KILL "$holderPid" 2>/dev/null || true
+  fi
+fi
+rm -f "$dir/keepawake.lease" "$dir/keepawake.pid"
+""";
+
+    internal static string BuildLinuxSleepScript(bool unloadGpuVram = true)
+    {
+        string unloadFlag = unloadGpuVram ? "1" : "0";
+        return $$"""
+set -euo pipefail
+{{LinuxInBandKeepAwakeCleanup}}
+
+state_suspend="$(systemctl is-enabled suspend.target 2>/dev/null || true)"
+state_sleep="$(systemctl is-enabled sleep.target 2>/dev/null || true)"
+if [ "$state_suspend" = "masked" ] || [ "$state_sleep" = "masked" ]; then
+  echo "ERR:Suspend is masked on this Linux host (suspend.target=$state_suspend, sleep.target=$state_sleep). Unmask it or use Shut Down / Restart." >&2
+  exit 1
+fi
+if [ -r /sys/power/state ] && ! grep -qwE 'mem|freeze' /sys/power/state; then
+  echo "ERR:Kernel /sys/power/state does not advertise suspend support ($(cat /sys/power/state 2>/dev/null || true))." >&2
+  exit 1
+fi
+
+unloaded_vram=0
+if [ "{{unloadFlag}}" = "1" ]; then
+  gpu_active=0
+  for st in /sys/class/drm/card[0-9]*/device/power/runtime_status; do
+    if [ -r "$st" ] && [ "$(cat "$st" 2>/dev/null || true)" = "active" ]; then
+      gpu_active=1
+      break
+    fi
+  done
+  if [ "$gpu_active" = "1" ]; then
+    xedeek_bin="$(command -v xedeek 2>/dev/null || true)"
+    if [ -z "$xedeek_bin" ] && [ -x "$HOME/.local/bin/xedeek" ]; then
+      xedeek_bin="$HOME/.local/bin/xedeek"
+    elif [ -z "$xedeek_bin" ] && [ -x "$HOME/.cargo/bin/xedeek" ]; then
+      xedeek_bin="$HOME/.cargo/bin/xedeek"
+    fi
+    if [ -n "$xedeek_bin" ] && pgrep -x xedeek >/dev/null 2>&1; then
+      status_json="$(timeout 3 "$xedeek_bin" --json status 2>/dev/null || true)"
+      runner_pid="$({ printf '%s\n' "$status_json" | awk -F: '/"runner_pid"/ { gsub(/[^0-9]/, "", $2); if ($2 != "") { print $2; exit } }'; } || true)"
+      if [ -n "$runner_pid" ] || { printf '%s\n' "$status_json" | grep -qE '"state"[[:space:]]*:[[:space:]]*"(ready|loading|busy)"'; }; then
+        if timeout 6 "$xedeek_bin" unload >/dev/null 2>&1; then
+          unloaded_vram=1
+          if [ -n "$runner_pid" ]; then
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+              kill -0 "$runner_pid" 2>/dev/null || break
+              sleep 0.1
+            done
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+vram_note=""
+if [ "$unloaded_vram" = "1" ]; then
+  vram_note=" · VRAM unloaded"
+fi
+
+if sudo -n /usr/bin/systemctl --version >/dev/null 2>&1 || sudo -n true >/dev/null 2>&1; then
+  sudo -n /usr/bin/systemctl suspend -i --no-block
+  echo "Sleep command sent (Linux suspend${vram_note} — WoL stays armed)."
+elif sudo -n -l 2>/dev/null | grep -Eq 'NOPASSWD:.*(ALL|/systemctl([[:space:]]+suspend|[[:space:]]*,|[[:space:]]*$))'; then
+  setsid sh -c 'sleep 0.3; sudo -n /usr/bin/systemctl suspend' >/dev/null 2>&1 </dev/null &
+  echo "Sleep command sent (Linux suspend${vram_note} — WoL stays armed)."
+else
+  systemctl suspend -i --no-block
+  echo "Sleep command sent via polkit (Linux suspend${vram_note})."
+fi
+""";
+    }
+
+    public Task<CommandResult> SleepAsync(PcProfile profile, CancellationToken ct)
+        => SleepAsync(profile, unloadGpuVramOnLinux: true, ct);
+
+    public async Task<CommandResult> SleepAsync(PcProfile profile, bool unloadGpuVramOnLinux, CancellationToken ct)
     {
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
-            string preflight = BuildLinuxSudoSystemctlPreflight("suspend");
-            string script = $"""
-set -euo pipefail
-state="$(systemctl is-enabled suspend.target 2>/dev/null || true)"
-if [ "$state" = "masked" ]; then
-  echo "ERR:suspend.target is masked on this Linux host. Unmask it or use Shut Down / Restart." >&2
-  exit 1
-fi
-if ({preflight}); then
-  nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl suspend' >/dev/null 2>&1 </dev/null &
-  echo "Sleep command sent (Linux suspend — WoL stays armed)."
-else
-  nohup sh -c 'sleep 2; systemctl suspend' >/dev/null 2>&1 </dev/null &
-  echo "Sleep command sent via polkit (Linux suspend)."
-fi
-""";
-            return await RunRemoteBashOutcomeAsync(profile, script, 12, "Sleep command sent (Linux suspend).", ct);
+            string script = BuildLinuxSleepScript(unloadGpuVramOnLinux);
+            var (ok, stdOut, err) = await RunRemoteBashAsync(profile, script, 16, ct);
+            if (ok)
+                return new CommandResult(true, string.IsNullOrWhiteSpace(stdOut) ? "Sleep command sent (Linux suspend)." : stdOut);
+
+            // If the host entered suspend so quickly that SSH dropped after printing confirmation, treat as success
+            if (stdOut.Contains("Sleep command sent", StringComparison.OrdinalIgnoreCase))
+                return new CommandResult(true, stdOut);
+
+            return new CommandResult(false, err);
         }
 
-        // Detached WMI process survives SSH disconnect, waits 2s, then triggers true S3 Standby (keeps WoL armed)
+        // Detached WMI process survives SSH disconnect, gives SSH ~1s to exit cleanly (0.5s + Add-Type compile),
+        // then triggers true S3 Standby (keeps WoL armed)
         const string innerScript =
-            "Start-Sleep -Seconds 2; " +
+            "Start-Sleep -Milliseconds 500; " +
             "Add-Type -Namespace Win32 -Name Power -MemberDefinition '[DllImport(\"powrprof.dll\", SetLastError=true)] public static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);'; " +
             "[Win32.Power]::SetSuspendState($false, $false, $false) | Out-Null";
 
@@ -328,18 +438,112 @@ fi
         return await RunRemotePowerShellOutcomeAsync(profile, launcher, 12, "Sleep command sent (true S3 standby — WoL stays armed).", ct);
     }
 
+    public async Task<string> DiagnoseLinuxSleepFailureAsync(PcProfile profile, CancellationToken ct)
+    {
+        const string diagScript = """
+echo "===MEM_SLEEP==="
+cat /sys/power/mem_sleep 2>/dev/null || true
+echo "===INHIBIT==="
+systemd-inhibit --list --no-legend 2>/dev/null || true
+echo "===SUSPEND_UNIT==="
+journalctl -u systemd-suspend.service --since "-90s" --no-pager -n 12 2>/dev/null || systemctl status systemd-suspend.service --no-pager -n 8 2>/dev/null || true
+echo "===KERNEL_PM==="
+{ journalctl -k --since "-90s" --no-pager 2>/dev/null | grep -iE 'PM: suspend|failed to suspend|Evicting VRAM|ENOMEM|error -12|dpm_run_callback|early wake|wakeup|abort|inhibit' | tail -n 15; } || true
+echo "===GPU_STAT==="
+if [ -x /usr/local/bin/pccontrol-gpu-stat ]; then
+  sudo -n /usr/local/bin/pccontrol-gpu-stat 2>/dev/null || true
+fi
+""";
+        var (ok, stdOut, err) = await RunRemoteBashAsync(profile, diagScript, 8, ct);
+        if (!ok || string.IsNullOrWhiteSpace(stdOut))
+            return string.IsNullOrWhiteSpace(err)
+                ? "Host stayed online after suspend request. Run 'journalctl -b -u systemd-suspend.service' on the Linux host to inspect."
+                : $"Host stayed online after suspend request ({err}).";
+
+        return ParseLinuxSleepDiagnostic(stdOut);
+    }
+
+    internal static string ParseLinuxSleepDiagnostic(string rawOutput)
+    {
+        if (string.IsNullOrWhiteSpace(rawOutput))
+            return "Host stayed online after suspend request. Check 'journalctl -b -u systemd-suspend.service' on the Linux host.";
+
+        string Section(string name)
+        {
+            string marker = $"==={name}===";
+            int idx = rawOutput.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0) return string.Empty;
+            int start = idx + marker.Length;
+            int next = rawOutput.IndexOf("\n===", start, StringComparison.Ordinal);
+            return (next >= 0 ? rawOutput[start..next] : rawOutput[start..]).Trim();
+        }
+
+        string memSleep = Section("MEM_SLEEP");
+        string suspendUnit = Section("SUSPEND_UNIT");
+        string kernelPm = Section("KERNEL_PM");
+        string gpuStat = Section("GPU_STAT");
+
+        string vramNote = string.Empty;
+        if (gpuStat.Contains("usedDedicatedVramMb", StringComparison.OrdinalIgnoreCase))
+        {
+            Match m = Regex.Match(gpuStat, @"""usedDedicatedVramMb""\s*:\s*([0-9]+(?:\.[0-9]+)?)");
+            if (m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture, out double mb) && mb >= 128)
+                vramNote = $" ({mb / 1024.0:F1} GiB GPU VRAM still allocated)";
+        }
+
+        string combined = $"{suspendUnit}\n{kernelPm}";
+
+        if (combined.Contains("Evicting VRAM failed", StringComparison.OrdinalIgnoreCase) ||
+            (combined.Contains("xe", StringComparison.OrdinalIgnoreCase) &&
+             (combined.Contains("-12", StringComparison.Ordinal) || combined.Contains("ENOMEM", StringComparison.OrdinalIgnoreCase))))
+        {
+            return $"Kernel aborted sleep: GPU VRAM eviction ran out of RAM/swap (-ENOMEM){vramNote}. Unload or close heavy GPU apps before sleeping.";
+        }
+
+        if (combined.Contains("Operation inhibited", StringComparison.OrdinalIgnoreCase))
+        {
+            string line = combined.Split('\n').FirstOrDefault(l => l.Contains("inhibit", StringComparison.OrdinalIgnoreCase))?.Trim() ?? "active inhibitor lock";
+            return $"Sleep blocked by systemd inhibitor: {line}";
+        }
+
+        Match failLine = Regex.Match(kernelPm, @"^.*(failed to suspend|dpm_run_callback.*returns -\d+).*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        if (failLine.Success)
+            return $"Kernel aborted sleep: {failLine.Value.Trim()}{vramNote}";
+
+        bool sawEntry = kernelPm.Contains("PM: suspend entry", StringComparison.OrdinalIgnoreCase);
+        bool sawExit = kernelPm.Contains("PM: suspend exit", StringComparison.OrdinalIgnoreCase);
+        if (sawEntry && sawExit)
+            return "Host entered sleep and immediately woke back up (an ACPI/PCIe/USB device in /proc/acpi/wakeup likely triggered instant wake).";
+
+        string unitErr = suspendUnit.Split('\n')
+            .Select(l => l.Trim())
+            .LastOrDefault(l => l.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
+                               l.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                               l.Contains("denied", StringComparison.OrdinalIgnoreCase)) ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(unitErr))
+            return $"Linux suspend failed: {unitErr}{vramNote}";
+
+        string modeNote = string.IsNullOrWhiteSpace(memSleep) ? string.Empty : $" · mem_sleep={memSleep}";
+        return $"Host remained online after suspend request{vramNote}{modeNote}. Check 'journalctl -b -u systemd-suspend.service' on the Linux host.";
+    }
+
     public async Task<CommandResult> ShutdownAsync(PcProfile profile, CancellationToken ct)
     {
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string preflight = BuildLinuxSudoSystemctlPreflight("poweroff");
-            string script = $"""
+            string script = $$"""
 set -euo pipefail
-if ! ({preflight}); then
+{{LinuxInBandKeepAwakeCleanup}}
+if ! ({{preflight}}); then
   echo "Passwordless sudo is not configured for systemctl poweroff on this Linux host." >&2
   exit 1
 fi
-nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl poweroff' >/dev/null 2>&1 </dev/null &
+if sudo -n /usr/bin/systemctl --version >/dev/null 2>&1 || sudo -n true >/dev/null 2>&1; then
+  setsid sh -c 'sleep 0.4; sudo -n /usr/bin/systemctl poweroff -i' >/dev/null 2>&1 </dev/null &
+else
+  setsid sh -c 'sleep 0.4; sudo -n /usr/bin/systemctl poweroff' >/dev/null 2>&1 </dev/null &
+fi
 echo "Full poweroff command sent (Linux)."
 """;
             return await RunRemoteBashOutcomeAsync(profile, script, 12, "Full poweroff command sent (Linux).", ct);
@@ -353,13 +557,18 @@ echo "Full poweroff command sent (Linux)."
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string preflight = BuildLinuxSudoSystemctlPreflight("reboot");
-            string script = $"""
+            string script = $$"""
 set -euo pipefail
-if ! ({preflight}); then
+{{LinuxInBandKeepAwakeCleanup}}
+if ! ({{preflight}}); then
   echo "Passwordless sudo is not configured for systemctl reboot on this Linux host." >&2
   exit 1
 fi
-nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl reboot' >/dev/null 2>&1 </dev/null &
+if sudo -n /usr/bin/systemctl --version >/dev/null 2>&1 || sudo -n true >/dev/null 2>&1; then
+  setsid sh -c 'sleep 0.4; sudo -n /usr/bin/systemctl reboot -i' >/dev/null 2>&1 </dev/null &
+else
+  setsid sh -c 'sleep 0.4; sudo -n /usr/bin/systemctl reboot' >/dev/null 2>&1 </dev/null &
+fi
 echo "Clean restart command sent (Linux)."
 """;
             return await RunRemoteBashOutcomeAsync(profile, script, 12, "Clean restart command sent (Linux).", ct);
@@ -377,8 +586,9 @@ echo "Clean restart command sent (Linux)."
         string esc = EscapeBashSingleQuoted(cleaned);
         string script = $@"
 set -euo pipefail
+{LinuxInBandKeepAwakeCleanup}
 sudo -n /usr/sbin/grub-reboot '{esc}'
-nohup sh -c 'sleep 2; sudo -n /usr/bin/systemctl reboot' >/dev/null 2>&1 </dev/null &
+setsid sh -c 'sleep 0.4; sudo -n /usr/bin/systemctl reboot -i' >/dev/null 2>&1 </dev/null &
 echo 'Rebooting into {esc}...'
 ";
         return await RunRemoteBashOutcomeAsync(profile, script, 14, $"Rebooting into '{cleaned}'…", ct);

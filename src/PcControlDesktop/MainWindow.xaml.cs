@@ -643,13 +643,27 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Sleeping…", showBootTracker: false, async ct =>
         {
-            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before remote Sleep.");
+            bool isLinux = _config.Profile.EffectiveOsKind == RemoteOsKind.Linux;
 
-            if (_tunnel.AnyRunningOrBusy)
-                await _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Sleep.");
+            // On Linux, SleepAsync releases any remote systemd-inhibit keep-awake lock in-band
+            // inside the same SSH command (saving an entire SSH round-trip). Run local tunnel
+            // teardown in parallel with stopping the Keep-Awake loop for both Linux and Windows.
+            Task keepAwakeTask = ReleaseKeepAwakeForPowerTransitionAsync(
+                "Released Keep-Awake before remote Sleep.",
+                releaseRemote: !isLinux);
+            Task tunnelTask = _tunnel.AnyRunningOrBusy
+                ? _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Sleep.")
+                : Task.CompletedTask;
+            await Task.WhenAll(keepAwakeTask, tunnelTask);
 
-            PowerBusyText.Text = $"Sending true S3 Sleep command over SSH ({_config.Profile.EffectiveSshTarget})…";
-            CommandResult res = await _powerController.SleepAsync(_config.Profile, ct);
+            PowerBusyText.Text = isLinux && _config.KeepAwake.UnloadVramBeforeLinuxSleep
+                ? $"Freeing GPU VRAM & sending Linux suspend over SSH ({_config.Profile.EffectiveSshTarget})…"
+                : $"Sending true S3 Sleep command over SSH ({_config.Profile.EffectiveSshTarget})…";
+
+            CommandResult res = await _powerController.SleepAsync(
+                _config.Profile,
+                _config.KeepAwake.UnloadVramBeforeLinuxSleep,
+                ct);
             if (!res.Success)
             {
                 ShowBanner(BannerKind.Error, "Sleep failed", res.Message);
@@ -666,6 +680,13 @@ public partial class MainWindow : Window
                 _lastLatencyMs = null;
                 ApplyPowerStateVisuals();
                 ShowBanner(BannerKind.Success, $"{_config.Profile.DisplayName} is now asleep", "S3 standby active — Wake-on-LAN remains armed.");
+            }
+            else if (isLinux || _config.Profile.EffectiveOsKind == RemoteOsKind.Linux)
+            {
+                PowerBusyText.Text = "Host still online — inspecting Linux suspend logs…";
+                string diag = await _powerController.DiagnoseLinuxSleepFailureAsync(_config.Profile, ct);
+                AppendLog(new LogEntry(DateTime.Now, LogLevel.Error, "Power", $"Sleep did not complete: {diag}"));
+                ShowBanner(BannerKind.Error, "Linux host did not sleep", diag);
             }
             else
             {
@@ -696,10 +717,14 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Shutting down…", showBootTracker: false, async ct =>
         {
-            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before remote Shut Down.");
-
-            if (_tunnel.AnyRunningOrBusy)
-                await _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Shut Down.");
+            bool isLinux = _config.Profile.EffectiveOsKind == RemoteOsKind.Linux;
+            Task keepAwakeTask = ReleaseKeepAwakeForPowerTransitionAsync(
+                "Released Keep-Awake before remote Shut Down.",
+                releaseRemote: !isLinux);
+            Task tunnelTask = _tunnel.AnyRunningOrBusy
+                ? _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Shut Down.")
+                : Task.CompletedTask;
+            await Task.WhenAll(keepAwakeTask, tunnelTask);
 
             PowerBusyText.Text = $"Sending full S5 shutdown over SSH ({_config.Profile.EffectiveSshTarget})…";
             CommandResult res = await _powerController.ShutdownAsync(_config.Profile, ct);
@@ -749,7 +774,10 @@ public partial class MainWindow : Window
 
         await RunBusyPowerActionAsync("Restarting…", showBootTracker: false, async ct =>
         {
-            await ReleaseKeepAwakeForPowerTransitionAsync("Released Keep-Awake before remote Restart.");
+            bool isLinux = _config.Profile.EffectiveOsKind == RemoteOsKind.Linux;
+            await ReleaseKeepAwakeForPowerTransitionAsync(
+                "Released Keep-Awake before remote Restart.",
+                releaseRemote: !isLinux);
 
             PowerBusyText.Text = $"Sending clean reboot over SSH ({_config.Profile.EffectiveSshTarget})…";
             CommandResult res = await _powerController.RestartAsync(_config.Profile, ct);
@@ -795,12 +823,12 @@ public partial class MainWindow : Window
     // Sleep Guard: Live Remote Keep-Awake & Unattended WoL Sleep Timer
     // -------------------------------------------------------------------------
 
-    private async Task ReleaseKeepAwakeForPowerTransitionAsync(string reason)
+    private async Task ReleaseKeepAwakeForPowerTransitionAsync(string reason, bool releaseRemote = true)
     {
         _manualKeepAwake = false;
         _wakeKeepAwake = false;
         _bridgeKeepAwakeMuted = false;
-        await _keepAwake.StopAsync(reason);
+        await _keepAwake.StopAsync(reason, releaseRemote: releaseRemote);
         RenderSleepGuardUi();
     }
 
@@ -1074,13 +1102,13 @@ public partial class MainWindow : Window
     private async Task<bool> WaitForOfflineAsync(int maxSeconds, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        await Task.Delay(2400, ct);
+        await Task.Delay(600, ct);
         while (sw.Elapsed.TotalSeconds < maxSeconds)
         {
             ct.ThrowIfCancellationRequested();
-            ProbeResult probe = await _powerController.CheckStatusAsync(_config.Profile, ct);
+            ProbeResult probe = await _powerController.CheckStatusAsync(_config.Profile, ct, fastOfflineProbe: true);
             if (probe.State == PcState.Offline) return true;
-            await Task.Delay(1500, ct);
+            await Task.Delay(500, ct);
         }
         return false;
     }

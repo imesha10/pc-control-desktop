@@ -1524,6 +1524,13 @@
                             </Grid>
 
                             <Grid Margin="0,0,0,9">
+                                <TextBlock Text="Unload LLM VRAM before Linux Sleep (fast S3)" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}"
+                                           ToolTip="Unloads active XeDeek GPU models before Linux suspend so the kernel doesn't stall or fail (-ENOMEM) evicting VRAM to RAM/swap" />
+                                <CheckBox x:Name="UnloadVramBeforeLinuxSleepCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnKeepAwakePrefsChanged" Unchecked="OnKeepAwakePrefsChanged"
+                                          ToolTip="Unloads active XeDeek GPU models before Linux suspend so the kernel doesn't stall or fail (-ENOMEM) evicting VRAM to RAM/swap" />
+                            </Grid>
+
+                            <Grid Margin="0,0,0,9">
                                 <TextBlock Text="Confirm before Shut Down &amp; Restart" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <CheckBox x:Name="ConfirmShutdownCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" />
                             </Grid>
