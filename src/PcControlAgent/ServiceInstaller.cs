@@ -24,6 +24,9 @@ public static class ServiceInstaller
     public const string WindowsFirewallUdpRule = "PC Control Agent Discovery UDP (LAN)";
     public const string LinuxServiceName = "pccontrol-agent.service";
     public const string LinuxServiceUnitPath = "/etc/systemd/system/pccontrol-agent.service";
+    public const string LinuxStagedBinaryPath = "/usr/local/bin/pccontrol-agent";
+
+    internal sealed record MigrationResult(bool Migrated, string? SourceDirectory, List<string> CopiedFiles);
 
     public static bool TryHandleCliCommand(string[] args, out int exitCode)
     {
@@ -118,6 +121,47 @@ public static class ServiceInstaller
             return 1;
         }
 
+        // Stop existing service & any stray interactive agent processes FIRST so:
+        //  (a) port 47820 is freed cleanly,
+        //  (b) user-mode paired_clients.json / server.pfx files are flushed and unlocked,
+        //  (c) staged system executable can be overwritten without file-in-use errors.
+        if (OperatingSystem.IsWindows())
+        {
+            _ = await RunToolAsync("sc.exe", ["stop", WindowsServiceName]);
+            await Task.Delay(800);
+            int stoppedStray = StopStrayAgentProcesses();
+            if (stoppedStray > 0)
+            {
+                Console.WriteLine($"Stopped {stoppedStray} running non-service PcControlAgent process(es) to free port and files.");
+                await Task.Delay(400);
+            }
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            _ = await RunToolAsync("systemctl", ["stop", LinuxServiceName]);
+            int stoppedStray = StopStrayAgentProcesses();
+            if (stoppedStray > 0)
+            {
+                Console.WriteLine($"Stopped {stoppedStray} running non-service PcControlAgent process(es).");
+                await Task.Delay(300);
+            }
+        }
+
+        // Seamless migration: before generating a new cert/config in the system data directory,
+        // carry over existing pairing credentials & TLS cert from a prior non-elevated user run
+        // so already-paired desktop clients keep working with zero re-pairing.
+        string targetDataDir = AgentConfig.ResolveDataDirectory(dataDirOverride);
+        if (string.IsNullOrWhiteSpace(dataDirOverride))
+        {
+            MigrationResult migration = TryMigrateUserDataDirectory(targetDataDir, GetCandidateUserDataDirectories());
+            if (migration.Migrated)
+            {
+                Console.WriteLine(
+                    $"Migrated existing agent credentials/cert ({string.Join(", ", migration.CopiedFiles)}) " +
+                    $"from '{migration.SourceDirectory}' to '{targetDataDir}'.");
+            }
+        }
+
         AgentConfig config = AgentConfig.LoadOrCreate(dataDirOverride);
         bool changed = false;
         if (portOverride is >= 1 and <= 65535 && config.AgentPort != portOverride.Value)
@@ -141,25 +185,59 @@ public static class ServiceInstaller
 
         if (OperatingSystem.IsWindows())
         {
-            // Restrict ProgramData\PcControlAgent so only SYSTEM and Administrators can read private keys/secrets
+            string targetExe = GetDefaultWindowsStagedBinaryPath();
+            string stagedExePath;
+            try
+            {
+                stagedExePath = StageBinaryForService(exePath, targetExe);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Error: Failed to install binary to '{targetExe}': {ex.Message}");
+                return 1;
+            }
+
+            // Restrict ProgramData\PcControlAgent and sensitive files so only SYSTEM and Administrators can read keys/secrets
             _ = await RunToolAsync("icacls.exe", [
                 config.DataDirectory,
                 "/inheritance:r",
                 "/grant", "*S-1-5-18:(OI)(CI)F",
                 "/grant", "*S-1-5-32-544:(OI)(CI)F"
             ]);
-            return await InstallWindowsServiceAsync(exePath, config, authBootstrap.TlsThumbprint, includeExplicitDataDir);
+            await EnforceWindowsSecretFileAclsAsync(config.DataDirectory);
+
+            return await InstallWindowsServiceAsync(stagedExePath, config, authBootstrap.TlsThumbprint, includeExplicitDataDir);
         }
 
         if (OperatingSystem.IsLinux())
         {
+            string targetExe = GetDefaultLinuxStagedBinaryPath(exePath);
+            string stagedExePath;
+            try
+            {
+                stagedExePath = StageBinaryForService(exePath, targetExe);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Error: Failed to install binary to '{targetExe}': {ex.Message}");
+                return 1;
+            }
+
+            _ = await RunToolAsync("chmod", ["755", "--", stagedExePath]);
+
             // 0711 allows traverse-only into logs/ for desktop-user scripts while preventing listing DataDirectory;
             // individual secret files (server.pfx, paired_clients.json, local.secret, pair.active) remain 0600.
             _ = await RunToolAsync("chmod", ["711", "--", config.DataDirectory]);
+            foreach (string secretName in new[] { "server.pfx", "paired_clients.json", "local.secret", "pair.active" })
+            {
+                string p = Path.Combine(config.DataDirectory, secretName);
+                if (File.Exists(p))
+                    CertAndAuthStore.TryRestrictPrivateFile(p);
+            }
             string logsDir = Path.Combine(config.DataDirectory, "logs");
             Directory.CreateDirectory(logsDir);
             _ = await RunToolAsync("chmod", ["755", "--", logsDir]);
-            return await InstallLinuxSystemdServiceAsync(exePath, config, authBootstrap.TlsThumbprint);
+            return await InstallLinuxSystemdServiceAsync(stagedExePath, config, authBootstrap.TlsThumbprint);
         }
 
         Console.Error.WriteLine($"Error: Service installation is unsupported on {AgentConfig.CurrentOsKind}.");
@@ -173,10 +251,6 @@ public static class ServiceInstaller
         bool includeExplicitDataDir)
     {
         Console.WriteLine($"Installing Windows Service '{WindowsServiceName}'...");
-
-        // Stop existing service if present
-        _ = await RunToolAsync("sc.exe", ["stop", WindowsServiceName]);
-        await Task.Delay(800);
 
         string binPath = !includeExplicitDataDir
             ? $"\"{exePath}\" --service"
@@ -256,12 +330,13 @@ public static class ServiceInstaller
 
         Console.WriteLine();
         Console.WriteLine($"Installed and started Windows Service '{WindowsServiceName}'.");
-        Console.WriteLine($"  HTTPS Port     : {config.AgentPort} (Private/Domain Firewall opened)");
-        Console.WriteLine($"  Discovery Port : UDP {config.DiscoveryPort}");
-        Console.WriteLine($"  Data Directory : {config.DataDirectory}");
-        Console.WriteLine($"  TLS Thumbprint : {thumbprint}");
+        Console.WriteLine($"  Installed Binary : {exePath}");
+        Console.WriteLine($"  HTTPS Port       : {config.AgentPort} (Private/Domain Firewall opened)");
+        Console.WriteLine($"  Discovery Port   : UDP {config.DiscoveryPort}");
+        Console.WriteLine($"  Data Directory   : {config.DataDirectory}");
+        Console.WriteLine($"  TLS Thumbprint   : {thumbprint}");
         Console.WriteLine();
-        Console.WriteLine("Next step: run 'PcControlAgent pair' to display a 6-digit pairing code.");
+        Console.WriteLine($"Next step: run '\"{exePath}\" pair' to display a 6-digit pairing code.");
         return 0;
     }
 
@@ -301,10 +376,17 @@ public static class ServiceInstaller
             return 1;
         }
 
-        var (enableOk, enableOut) = await RunToolAsync("systemctl", ["enable", "--now", LinuxServiceName]);
+        var (enableOk, enableOut) = await RunToolAsync("systemctl", ["enable", LinuxServiceName]);
         if (!enableOk)
         {
-            Console.Error.WriteLine($"systemctl enable --now failed: {enableOut}");
+            Console.Error.WriteLine($"systemctl enable failed: {enableOut}");
+            return 1;
+        }
+
+        var (restartOk, restartOut) = await RunToolAsync("systemctl", ["restart", LinuxServiceName]);
+        if (!restartOk)
+        {
+            Console.Error.WriteLine($"systemctl restart failed: {restartOut}");
             return 1;
         }
 
@@ -319,14 +401,360 @@ public static class ServiceInstaller
 
         Console.WriteLine();
         Console.WriteLine($"Installed and started systemd service '{LinuxServiceName}'.");
-        Console.WriteLine($"  HTTPS Port     : {config.AgentPort}");
-        Console.WriteLine($"  Discovery Port : UDP {config.DiscoveryPort}");
-        Console.WriteLine($"  Desktop User   : {desktopUser}");
-        Console.WriteLine($"  Data Directory : {config.DataDirectory}");
-        Console.WriteLine($"  TLS Thumbprint : {thumbprint}");
+        Console.WriteLine($"  Installed Binary : {exePath}");
+        Console.WriteLine($"  HTTPS Port       : {config.AgentPort}");
+        Console.WriteLine($"  Discovery Port   : UDP {config.DiscoveryPort}");
+        Console.WriteLine($"  Desktop User     : {desktopUser}");
+        Console.WriteLine($"  Data Directory   : {config.DataDirectory}");
+        Console.WriteLine($"  TLS Thumbprint   : {thumbprint}");
         Console.WriteLine();
-        Console.WriteLine("Next step: run 'sudo PcControlAgent pair' to display a 6-digit pairing code.");
+        Console.WriteLine("Next step: run 'sudo pccontrol-agent pair' to display a 6-digit pairing code.");
         return 0;
+    }
+
+    internal static string GetDefaultWindowsStagedBinaryPath()
+    {
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrWhiteSpace(programFiles))
+            programFiles = @"C:\Program Files";
+        return Path.Combine(programFiles, "PcControlAgent", "PcControlAgent.exe");
+    }
+
+    internal static string GetDefaultLinuxStagedBinaryPath(string sourceExePath)
+    {
+        string? sourceDir = Path.GetDirectoryName(sourceExePath);
+        bool isMultiFile = !string.IsNullOrWhiteSpace(sourceDir) &&
+                           File.Exists(Path.Combine(sourceDir, "PcControlAgent.dll"));
+        return isMultiFile
+            ? "/opt/pccontrol-agent/PcControlAgent"
+            : LinuxStagedBinaryPath;
+    }
+
+    /// <summary>
+    /// Copies the running agent binary (and companion framework-dependent runtime files if not single-file)
+    /// into the stable system install path so removing temporary/Downloads files never breaks the service.
+    /// </summary>
+    internal static string StageBinaryForService(string sourceExePath, string targetExePath)
+    {
+        string fullSource = Path.GetFullPath(sourceExePath);
+        string fullTarget = Path.GetFullPath(targetExePath);
+        StringComparison pathCmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (string.Equals(fullSource, fullTarget, pathCmp))
+            return fullTarget;
+
+        string? targetDir = Path.GetDirectoryName(fullTarget);
+        if (!string.IsNullOrWhiteSpace(targetDir))
+            Directory.CreateDirectory(targetDir);
+
+        string? sourceDir = Path.GetDirectoryName(fullSource);
+        bool isMultiFile = !string.IsNullOrWhiteSpace(sourceDir) &&
+                           File.Exists(Path.Combine(sourceDir, "PcControlAgent.dll"));
+
+        CopyFileAtomicWithRetry(fullSource, fullTarget);
+
+        if (isMultiFile && !string.IsNullOrWhiteSpace(sourceDir) && !string.IsNullOrWhiteSpace(targetDir))
+        {
+            foreach (string pattern in new[] { "*.dll", "*.deps.json", "*.runtimeconfig.json" })
+            {
+                foreach (string companion in Directory.EnumerateFiles(sourceDir, pattern))
+                {
+                    string dest = Path.Combine(targetDir, Path.GetFileName(companion));
+                    if (!string.Equals(Path.GetFullPath(companion), Path.GetFullPath(dest), pathCmp))
+                        CopyFileAtomicWithRetry(companion, dest);
+                }
+            }
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                File.SetUnixFileMode(
+                    fullTarget,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+            catch
+            {
+                // Fallback chmod is also called by RunInstallAsync
+            }
+        }
+
+        return fullTarget;
+    }
+
+    private static void CopyFileAtomicWithRetry(string sourcePath, string targetPath)
+    {
+        string tempPath = targetPath + $".{Guid.NewGuid():N}.tmp";
+        Exception? lastError = null;
+
+        for (int attempt = 1; attempt <= 6; attempt++)
+        {
+            try
+            {
+                File.Copy(sourcePath, tempPath, overwrite: true);
+                File.Move(tempPath, targetPath, overwrite: true);
+                return;
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+                TryDeleteFileQuiet(tempPath);
+                if (attempt < 6)
+                    Thread.Sleep(400);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+                TryDeleteFileQuiet(tempPath);
+                if (attempt < 6)
+                    Thread.Sleep(400);
+            }
+        }
+
+        throw lastError ?? new IOException($"Failed to stage binary to '{targetPath}'.");
+    }
+
+    internal static bool IsAgentProcessName(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        string name = processName.Trim();
+        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            name = name[..^4];
+
+        return name.Equals("PcControlAgent", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("PcControlAgent", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("PC-Control-Agent", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith("pccontrol-agent", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int StopStrayAgentProcesses()
+    {
+        int currentPid = Environment.ProcessId;
+        int stopped = 0;
+
+        try
+        {
+            foreach (Process proc in Process.GetProcesses())
+            {
+                using (proc)
+                {
+                    if (proc.Id == currentPid)
+                        continue;
+
+                    string procName;
+                    try
+                    {
+                        procName = proc.ProcessName;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (!IsAgentProcessName(procName))
+                        continue;
+
+                    try
+                    {
+                        proc.Kill(entireProcessTree: false);
+                        proc.WaitForExit(3000);
+                        stopped++;
+                    }
+                    catch
+                    {
+                        // Process may have exited concurrently or be inaccessible
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore enumeration errors
+        }
+
+        return stopped;
+    }
+
+    internal static List<string> GetCandidateUserDataDirectories()
+    {
+        var dirs = new List<string>();
+
+        void AddIfNonEmpty(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            string full = Path.GetFullPath(path);
+            if (!dirs.Contains(full, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
+                dirs.Add(full);
+        }
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+            AddIfNonEmpty(Path.Combine(userProfile, ".local", "share", "pccontrol-agent"));
+
+        if (OperatingSystem.IsWindows())
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData))
+                AddIfNonEmpty(Path.Combine(localAppData, "PcControlAgent"));
+
+            // Also check active console desktop user profile in case UAC elevated under a different admin account
+            string desktopUser = AgentConfig.DetectDesktopUser();
+            if (!string.IsNullOrWhiteSpace(desktopUser) &&
+                !desktopUser.Equals("SYSTEM", StringComparison.OrdinalIgnoreCase) &&
+                !desktopUser.EndsWith('$'))
+            {
+                int slash = desktopUser.LastIndexOf('\\');
+                string leaf = slash >= 0 ? desktopUser[(slash + 1)..] : desktopUser;
+                string desktopHome = Path.Combine(
+                    Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\",
+                    "Users",
+                    leaf);
+                AddIfNonEmpty(Path.Combine(desktopHome, ".local", "share", "pccontrol-agent"));
+                AddIfNonEmpty(Path.Combine(desktopHome, "AppData", "Local", "PcControlAgent"));
+            }
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            string desktopUser = AgentConfig.DetectDesktopUser();
+            if (!string.IsNullOrWhiteSpace(desktopUser) && !desktopUser.Equals("root", StringComparison.Ordinal))
+            {
+                string? home = AgentConfig.LookupLinuxHomeFromPasswd(desktopUser);
+                if (!string.IsNullOrWhiteSpace(home))
+                    AddIfNonEmpty(Path.Combine(home, ".local", "share", "pccontrol-agent"));
+            }
+        }
+
+        return dirs;
+    }
+
+    /// <summary>
+    /// Migrates existing <c>paired_clients.json</c>, <c>server.pfx</c>, <c>agent-config.json</c> (or legacy <c>agent.json</c>),
+    /// and <c>local.secret</c> from a non-elevated user data directory into the system data directory when the system
+    /// directory does not yet contain paired clients.
+    /// </summary>
+    internal static MigrationResult TryMigrateUserDataDirectory(
+        string targetDataDir,
+        IEnumerable<string> candidateSourceDirs)
+    {
+        if (string.IsNullOrWhiteSpace(targetDataDir))
+            return new MigrationResult(false, null, []);
+
+        string fullTarget = Path.GetFullPath(targetDataDir);
+        string targetPairedPath = Path.Combine(fullTarget, "paired_clients.json");
+        if (HasPairedClientsFile(targetPairedPath))
+            return new MigrationResult(false, null, []);
+
+        StringComparison pathCmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        string? selectedSource = null;
+        foreach (string rawCandidate in candidateSourceDirs)
+        {
+            if (string.IsNullOrWhiteSpace(rawCandidate)) continue;
+            string fullCandidate = Path.GetFullPath(rawCandidate);
+            if (string.Equals(fullCandidate, fullTarget, pathCmp)) continue;
+            if (!Directory.Exists(fullCandidate)) continue;
+
+            if (HasPairedClientsFile(Path.Combine(fullCandidate, "paired_clients.json")))
+            {
+                selectedSource = fullCandidate;
+                break;
+            }
+
+            if (selectedSource is null &&
+                !File.Exists(Path.Combine(fullTarget, "server.pfx")) &&
+                File.Exists(Path.Combine(fullCandidate, "server.pfx")))
+            {
+                selectedSource = fullCandidate;
+            }
+        }
+
+        if (selectedSource is null)
+            return new MigrationResult(false, null, []);
+
+        Directory.CreateDirectory(fullTarget);
+        var copied = new List<string>();
+
+        void CopyIfPresent(string srcFileName, string dstFileName, bool overwrite)
+        {
+            string src = Path.Combine(selectedSource, srcFileName);
+            string dst = Path.Combine(fullTarget, dstFileName);
+            if (!File.Exists(src)) return;
+            if (!overwrite && File.Exists(dst)) return;
+            File.Copy(src, dst, overwrite: true);
+            copied.Add(dstFileName);
+        }
+
+        bool sourceHasPaired = HasPairedClientsFile(Path.Combine(selectedSource, "paired_clients.json"));
+        if (sourceHasPaired)
+            CopyIfPresent("paired_clients.json", "paired_clients.json", overwrite: true);
+
+        CopyIfPresent("server.pfx", "server.pfx", overwrite: sourceHasPaired);
+
+        if (File.Exists(Path.Combine(selectedSource, "agent-config.json")))
+            CopyIfPresent("agent-config.json", "agent-config.json", overwrite: sourceHasPaired);
+        else if (File.Exists(Path.Combine(selectedSource, "agent.json")))
+            CopyIfPresent("agent.json", "agent-config.json", overwrite: sourceHasPaired);
+
+        CopyIfPresent("local.secret", "local.secret", overwrite: false);
+
+        return new MigrationResult(copied.Count > 0, selectedSource, copied);
+    }
+
+    private static bool HasPairedClientsFile(string path)
+    {
+        if (!File.Exists(path))
+            return false;
+
+        try
+        {
+            var records = JsonSerializer.Deserialize<List<PairedClientRecord>>(
+                File.ReadAllText(path), ProtocolJson.Default);
+            return records is { Count: > 0 };
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task EnforceWindowsSecretFileAclsAsync(string dataDir)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        foreach (string fileName in new[] { "server.pfx", "paired_clients.json", "agent-config.json", "local.secret", "pair.active" })
+        {
+            string path = Path.Combine(dataDir, fileName);
+            if (!File.Exists(path)) continue;
+            _ = await RunToolAsync("icacls.exe", [
+                path,
+                "/inheritance:r",
+                "/grant", "*S-1-5-18:F",
+                "/grant", "*S-1-5-32-544:F"
+            ]);
+        }
+    }
+
+    private static void TryDeleteFileQuiet(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+            // Ignore cleanup errors
+        }
     }
 
     private static async Task<int> RunUninstallAsync(string[] args)

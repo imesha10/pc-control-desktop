@@ -143,6 +143,30 @@ public static class Program
         Console.WriteLine($"  TLS Thumbprint : {authStore.TlsThumbprint}");
         Console.WriteLine($"  Paired Clients : {authStore.PairedClientCount}");
 
+        if (OperatingSystem.IsWindows() && !AgentConfig.IsElevated())
+        {
+            string exeName = Path.GetFileName(Environment.ProcessPath) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(exeName))
+                exeName = "PcControlAgent.exe";
+
+            Console.WriteLine();
+            Console.WriteLine("  [WARNING] Running WITHOUT Administrator privileges (interactive user mode).");
+            Console.WriteLine("            UEFI dual-boot switching, VDD/display switching, and Windows Service");
+            Console.WriteLine("            control require installing as a LocalSystem Windows Service.");
+            Console.WriteLine($"            Open Administrator PowerShell and run: .\\{exeName} install");
+        }
+        else if (OperatingSystem.IsLinux() && !AgentConfig.IsElevated())
+        {
+            string exeName = Path.GetFileName(Environment.ProcessPath) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(exeName))
+                exeName = "pccontrol-agent";
+
+            Console.WriteLine();
+            Console.WriteLine("  [WARNING] Running WITHOUT root privileges (interactive user mode).");
+            Console.WriteLine("            UEFI dual-boot switching, display/service control, and systemd integration");
+            Console.WriteLine($"            require installing as a root service: sudo ./{exeName} install");
+        }
+
         PairingWindowInfo? activePairing = authStore.GetActivePairingWindowInfo();
         if (activePairing is not null)
         {

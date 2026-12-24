@@ -349,35 +349,70 @@ public sealed partial class BootManagerService
     {
         string bcdedit = PowerAndKeepAwakeService.ResolveWindowsSystemExe("bcdedit.exe");
         var (ok, stdOut, stdErr) = await PowerAndKeepAwakeService.RunCommandAsync(bcdedit, ["/enum", "firmware"], 10, ct);
+        return ParseWindowsBcdEditQueryResult(ok, stdOut, stdErr, AgentConfig.IsElevated());
+    }
 
-        if (!ok && string.IsNullOrWhiteSpace(stdOut))
+    internal static BootStateInfo ParseWindowsBcdEditQueryResult(bool ok, string? stdOut, string? stdErr, bool isElevated)
+    {
+        const string AdminInstallHint =
+            "PcControlAgent is running without Administrator privileges — run 'PcControlAgent.exe install' in an Administrator terminal to install it as a LocalSystem Windows Service.";
+
+        string outText = (stdOut ?? string.Empty).Trim();
+        string errText = (stdErr ?? string.Empty).Trim();
+
+        if (!ok)
         {
-            string combined = string.IsNullOrWhiteSpace(stdErr) ? "bcdedit /enum firmware failed." : stdErr;
-            bool accessDenied = combined.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
-                                !AgentConfig.IsElevated();
+            string combined = CombineProcessOutput(errText, outText);
+            bool accessDenied = !isElevated || IsBcdAccessDeniedText(combined);
             return new BootStateInfo
             {
                 IsUefi = false,
                 CurrentOs = ProtocolConstants.OsWindows,
                 CanModifyBootOrder = false,
                 SetupHint = accessDenied
-                    ? "Run PcControlAgent as Administrator / LocalSystem Windows Service to access UEFI firmware boot order."
-                    : combined
+                    ? AdminInstallHint
+                    : (string.IsNullOrWhiteSpace(combined) ? "bcdedit /enum firmware failed." : combined)
             };
         }
 
-        var parsed = BootOrderParser.ParseBcdEditFirmware(stdOut, ProtocolConstants.OsWindows);
-        parsed.CanModifyBootOrder = parsed.IsUefi && AgentConfig.IsElevated();
+        var parsed = BootOrderParser.ParseBcdEditFirmware(outText, ProtocolConstants.OsWindows);
+        parsed.CanModifyBootOrder = parsed.IsUefi && isElevated;
         if (parsed.IsUefi && !parsed.CanModifyBootOrder)
         {
-            parsed.SetupHint = "Install PcControlAgent as a LocalSystem Windows Service (or run elevated) to switch UEFI boot order.";
+            parsed.SetupHint = AdminInstallHint;
         }
         else if (!parsed.IsUefi)
         {
-            parsed.SetupHint = "No UEFI firmware boot manager ({fwbootmgr}) entries were reported by bcdedit.";
+            string combined = CombineProcessOutput(errText, outText);
+            parsed.SetupHint = (!isElevated || IsBcdAccessDeniedText(combined))
+                ? AdminInstallHint
+                : "No UEFI firmware boot manager ({fwbootmgr}) entries were reported by bcdedit.";
         }
 
         return parsed;
+    }
+
+    private static bool IsBcdAccessDeniedText(string text)
+        => !string.IsNullOrWhiteSpace(text) &&
+           (text.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("could not be opened", StringComparison.OrdinalIgnoreCase));
+
+    private static string CombineProcessOutput(string? stdErr, string? stdOut)
+    {
+        string err = (stdErr ?? string.Empty).Trim();
+        string output = (stdOut ?? string.Empty).Trim();
+
+        string raw = string.IsNullOrEmpty(err)
+            ? output
+            : (string.IsNullOrEmpty(output) || err.Equals(output, StringComparison.OrdinalIgnoreCase)
+                ? err
+                : $"{err} {output}");
+
+        if (string.IsNullOrEmpty(raw))
+            return string.Empty;
+
+        string singleLine = string.Join(" ", raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        return singleLine.Length > 300 ? singleLine[..297].TrimEnd() + "…" : singleLine;
     }
 
     private async Task<BootSwitchResponse> SwitchWindowsBootOsAsync(BootSwitchRequest request, CancellationToken ct)
@@ -432,13 +467,16 @@ public sealed partial class BootManagerService
                 ct);
             if (!setOk)
             {
-                string detail = !string.IsNullOrWhiteSpace(setErr) ? setErr : setOut;
+                string detail = CombineProcessOutput(setErr, setOut);
+                string message = (!AgentConfig.IsElevated() || IsBcdAccessDeniedText(detail))
+                    ? "PcControlAgent is running without Administrator privileges — run 'PcControlAgent.exe install' in an Administrator terminal to install it as a LocalSystem Windows Service."
+                    : (string.IsNullOrWhiteSpace(detail)
+                        ? $"bcdedit failed to set displayorder to {target.Id}."
+                        : $"Failed to update UEFI displayorder: {detail}");
                 return new BootSwitchResponse
                 {
                     Success = false,
-                    Message = string.IsNullOrWhiteSpace(detail)
-                        ? $"bcdedit failed to set displayorder to {target.Id}."
-                        : $"Failed to update UEFI displayorder: {detail}",
+                    Message = message,
                     BootState = current
                 };
             }
@@ -464,17 +502,18 @@ public sealed partial class BootManagerService
             if (request.Reboot)
             {
                 await _powerService.ReleaseKeepAwakeAsync(ct);
-                var (rebOk, _, rebErr) = await PowerAndKeepAwakeService.RunCommandAsync(
+                var (rebOk, rebOut, rebErr) = await PowerAndKeepAwakeService.RunCommandAsync(
                     PowerAndKeepAwakeService.ResolveWindowsSystemExe("shutdown.exe"),
                     ["/r", "/t", "2"],
                     8,
                     ct);
                 if (!rebOk)
                 {
+                    string rebDetail = CombineProcessOutput(rebErr, rebOut);
                     return new BootSwitchResponse
                     {
                         Success = false,
-                        Message = $"Sticky default OS set to {target.Label}, but reboot command failed: {rebErr}",
+                        Message = $"Sticky default OS set to {target.Label}, but reboot command failed: {(string.IsNullOrWhiteSpace(rebDetail) ? "shutdown /r failed." : rebDetail)}",
                         BootState = verified
                     };
                 }
@@ -504,13 +543,16 @@ public sealed partial class BootManagerService
                 ct);
             if (!seqOk)
             {
-                string detail = !string.IsNullOrWhiteSpace(seqErr) ? seqErr : seqOut;
+                string detail = CombineProcessOutput(seqErr, seqOut);
+                string message = (!AgentConfig.IsElevated() || IsBcdAccessDeniedText(detail))
+                    ? "PcControlAgent is running without Administrator privileges — run 'PcControlAgent.exe install' in an Administrator terminal to install it as a LocalSystem Windows Service."
+                    : (string.IsNullOrWhiteSpace(detail)
+                        ? $"bcdedit failed to set bootsequence to {target.Id}."
+                        : $"Failed to set UEFI bootsequence: {detail}");
                 return new BootSwitchResponse
                 {
                     Success = false,
-                    Message = string.IsNullOrWhiteSpace(detail)
-                        ? $"bcdedit failed to set bootsequence to {target.Id}."
-                        : $"Failed to set UEFI bootsequence: {detail}",
+                    Message = message,
                     BootState = current
                 };
             }
@@ -529,17 +571,18 @@ public sealed partial class BootManagerService
             if (request.Reboot)
             {
                 await _powerService.ReleaseKeepAwakeAsync(ct);
-                var (rebOk, _, rebErr) = await PowerAndKeepAwakeService.RunCommandAsync(
+                var (rebOk, rebOut, rebErr) = await PowerAndKeepAwakeService.RunCommandAsync(
                     PowerAndKeepAwakeService.ResolveWindowsSystemExe("shutdown.exe"),
                     ["/r", "/t", "2"],
                     8,
                     ct);
                 if (!rebOk)
                 {
+                    string rebDetail = CombineProcessOutput(rebErr, rebOut);
                     return new BootSwitchResponse
                     {
                         Success = false,
-                        Message = $"One-shot bootsequence set to {target.Label}, but reboot command failed: {rebErr}",
+                        Message = $"One-shot bootsequence set to {target.Label}, but reboot command failed: {(string.IsNullOrWhiteSpace(rebDetail) ? "shutdown /r failed." : rebDetail)}",
                         BootState = verified
                     };
                 }

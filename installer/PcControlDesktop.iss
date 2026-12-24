@@ -3,7 +3,7 @@
 ; Builds a clean per-user Windows 11 installer that preserves %LOCALAPPDATA%\PcControlDesktop\config.json across upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.0.1"
 #endif
 
 #ifndef SourceDir
@@ -15,7 +15,7 @@
 #endif
 
 #ifndef OutputBaseName
-  #define OutputBaseName "PC-Control-Desktop-v2.0.0-win-x64-setup"
+  #define OutputBaseName "PC-Control-Desktop-v2.0.1-win-x64-setup"
 #endif
 
 [Setup]

@@ -818,13 +818,19 @@ public partial class MainWindow
 
                 if (!quiet)
                 {
-                    string stickyLabel = !string.IsNullOrWhiteSpace(res.BootState.StickyDefaultLabel)
-                        ? res.BootState.StickyDefaultLabel
-                        : res.BootState.StickyDefaultOs;
-                    ShowBanner(BannerKind.Success, "UEFI boot order refreshed",
-                        res.BootState.IsUefi
-                            ? $"Sticky default: {stickyLabel} ({res.BootState.Entries.Count} UEFI entries)"
-                            : (string.IsNullOrWhiteSpace(res.BootState.SetupHint) ? "Legacy BIOS mode detected." : res.BootState.SetupHint));
+                    if (res.BootState.IsUefi)
+                    {
+                        string stickyLabel = !string.IsNullOrWhiteSpace(res.BootState.StickyDefaultLabel)
+                            ? res.BootState.StickyDefaultLabel
+                            : res.BootState.StickyDefaultOs;
+                        ShowBanner(BannerKind.Success, "UEFI boot order refreshed",
+                            $"Sticky default: {stickyLabel} ({res.BootState.Entries.Count} UEFI entries)");
+                    }
+                    else
+                    {
+                        ShowBanner(BannerKind.Warning, "UEFI boot order unavailable",
+                            string.IsNullOrWhiteSpace(res.BootState.SetupHint) ? "Legacy BIOS mode detected." : res.BootState.SetupHint);
+                    }
                 }
             }
             else if (!quiet)
@@ -895,9 +901,9 @@ public partial class MainWindow
                     cmdProfile, targetOs, targetEntry?.Id, sticky: true, reboot: false, _windowCts.Token);
                 if (!res.Success)
                 {
-                    string hint = !string.IsNullOrWhiteSpace(res.BootState?.SetupHint) ? $"\n{res.BootState.SetupHint}" : string.Empty;
-                    ShowBanner(BannerKind.Error, $"Could not set sticky default to {targetLabel}", res.Message + hint);
-                    AppendLog(new LogEntry(DateTime.Now, LogLevel.Error, "DualBoot", res.Message));
+                    string detail = FormatBootErrorDetail(res.Message, res.BootState?.SetupHint);
+                    ShowBanner(BannerKind.Error, $"Could not set sticky default to {targetLabel}", detail);
+                    AppendLog(new LogEntry(DateTime.Now, LogLevel.Error, "DualBoot", detail));
                     return;
                 }
 
@@ -960,9 +966,7 @@ public partial class MainWindow
 
             if (!switchRes.Success)
             {
-                string detail = !string.IsNullOrWhiteSpace(switchRes.BootState?.SetupHint)
-                    ? $"{switchRes.Message} {switchRes.BootState.SetupHint}"
-                    : switchRes.Message;
+                string detail = FormatBootErrorDetail(switchRes.Message, switchRes.BootState?.SetupHint);
                 ShowBanner(BannerKind.Error, $"Dual-boot switch to {targetLabel} failed", detail);
                 AppendLog(new LogEntry(DateTime.Now, LogLevel.Error, "DualBoot", detail));
                 return;
@@ -1165,6 +1169,17 @@ public partial class MainWindow
         }
 
         return DualBootMatcher.IsSamePhysicalMachine(beaconId, fallbackProfile.ToHostIdentity());
+    }
+
+    private static string FormatBootErrorDetail(string? message, string? setupHint)
+    {
+        string msg = (message ?? string.Empty).Trim();
+        string hint = (setupHint ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(msg)) return hint;
+        if (string.IsNullOrEmpty(hint)) return msg;
+        if (msg.Contains(hint, StringComparison.OrdinalIgnoreCase)) return msg;
+        if (hint.Contains(msg, StringComparison.OrdinalIgnoreCase)) return hint;
+        return $"{msg} {hint}";
     }
 
     private static string FormatOsLabel(RemoteOsKind os) => os switch
