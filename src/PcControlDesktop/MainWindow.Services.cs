@@ -27,7 +27,12 @@ public partial class MainWindow
 
     private void UpdateServicesSubTabStyles()
     {
-        string svcLabel = _config.Profile.IsLinux ? "Systemd Services" : "Windows Services";
+        bool isLinux = _config.Profile.IsLinux;
+        string svcLabel = isLinux ? "Systemd Services" : "Windows Services";
+        string via = _config.Profile.UseAgent ? "via Agent TLS 1.3" : "over SSH";
+        ServicesSubtitleText.Text = isLinux
+            ? $"Manage systemd services and local AI/app servers {via}"
+            : $"Manage Windows services and local AI/app servers {via}";
         SubTabWinText.Text = $"{svcLabel} ({_config.WindowsServices.Count})";
         SubTabAppsText.Text = $"Apps & Scripts ({_config.ScriptServices.Count})";
 
@@ -45,10 +50,10 @@ public partial class MainWindow
 
     private async Task RefreshAllServicesAsync(bool quiet)
     {
-        if (_isServicesBusy || !_config.Profile.IsSshConfigured)
+        if (_isServicesBusy || !_config.Profile.IsControlConfigured)
         {
-            if (!quiet && !_config.Profile.IsSshConfigured)
-                ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings first.");
+            if (!quiet && !_config.Profile.IsControlConfigured)
+                ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings first.");
             return;
         }
 
@@ -180,7 +185,7 @@ public partial class MainWindow
                 pillFg: pillFg,
                 pillText: pillText,
                 isRunning: running,
-                enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured,
+                enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsControlConfigured,
                 onToggle: () => _ = ToggleWindowsServiceAsync(svc, enable: !running),
                 onOpenConsole: () => OpenConsolePopup(new ConsoleTargetRequest(
                     Key: $"svc:{svc.ServiceName}",
@@ -230,7 +235,7 @@ public partial class MainWindow
                 pillFg: pillFg,
                 pillText: pillText,
                 isRunning: running,
-                enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured,
+                enabled: !_isServicesBusy && !_isPowerBusy && _config.Profile.IsControlConfigured,
                 onToggle: () => _ = (running ? StopScriptAsync(sc) : StartScriptAsync(sc)),
                 onOpenConsole: () => OpenConsolePopup(new ConsoleTargetRequest(
                     Key: $"script:{sc.Id}",
@@ -385,7 +390,7 @@ public partial class MainWindow
         bool knownMissing = live is not null && !live.Exists;
         bool isRunning = live?.IsRunning == true;
         bool isDisabled = live?.IsDisabled == true;
-        bool sshReady = !_isServicesBusy && _config.Profile.IsSshConfigured;
+        bool sshReady = !_isServicesBusy && _config.Profile.IsControlConfigured;
 
         var (pillBg, pillFg, pillText) = ResolveWinBadge(live);
 
@@ -692,13 +697,15 @@ public partial class MainWindow
 
     private async Task LoadRemoteServicesBrowserAsync()
     {
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "Configure SSH in Settings before browsing remote services.");
+            ShowBanner(BannerKind.Warning, "Pair an Agent or configure SSH in Settings before browsing remote services.");
             return;
         }
 
-        RemoteBrowserTitleText.Text = "Querying remote PC services over SSH…";
+        RemoteBrowserTitleText.Text = _config.Profile.UseAgent
+            ? "Querying remote PC services via Agent…"
+            : "Querying remote PC services over SSH…";
         var res = await _servicesController.ListAllRemoteServicesAsync(_config.Profile, _windowCts.Token);
         if (!res.Success)
         {
@@ -830,7 +837,7 @@ public partial class MainWindow
             ProcessName = "",
             PinnedToHome = false
         };
-        OpenScriptEditor(blank, isEdit: false, openFileBrowserOnLoad: _config.Profile.IsSshConfigured && !_demoMode);
+        OpenScriptEditor(blank, isEdit: false, openFileBrowserOnLoad: _config.Profile.IsControlConfigured && !_demoMode);
     }
 
     private async void OnDetectRunningAppsClick(object sender, RoutedEventArgs e)
@@ -854,15 +861,17 @@ public partial class MainWindow
     private async Task ScanRunningUserAppsAsync()
     {
         if (_isScanningRunningApps || _demoMode) return;
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings before detecting running apps.");
+            ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings before detecting running apps.");
             return;
         }
 
         _isScanningRunningApps = true;
         DetectRunningAppsBtn.IsEnabled = false;
-        RunningAppsTitleText.Text = "Scanning live user apps over SSH…";
+        RunningAppsTitleText.Text = _config.Profile.UseAgent
+            ? "Scanning live user apps via Agent…"
+            : "Scanning live user apps over SSH…";
         RunningAppsResultsPanel.Children.Clear();
         RunningAppsResultsPanel.Children.Add(new TextBlock
         {
@@ -1062,7 +1071,7 @@ public partial class MainWindow
     private Border BuildScriptServiceCard(ManagedScriptService sc, RemoteScriptServiceStatus? live)
     {
         bool running = live?.Running == true;
-        bool sshReady = !_isServicesBusy && _config.Profile.IsSshConfigured;
+        bool sshReady = !_isServicesBusy && _config.Profile.IsControlConfigured;
         var (pillBg, pillFg, pillText) = ResolveScriptBadge(live);
 
         var card = new Border
@@ -1481,10 +1490,10 @@ public partial class MainWindow
 
     private void OpenConsolePopup(ConsoleTargetRequest target)
     {
-        if (!_config.Profile.IsSshConfigured || _demoMode)
+        if (!_config.Profile.IsControlConfigured || _demoMode)
         {
             if (!_demoMode)
-                ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings first.");
+                ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings first.");
             return;
         }
 
@@ -1572,10 +1581,10 @@ public partial class MainWindow
             RefreshBridgeUi();
             RenderScriptServiceCards();
 
-            if (!_demoMode && _tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
-                await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
+            if (!_demoMode && _tunnel.AnyRunningOrBusy && (_config.Profile.UseAgent || !string.IsNullOrWhiteSpace(GetDisplayBridgeHost())))
+                await _tunnel.ConnectRuleAsync(_config.Profile, GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
 
-            ShowBanner(BannerKind.Success, $"Added '{rule.Name}' to SSH Bridge", rule.RouteLabel);
+            ShowBanner(BannerKind.Success, $"Added '{rule.Name}' to Port Bridge", rule.RouteLabel);
         }
 
         SwitchTab(3);
@@ -1896,7 +1905,7 @@ public partial class MainWindow
 
             bool running = live?.Running == true;
             bool pending = IsPendingRestart();
-            bool sshReady = !_isServicesBusy && !_isPowerBusy && _config.Profile.IsSshConfigured && !_demoMode;
+            bool sshReady = !_isServicesBusy && !_isPowerBusy && _config.Profile.IsControlConfigured && !_demoMode;
 
             // Header bar
             var headerGrid = new Grid { Margin = new Thickness(2, 0, 2, 8) };

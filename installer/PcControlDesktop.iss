@@ -1,8 +1,9 @@
-; Inno Setup 6 Script — PC Control Desktop (Windows 11 x64)
+; Inno Setup 6 Script — PC Control Desktop v2.0 (Windows 11 x64)
+; Client–Server LAN Agent (TLS 1.3), Sticky UEFI Dual-Boot, WebSocket/SSH Bridge & SSH Fallback.
 ; Builds a clean per-user Windows 11 installer that preserves %LOCALAPPDATA%\PcControlDesktop\config.json across upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "2.0.0"
 #endif
 
 #ifndef SourceDir
@@ -14,7 +15,7 @@
 #endif
 
 #ifndef OutputBaseName
-  #define OutputBaseName "PC-Control-Desktop-v1.0.0-win-x64-setup"
+  #define OutputBaseName "PC-Control-Desktop-v2.0.0-win-x64-setup"
 #endif
 
 [Setup]
@@ -56,8 +57,8 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Source: "..\config.example.json"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\PC Control Desktop"; Filename: "{app}\PcControlDesktop.exe"; WorkingDir: "{app}"; Comment: "Windows 11 LAN Power, Services & SSH Bridge"
-Name: "{autodesktop}\PC Control Desktop"; Filename: "{app}\PcControlDesktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Comment: "Windows 11 LAN Power, Services & SSH Bridge"
+Name: "{autoprograms}\PC Control Desktop"; Filename: "{app}\PcControlDesktop.exe"; WorkingDir: "{app}"; Comment: "Windows 11 LAN Agent, Dual-Boot, Power, Services & Bridge Hub (with SSH Fallback)"
+Name: "{autodesktop}\PC Control Desktop"; Filename: "{app}\PcControlDesktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Comment: "Windows 11 LAN Agent, Dual-Boot, Power, Services & Bridge Hub (with SSH Fallback)"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PcControlDesktop"; ValueData: """{app}\PcControlDesktop.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart

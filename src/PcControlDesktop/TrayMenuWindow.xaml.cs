@@ -17,13 +17,20 @@ public sealed record TraySnapshot(
     BridgeState BridgeState,
     string BridgeHeadline,
     string BridgeSubtitle,
-    bool BridgeAnyRunning);
+    bool BridgeAnyRunning,
+    string OsTransportBadge = "LAN · SSH",
+    bool UsingAgent = false,
+    bool CanSwitchDualBoot = false,
+    string DualBootSwitchLabel = "",
+    RemoteOsKind DualBootTargetOs = RemoteOsKind.Auto,
+    bool QuickLaunchIsSshTerminal = false);
 
 public partial class TrayMenuWindow : Window
 {
     private readonly Action _onWake;
     private readonly Action _onSleep;
     private readonly Action _onShutdown;
+    private readonly Action<RemoteOsKind> _onSwitchDualBoot;
     private readonly Action _onToggleBridge;
     private readonly Action _onCopyApiUrl;
     private readonly Action _onCopyOpenCode;
@@ -31,6 +38,7 @@ public partial class TrayMenuWindow : Window
     private readonly Action _onOpenServices;
     private readonly Action _onRemoteDesktop;
     private readonly Action _onQuit;
+    private readonly RemoteOsKind _dualBootTargetOs;
     private bool _closing;
 
     public TrayMenuWindow(
@@ -38,6 +46,7 @@ public partial class TrayMenuWindow : Window
         Action onWake,
         Action onSleep,
         Action onShutdown,
+        Action<RemoteOsKind> onSwitchDualBoot,
         Action onToggleBridge,
         Action onCopyApiUrl,
         Action onCopyOpenCode,
@@ -51,6 +60,7 @@ public partial class TrayMenuWindow : Window
         _onWake = onWake;
         _onSleep = onSleep;
         _onShutdown = onShutdown;
+        _onSwitchDualBoot = onSwitchDualBoot;
         _onToggleBridge = onToggleBridge;
         _onCopyApiUrl = onCopyApiUrl;
         _onCopyOpenCode = onCopyOpenCode;
@@ -58,6 +68,7 @@ public partial class TrayMenuWindow : Window
         _onOpenServices = onOpenServices;
         _onRemoteDesktop = onRemoteDesktop;
         _onQuit = onQuit;
+        _dualBootTargetOs = snap.DualBootTargetOs;
 
         ApplySnapshot(snap);
     }
@@ -66,6 +77,9 @@ public partial class TrayMenuWindow : Window
     {
         PcTitleText.Text = $"{snap.DisplayName} · {snap.PcStatusLabel}";
         PcMetaText.Text = string.IsNullOrWhiteSpace(snap.HostIp) ? "Not configured" : snap.HostIp;
+        PcTransportBadgeText.Text = string.IsNullOrWhiteSpace(snap.OsTransportBadge) ? "LAN · SSH" : snap.OsTransportBadge;
+        PcTransportBadge.Background = (Brush)Application.Current.Resources[snap.UsingAgent ? "OnlineBgBrush" : "ChipFillBrush"];
+        PcTransportBadgeText.Foreground = (Brush)Application.Current.Resources[snap.UsingAgent ? "OnlineAccentBrush" : "ChipTextBrush"];
 
         string pcDotHex = snap.PcState switch
         {
@@ -80,6 +94,21 @@ public partial class TrayMenuWindow : Window
         WakeBtn.IsEnabled = !snap.IsPowerBusy;
         SleepBtn.IsEnabled = remoteOnline;
         ShutdownBtn.IsEnabled = remoteOnline;
+
+        if (snap.CanSwitchDualBoot && snap.DualBootTargetOs != RemoteOsKind.Auto && !string.IsNullOrWhiteSpace(snap.DualBootSwitchLabel))
+        {
+            DualBootSwitchBtn.Visibility = Visibility.Visible;
+            DualBootSwitchBtn.IsEnabled = remoteOnline;
+            DualBootSwitchLabel.Text = snap.DualBootSwitchLabel;
+            DualBootSwitchIcon.Text = snap.DualBootTargetOs == RemoteOsKind.Linux ? "\uE756" : "\uE7F4";
+        }
+        else
+        {
+            DualBootSwitchBtn.Visibility = Visibility.Collapsed;
+        }
+
+        RemoteDesktopMenuIcon.Text = snap.QuickLaunchIsSshTerminal ? "\uE756" : "\uE8AF";
+        RemoteDesktopMenuLabel.Text = snap.QuickLaunchIsSshTerminal ? "Open SSH Terminal" : "Launch Remote Desktop";
 
         BridgeRouteText.Text = snap.BridgeSubtitle;
         bool bridgeActive = snap.BridgeState is BridgeState.TunnelOnly or BridgeState.Ready;
@@ -194,6 +223,7 @@ public partial class TrayMenuWindow : Window
     private void OnWakeClick(object sender, RoutedEventArgs e) { CloseSafely(); _onWake(); }
     private void OnSleepClick(object sender, RoutedEventArgs e) { CloseSafely(); _onSleep(); }
     private void OnShutdownClick(object sender, RoutedEventArgs e) { CloseSafely(); _onShutdown(); }
+    private void OnSwitchDualBootClick(object sender, RoutedEventArgs e) { CloseSafely(); _onSwitchDualBoot(_dualBootTargetOs); }
     private void OnToggleBridgeClick(object sender, RoutedEventArgs e) { CloseSafely(); _onToggleBridge(); }
     private void OnCopyApiUrlClick(object sender, RoutedEventArgs e) { CloseSafely(); _onCopyApiUrl(); }
     private void OnCopyOpenCodeClick(object sender, RoutedEventArgs e) { CloseSafely(); _onCopyOpenCode(); }

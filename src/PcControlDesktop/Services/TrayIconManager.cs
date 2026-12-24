@@ -19,6 +19,7 @@ public sealed class TrayIconManager : IDisposable
     public event Action? WakeRequested;
     public event Action? SleepRequested;
     public event Action? ShutdownRequested;
+    public event Action<RemoteOsKind>? SwitchDualBootRequested;
     public event Action? ToggleBridgeRequested;
     public event Action? CopyApiUrlRequested;
     public event Action? CopyOpenCodeRequested;
@@ -130,6 +131,7 @@ public sealed class TrayIconManager : IDisposable
                 onWake: () => WakeRequested?.Invoke(),
                 onSleep: () => SleepRequested?.Invoke(),
                 onShutdown: () => ShutdownRequested?.Invoke(),
+                onSwitchDualBoot: targetOs => SwitchDualBootRequested?.Invoke(targetOs),
                 onToggleBridge: () => ToggleBridgeRequested?.Invoke(),
                 onCopyApiUrl: () => CopyApiUrlRequested?.Invoke(),
                 onCopyOpenCode: () => CopyOpenCodeRequested?.Invoke(),

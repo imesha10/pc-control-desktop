@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using PcControl.Protocol;
 using PcControlDesktop.Models;
 
 namespace PcControlDesktop.Services;
@@ -99,6 +100,13 @@ public sealed class PowerController
 
     private static readonly ConcurrentDictionary<string, RemoteOsKind> OsCache = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly AgentClient _agentClient;
+
+    public PowerController(AgentClient? agentClient = null)
+    {
+        _agentClient = agentClient ?? AgentClient.Shared;
+    }
+
     public static void ClearOsCache(string? sshTarget = null)
     {
         if (string.IsNullOrWhiteSpace(sshTarget))
@@ -141,6 +149,22 @@ public sealed class PowerController
         if (profile.RuntimeDetectedOs != RemoteOsKind.Auto)
             return profile.RuntimeDetectedOs;
 
+        if (profile.UseAgent)
+        {
+            var infoRes = await _agentClient.GetInfoAsync(profile, ct, timeoutMs: 2500);
+            if (infoRes.Success && infoRes.Info is not null)
+            {
+                RemoteOsKind agentOs = PcProfile.ParseOsKind(infoRes.Info.OsKind);
+                if (agentOs != RemoteOsKind.Auto)
+                {
+                    profile.RuntimeDetectedOs = agentOs;
+                    if (!string.IsNullOrWhiteSpace(profile.EffectiveSshTarget))
+                        OsCache[profile.EffectiveSshTarget] = agentOs;
+                    return agentOs;
+                }
+            }
+        }
+
         string target = profile.EffectiveSshTarget;
         if (string.IsNullOrWhiteSpace(target))
             return RemoteOsKind.Windows;
@@ -154,7 +178,7 @@ public sealed class PowerController
         // Fast SSH banner sniff first (no shell execution cost)
         if (profile.IsNetworkConfigured)
         {
-            var (ok, _, banner) = await ProbeSshPortAsync(profile.HostIp.Trim(), profile.SshPort, 1200, ct);
+            var (ok, _, banner) = await ProbeSshPortAsync(profile.HostIp.Trim(), profile.SshPort, 1200, ct, allowEmptyBannerRetry: true);
             if (ok)
             {
                 var bannerOs = DetectOsFromSshBanner(banner);
@@ -183,6 +207,23 @@ public sealed class PowerController
         return RemoteOsKind.Windows;
     }
 
+    private static void TryRecordOsCache(PcProfile profile, RemoteOsKind detectedOs)
+    {
+        if (detectedOs == RemoteOsKind.Auto)
+            return;
+
+        // Guard against OsCache poisoning on dual-boot hosts when the opposite OS is booted on the same IP
+        if (profile.OsKind != RemoteOsKind.Auto && detectedOs != profile.OsKind)
+            return;
+
+        if (profile.OsKind == RemoteOsKind.Auto)
+            profile.RuntimeDetectedOs = detectedOs;
+
+        string target = profile.EffectiveSshTarget;
+        if (!string.IsNullOrWhiteSpace(target))
+            OsCache[target] = detectedOs;
+    }
+
     public async Task<ProbeResult> CheckStatusAsync(PcProfile profile, CancellationToken ct, bool fastOfflineProbe = false)
     {
         if (!profile.IsNetworkConfigured)
@@ -190,11 +231,57 @@ public sealed class PowerController
 
         string host = profile.HostIp.Trim();
 
+        // Agent-first status probe when paired and Agent mode is active
+        if (profile.UseAgent)
+        {
+            if (fastOfflineProbe)
+            {
+                Task<ProbeResult> agentTask = _agentClient.CheckStatusAsync(profile, ct, 550, fastOfflineProbe: true);
+                Task<(bool Ok, long LatencyMs)> pingTask = SendFastPingAsync(host, 450, ct);
+                await Task.WhenAll(agentTask, pingTask);
+
+                ProbeResult agentProbe = await agentTask;
+                if (agentProbe.State == PcState.Online)
+                {
+                    TryRecordOsCache(profile, agentProbe.BannerOs);
+                    return agentProbe;
+                }
+
+                if (profile.ConnectionMode == HostConnectionMode.Auto && profile.IsSshConfigured)
+                {
+                    var (sshOk, sshMs, sshBanner) = await ProbeSshPortAsync(host, profile.SshPort, 550, ct, allowEmptyBannerRetry: false);
+                    if (sshOk)
+                    {
+                        RemoteOsKind bannerOs = DetectOsFromSshBanner(sshBanner);
+                        TryRecordOsCache(profile, bannerOs);
+                        return new ProbeResult(PcState.Online, sshMs, bannerOs, sshBanner);
+                    }
+                }
+
+                var (fastPingOk, pingMs) = await pingTask;
+                return fastPingOk ? new ProbeResult(PcState.Booting, pingMs) : new ProbeResult(PcState.Offline);
+            }
+
+            ProbeResult probe = await _agentClient.CheckStatusAsync(profile, ct, 1500, fastOfflineProbe: false);
+            if (probe.State == PcState.Online)
+            {
+                TryRecordOsCache(profile, probe.BannerOs);
+                return probe;
+            }
+
+            // In Auto mode, gracefully fall back to SSH probe if Agent is stopped/unreachable
+            if (profile.ConnectionMode != HostConnectionMode.Auto || !profile.IsSshConfigured)
+            {
+                var (agentPingOk, agentPingMs) = await SendFastPingAsync(host, 800, ct);
+                return agentPingOk ? new ProbeResult(PcState.Booting, agentPingMs) : new ProbeResult(PcState.Offline);
+            }
+        }
+
         if (fastOfflineProbe)
         {
             // During Sleep/Shutdown/Restart transitions, probe TCP and ICMP in parallel with tight timeouts
             // so going offline is confirmed in ~550ms instead of serial 1200ms + 800ms = 2000ms.
-            Task<(bool Ok, long? LatencyMs, string Banner)> tcpTask = ProbeSshPortAsync(host, profile.SshPort, 550, ct);
+            Task<(bool Ok, long? LatencyMs, string Banner)> tcpTask = ProbeSshPortAsync(host, profile.SshPort, 550, ct, allowEmptyBannerRetry: false);
             Task<(bool Ok, long LatencyMs)> pingTask = SendFastPingAsync(host, 450, ct);
             await Task.WhenAll(tcpTask, pingTask);
 
@@ -202,8 +289,7 @@ public sealed class PowerController
             if (fastTcpOk)
             {
                 RemoteOsKind bannerOs = DetectOsFromSshBanner(fastBanner);
-                if (bannerOs != RemoteOsKind.Auto && !string.IsNullOrWhiteSpace(profile.EffectiveSshTarget))
-                    OsCache[profile.EffectiveSshTarget] = bannerOs;
+                TryRecordOsCache(profile, bannerOs);
                 return new ProbeResult(PcState.Online, fastLatency, bannerOs, fastBanner);
             }
 
@@ -212,12 +298,11 @@ public sealed class PowerController
         }
 
         // 1. Check SSH TCP port first — proves OS & sshd are ready, records latency, and sniffs OS banner
-        var (tcpOk, latencyMs, banner) = await ProbeSshPortAsync(host, profile.SshPort, 1200, ct);
+        var (tcpOk, latencyMs, banner) = await ProbeSshPortAsync(host, profile.SshPort, 1200, ct, allowEmptyBannerRetry: true);
         if (tcpOk)
         {
             RemoteOsKind bannerOs = DetectOsFromSshBanner(banner);
-            if (bannerOs != RemoteOsKind.Auto && !string.IsNullOrWhiteSpace(profile.EffectiveSshTarget))
-                OsCache[profile.EffectiveSshTarget] = bannerOs;
+            TryRecordOsCache(profile, bannerOs);
             return new ProbeResult(PcState.Online, latencyMs, bannerOs, banner);
         }
 
@@ -410,6 +495,9 @@ fi
 
     public async Task<CommandResult> SleepAsync(PcProfile profile, bool unloadGpuVramOnLinux, CancellationToken ct)
     {
+        if (profile.UseAgent)
+            return await _agentClient.SleepAsync(profile, unloadGpuVramOnLinux, ct);
+
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string script = BuildLinuxSleepScript(unloadGpuVramOnLinux);
@@ -529,6 +617,9 @@ fi
 
     public async Task<CommandResult> ShutdownAsync(PcProfile profile, CancellationToken ct)
     {
+        if (profile.UseAgent)
+            return await _agentClient.ShutdownAsync(profile, ct);
+
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string preflight = BuildLinuxSudoSystemctlPreflight("poweroff");
@@ -554,6 +645,9 @@ echo "Full poweroff command sent (Linux)."
 
     public async Task<CommandResult> RestartAsync(PcProfile profile, CancellationToken ct)
     {
+        if (profile.UseAgent)
+            return await _agentClient.RestartAsync(profile, ct);
+
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string preflight = BuildLinuxSudoSystemctlPreflight("reboot");
@@ -594,6 +688,256 @@ echo 'Rebooting into {esc}...'
         return await RunRemoteBashOutcomeAsync(profile, script, 14, $"Rebooting into '{cleaned}'…", ct);
     }
 
+    // -------------------------------------------------------------------------
+    // UEFI Sticky Boot Control (Agent-First + Linux efibootmgr / Windows bcdedit SSH Fallback)
+    // -------------------------------------------------------------------------
+
+    public async Task<BootQueryResult> QueryBootStateAsync(PcProfile profile, CancellationToken ct)
+    {
+        if (profile.UseAgent)
+            return await _agentClient.GetBootStateAsync(profile, ct);
+
+        if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            const string bash = """
+efi="$(command -v efibootmgr 2>/dev/null || echo /usr/bin/efibootmgr)"
+can_mod="0"
+if [ "$(id -u)" -eq 0 ] || sudo -n "$efi" --version >/dev/null 2>&1 || sudo -n true >/dev/null 2>&1 || sudo -n -l 2>/dev/null | grep -Eq 'NOPASSWD:.*(ALL|/efibootmgr)'; then
+  can_mod="1"
+fi
+echo "CAN_MODIFY=$can_mod"
+echo "---EFIBOOTMGR---"
+"$efi" -v 2>&1 || true
+""";
+            var (lOk, lOut, lErr) = await RunRemoteBashAsync(profile, bash, 12, ct);
+            if (!lOk)
+                return new BootQueryResult(false, lErr, null);
+
+            bool canMod = lOut.Contains("CAN_MODIFY=1", StringComparison.Ordinal);
+            const string marker = "---EFIBOOTMGR---";
+            int idx = lOut.IndexOf(marker, StringComparison.Ordinal);
+            string efiRaw = idx >= 0 ? lOut[(idx + marker.Length)..].Trim() : lOut;
+
+            var state = BootOrderParser.ParseEfiBootMgr(efiRaw, ProtocolConstants.OsLinux);
+            state.CanModifyBootOrder = state.IsUefi && canMod;
+            if (!state.IsUefi)
+                state.SetupHint = "UEFI NVRAM variables are unavailable on this Linux host (or efibootmgr is not installed).";
+            else if (!canMod)
+                state.SetupHint = "Install PcControlAgent or configure passwordless sudo for efibootmgr to switch the sticky UEFI boot default.";
+
+            return new BootQueryResult(true, "UEFI boot state refreshed.", state);
+        }
+
+        const string ps = """
+$ProgressPreference = 'SilentlyContinue'
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$out = (& bcdedit.exe /enum firmware 2>&1) -join "`n"
+$code = $LASTEXITCODE
+Write-Output "IS_ADMIN=$isAdmin"
+Write-Output "EXIT_CODE=$code"
+Write-Output "---BCDEDIT---"
+Write-Output $out
+""";
+        var (wOk, wOut, wErr) = await RunRemotePowerShellAsync(profile, ps, 14, ct);
+        if (!wOk)
+            return new BootQueryResult(false, wErr, null);
+
+        bool isAdmin = wOut.Contains("IS_ADMIN=True", StringComparison.OrdinalIgnoreCase);
+        bool exitZero = wOut.Contains("EXIT_CODE=0", StringComparison.Ordinal);
+        const string bcdMarker = "---BCDEDIT---";
+        int bIdx = wOut.IndexOf(bcdMarker, StringComparison.Ordinal);
+        string bcdRaw = bIdx >= 0 ? wOut[(bIdx + bcdMarker.Length)..].Trim() : wOut;
+
+        var winState = BootOrderParser.ParseBcdEditFirmware(bcdRaw, ProtocolConstants.OsWindows);
+        winState.CanModifyBootOrder = winState.IsUefi && isAdmin && exitZero;
+        if (!winState.IsUefi)
+            winState.SetupHint = isAdmin
+                ? "UEFI firmware boot entries were not detected on this Windows host."
+                : "Administrator privileges (or PcControlAgent service) are required to read/modify UEFI firmware boot order.";
+        else if (!winState.CanModifyBootOrder)
+            winState.SetupHint = "Administrator privileges (or PcControlAgent service) are required to modify UEFI firmware boot order.";
+
+        return new BootQueryResult(true, "UEFI boot state refreshed.", winState);
+    }
+
+    public Task<BootSwitchResult> SwitchBootOsAsync(
+        PcProfile profile,
+        RemoteOsKind targetOs,
+        string? targetId = null,
+        bool sticky = true,
+        bool reboot = true,
+        CancellationToken ct = default)
+        => SwitchBootOsAsync(
+            profile,
+            targetOs == RemoteOsKind.Auto ? string.Empty : targetOs.ToString(),
+            targetId,
+            sticky,
+            reboot,
+            ct);
+
+    public async Task<BootSwitchResult> SwitchBootOsAsync(
+        PcProfile profile,
+        string targetOs,
+        string? targetId = null,
+        bool sticky = true,
+        bool reboot = true,
+        CancellationToken ct = default)
+    {
+        if (profile.UseAgent)
+            return await _agentClient.SwitchBootOsAsync(profile, targetOs, targetId, sticky, reboot, ct);
+
+        var query = await QueryBootStateAsync(profile, ct);
+        if (!query.Success || query.BootState is null)
+            return new BootSwitchResult(false, string.IsNullOrWhiteSpace(query.Message) ? "Could not query UEFI boot order." : query.Message, null);
+
+        BootStateInfo current = query.BootState;
+        if (!current.IsUefi)
+            return new BootSwitchResult(false, string.IsNullOrWhiteSpace(current.SetupHint) ? "Host is not using UEFI firmware." : current.SetupHint, current);
+
+        UefiBootEntry? target = BootOrderParser.ResolveTargetEntry(current, targetOs, targetId);
+        if (target is null)
+            return new BootSwitchResult(false, $"Could not find a UEFI boot entry matching '{(string.IsNullOrWhiteSpace(targetId) ? targetOs : targetId)}'.", current);
+
+        if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string cleanId = target.Id.Trim().ToUpperInvariant();
+            if (!Regex.IsMatch(cleanId, @"^[0-9A-F]{4}$"))
+                return new BootSwitchResult(false, $"Invalid Linux UEFI boot ID '{target.Id}'.", current);
+
+            string newOrder = BootOrderParser.BuildNewEfiBootOrder(current.BootOrder, cleanId);
+            if (!Regex.IsMatch(newOrder, @"^[0-9A-F]{4}(,[0-9A-F]{4})*$"))
+                return new BootSwitchResult(false, $"Computed invalid UEFI BootOrder '{newOrder}'.", current);
+
+            string stickyFlag = sticky ? "1" : "0";
+            string rebootFlag = reboot ? "1" : "0";
+            string script = $@"
+set -euo pipefail
+efi=""$(command -v efibootmgr 2>/dev/null || echo /usr/bin/efibootmgr)""
+if [ '{stickyFlag}' = '1' ]; then
+  sudo -n ""$efi"" -N >/dev/null 2>&1 || true
+  sudo -n ""$efi"" -o '{newOrder}' >/dev/null
+  if command -v grub-set-default >/dev/null 2>&1; then
+    sudo -n grub-set-default 0 >/dev/null 2>&1 || true
+  fi
+  verify_out=""$(""$efi"" -v)""
+  first_id=""$(printf '%s\n' ""$verify_out"" | awk '/^BootOrder:/ {{ sub(/^BootOrder:[[:space:]]*/, """"); print; exit }}' | cut -d',' -f1 | tr -d ' \r\n' | tr '[:lower:]' '[:upper:]')""
+  if [ ""$first_id"" != '{cleanId}' ]; then
+    echo ""Failed to verify sticky UEFI BootOrder (expected {cleanId} first, got '$first_id')."" >&2
+    exit 1
+  fi
+else
+  sudo -n ""$efi"" -n '{cleanId}' >/dev/null
+  verify_out=""$(""$efi"" -v)""
+fi
+echo ""---EFIBOOTMGR---""
+printf '%s\n' ""$verify_out""
+if [ '{rebootFlag}' = '1' ]; then
+{LinuxInBandKeepAwakeCleanup}
+  setsid sh -c 'sleep 0.4; sudo -n /usr/bin/systemctl reboot -i' >/dev/null 2>&1 </dev/null &
+fi
+";
+            var (lOk, lOut, lErr) = await RunRemoteBashAsync(profile, script, 18, ct);
+            if (!lOk)
+                return new BootSwitchResult(false, lErr, current);
+
+            const string marker = "---EFIBOOTMGR---";
+            int idx = lOut.IndexOf(marker, StringComparison.Ordinal);
+            string efiRaw = idx >= 0 ? lOut[(idx + marker.Length)..].Trim() : string.Empty;
+            var updated = string.IsNullOrWhiteSpace(efiRaw)
+                ? current
+                : BootOrderParser.ParseEfiBootMgr(efiRaw, ProtocolConstants.OsLinux);
+            updated.CanModifyBootOrder = true;
+
+            string actionMsg = sticky
+                ? (reboot ? $"Sticky UEFI default set to '{target.Label}' — rebooting…" : $"Sticky UEFI default set to '{target.Label}'.")
+                : (reboot ? $"Next boot set to '{target.Label}' — rebooting…" : $"Next boot set to '{target.Label}'.");
+            return new BootSwitchResult(true, actionMsg, updated);
+        }
+        else
+        {
+            string cleanId = target.Id.Trim();
+            if (!Regex.IsMatch(cleanId, @"^\{[A-Za-z0-9\-]+\}$"))
+                return new BootSwitchResult(false, $"Invalid Windows BCD firmware ID '{target.Id}'.", current);
+
+            string idEsc = EscapePsSingleQuoted(cleanId);
+            string stickyBool = sticky ? "$true" : "$false";
+            string rebootBool = reboot ? "$true" : "$false";
+            string ps = $@"
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+$targetId = '{idEsc}'
+$sticky = {stickyBool}
+$doReboot = {rebootBool}
+if ($sticky) {{
+    $null = & bcdedit.exe /deletevalue '{{fwbootmgr}}' bootsequence 2>&1
+    $setOut = (& bcdedit.exe /set '{{fwbootmgr}}' displayorder $targetId /addfirst 2>&1) -join ""`n""
+    if ($LASTEXITCODE -ne 0) {{
+        Write-Error (""bcdedit /set displayorder failed (exit $LASTEXITCODE): "" + $setOut.Trim())
+        exit 1
+    }}
+    $fwCheck = (& bcdedit.exe /enum '{{fwbootmgr}}' 2>&1) -join ""`n""
+    if ($LASTEXITCODE -ne 0) {{
+        Write-Error (""bcdedit /enum {{fwbootmgr}} failed (exit $LASTEXITCODE): "" + $fwCheck.Trim())
+        exit 1
+    }}
+    $m = [regex]::Match($fwCheck, 'displayorder\s+(\{{[^}}]+\}})', 'IgnoreCase')
+    if (-not $m.Success -or ($m.Groups[1].Value.Trim() -ine $targetId)) {{
+        Write-Error ""Failed to verify sticky UEFI displayorder (expected $targetId first).""
+        exit 1
+    }}
+}} else {{
+    $setOut = (& bcdedit.exe /set '{{fwbootmgr}}' bootsequence $targetId 2>&1) -join ""`n""
+    if ($LASTEXITCODE -ne 0) {{
+        Write-Error (""bcdedit /set bootsequence failed (exit $LASTEXITCODE): "" + $setOut.Trim())
+        exit 1
+    }}
+}}
+$fullOut = (& bcdedit.exe /enum firmware 2>&1) -join ""`n""
+Write-Output '---BCDEDIT---'
+Write-Output $fullOut
+if ($doReboot) {{
+    $null = & shutdown.exe /r /t 2 2>&1
+}}
+";
+            var (wOk, wOut, wErr) = await RunRemotePowerShellAsync(profile, ps, 20, ct);
+            if (!wOk)
+                return new BootSwitchResult(false, wErr, current);
+
+            const string bcdMarker = "---BCDEDIT---";
+            int bIdx = wOut.IndexOf(bcdMarker, StringComparison.Ordinal);
+            string bcdRaw = bIdx >= 0 ? wOut[(bIdx + bcdMarker.Length)..].Trim() : string.Empty;
+            var updated = string.IsNullOrWhiteSpace(bcdRaw)
+                ? current
+                : BootOrderParser.ParseBcdEditFirmware(bcdRaw, ProtocolConstants.OsWindows);
+            updated.CanModifyBootOrder = true;
+
+            string actionMsg = sticky
+                ? (reboot ? $"Sticky UEFI default set to '{target.Label}' — rebooting…" : $"Sticky UEFI default set to '{target.Label}'.")
+                : (reboot ? $"Next boot set to '{target.Label}' — rebooting…" : $"Next boot set to '{target.Label}'.");
+            return new BootSwitchResult(true, actionMsg, updated);
+        }
+    }
+
+    public async Task<CommandResult> TestAgentConnectionAsync(PcProfile profile, CancellationToken ct)
+    {
+        if (!profile.IsAgentPaired)
+            return new CommandResult(false, "This host is not paired with PC Control Agent yet.");
+
+        var res = await _agentClient.GetInfoAsync(profile, ct, timeoutMs: 6000);
+        if (res.Success && res.Info is not null)
+        {
+            RemoteOsKind os = PcProfile.ParseOsKind(res.Info.OsKind);
+            TryRecordOsCache(profile, os);
+            string latencyNote = res.LatencyMs.HasValue ? $" · {res.LatencyMs.Value} ms" : string.Empty;
+            return new CommandResult(true,
+                $"PC Control Agent v{res.Info.AgentVersion} verified ({res.Info.OsKind}{latencyNote})!",
+                $"TLS 1.3 pinned · {res.Info.Hostname}");
+        }
+
+        return new CommandResult(false, string.IsNullOrWhiteSpace(res.Error) ? "Agent connection failed." : res.Error);
+    }
+
     public async Task<CommandResult> TestSshConnectionAsync(PcProfile profile, CancellationToken ct)
     {
         var (ok, stdOut, err) = await RunSshRawAsync(profile, "echo PC_CONTROL_SSH_OK && (uname -s 2>/dev/null || echo Windows)", 10, ct);
@@ -602,11 +946,7 @@ echo 'Rebooting into {esc}...'
             RemoteOsKind os = stdOut.Contains("Linux", StringComparison.OrdinalIgnoreCase)
                 ? RemoteOsKind.Linux
                 : (stdOut.Contains("Windows", StringComparison.OrdinalIgnoreCase) ? RemoteOsKind.Windows : RemoteOsKind.Auto);
-            if (os != RemoteOsKind.Auto)
-            {
-                OsCache[profile.EffectiveSshTarget] = os;
-                profile.RuntimeDetectedOs = os;
-            }
+            TryRecordOsCache(profile, os);
             string osNote = os != RemoteOsKind.Auto ? $" ({os})" : string.Empty;
             return new CommandResult(true, $"SSH connection to '{profile.EffectiveSshTarget}' verified{osNote}!");
         }
@@ -617,6 +957,37 @@ echo 'Rebooting into {esc}...'
         PcProfile profile,
         CancellationToken ct)
     {
+        if (profile.UseAgent)
+        {
+            var agentRes = await _agentClient.GetInfoAsync(profile, ct, timeoutMs: 8000);
+            if (!agentRes.Success || agentRes.Info is null)
+                return (false, null, string.IsNullOrWhiteSpace(agentRes.Error) ? "Could not fetch host info from Agent." : agentRes.Error);
+
+            var ai = agentRes.Info;
+            if (string.IsNullOrWhiteSpace(ai.MacAddress))
+                return (false, null, "Agent did not report a network MAC address.");
+
+            string ip = !string.IsNullOrWhiteSpace(ai.PrimaryIp) ? ai.PrimaryIp.Trim() : profile.HostIp.Trim();
+            int prefix = ai.PrefixLength is >= 0 and <= 32 ? ai.PrefixLength : 24;
+            string formattedMac = WakeOnLanMath.FormatMacAddress(ai.MacAddress);
+            string broadcast = !string.IsNullOrWhiteSpace(ai.BroadcastAddress)
+                ? ai.BroadcastAddress.Trim()
+                : (WakeOnLanMath.CalculateBroadcastAddress(ip, prefix) ?? string.Empty);
+
+            var netInfo = new RemoteNetworkInfo
+            {
+                MacAddress = formattedMac,
+                IpAddress = ip,
+                PrefixLength = prefix,
+                BroadcastAddress = broadcast,
+                AdapterName = ai.AdapterName ?? string.Empty,
+                AdapterDescription = ai.AdapterDescription ?? string.Empty,
+                ComputerName = ai.Hostname ?? string.Empty
+            };
+
+            string adapterLabel = string.IsNullOrWhiteSpace(netInfo.AdapterName) ? "Agent" : netInfo.AdapterName;
+            return (true, netInfo, $"Detected MAC {netInfo.MacAddress} ({adapterLabel}).");
+        }
         if (await ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string targetEsc = EscapeBashSingleQuoted(profile.HostIp?.Trim() ?? string.Empty);
@@ -1148,14 +1519,51 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             .Replace("_x000D_", "\r", StringComparison.Ordinal)
             .Replace("_x0009_", " ", StringComparison.Ordinal);
 
-    private static async Task<(bool Ok, long? LatencyMs, string Banner)> ProbeSshPortAsync(string host, int port, int timeoutMs, CancellationToken ct)
+    private static async Task<(bool Ok, long? LatencyMs, string Banner)> ProbeSshPortAsync(
+        string host,
+        int port,
+        int timeoutMs,
+        CancellationToken ct,
+        bool allowEmptyBannerRetry = true)
+    {
+        var first = await ProbeSshPortOnceAsync(host, port, timeoutMs, allowEmptyBannerRetry ? 1500 : 550, ct);
+        if (!first.Ok || !string.IsNullOrEmpty(first.Banner) || !allowEmptyBannerRetry)
+            return first;
+
+        // Dual-boot / sshd-warmup empty-banner retry: if TCP connected but sshd hadn't flushed its
+        // banner line yet, retry once after a short pause so OS identification stays reliable.
+        try
+        {
+            await Task.Delay(250, ct);
+            var retry = await ProbeSshPortOnceAsync(host, port, timeoutMs, 1500, ct);
+            if (retry.Ok && !string.IsNullOrEmpty(retry.Banner))
+                return retry;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Keep initial open-port result
+        }
+
+        return first;
+    }
+
+    private static async Task<(bool Ok, long? LatencyMs, string Banner)> ProbeSshPortOnceAsync(
+        string host,
+        int port,
+        int connectTimeoutMs,
+        int bannerTimeoutMs,
+        CancellationToken ct)
     {
         try
         {
             var sw = Stopwatch.StartNew();
             using var client = new TcpClient();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(timeoutMs);
+            timeoutCts.CancelAfter(connectTimeoutMs);
             await client.ConnectAsync(host, port, timeoutCts.Token);
             sw.Stop();
             long latency = Math.Max(1, sw.ElapsedMilliseconds);
@@ -1164,16 +1572,32 @@ if (-not $adapter -or [string]::IsNullOrWhiteSpace($adapter.MacAddress)) {{
             try
             {
                 using var bannerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                bannerCts.CancelAfter(450);
+                bannerCts.CancelAfter(bannerTimeoutMs);
                 NetworkStream stream = client.GetStream();
                 byte[] buf = new byte[256];
-                int read = await stream.ReadAsync(buf.AsMemory(0, buf.Length), bannerCts.Token);
-                if (read > 0)
+                int total = 0;
+
+                // Read until newline '\n' or buffer full so fragmented SSH banners are never truncated
+                while (total < buf.Length)
                 {
-                    banner = Encoding.ASCII.GetString(buf, 0, read)
+                    int read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), bannerCts.Token);
+                    if (read <= 0)
+                        break;
+                    total += read;
+                    if (Array.IndexOf(buf, (byte)'\n', total - read, read) >= 0)
+                        break;
+                }
+
+                if (total > 0)
+                {
+                    banner = Encoding.ASCII.GetString(buf, 0, total)
                         .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                         .FirstOrDefault() ?? string.Empty;
                 }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {

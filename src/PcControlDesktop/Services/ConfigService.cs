@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using PcControl.Protocol;
 using PcControlDesktop.Models;
 
 namespace PcControlDesktop.Services;
@@ -126,7 +127,8 @@ public static class ConfigImportExport
                     enabled = f.Enabled
                 }).ToList(),
                 autoReconnect = config.Bridge.AutoReconnect,
-                autoConnectOnLaunch = config.Bridge.AutoConnectOnLaunch
+                autoConnectOnLaunch = config.Bridge.AutoConnectOnLaunch,
+                autoConnectOnOnline = config.Bridge.AutoConnectOnOnline
             },
             display = new
             {
@@ -143,6 +145,7 @@ public static class ConfigImportExport
                 autoKeepAwakeWithBridge = config.KeepAwake.AutoKeepAwakeWithBridge,
                 unloadVramBeforeLinuxSleep = config.KeepAwake.UnloadVramBeforeLinuxSleep
             },
+            autoSwitchDualBoot = config.AutoSwitchDualBoot,
             themeMode = androidTheme
         };
 
@@ -226,7 +229,14 @@ public static class ConfigImportExport
                     if (br.Forwards.Count > 0) result.Bridge.Forwards = br.Forwards;
                     result.Bridge.AutoReconnect = br.AutoReconnect;
                     result.Bridge.AutoConnectOnLaunch = br.AutoConnectOnLaunch;
+                    result.Bridge.AutoConnectOnOnline = br.AutoConnectOnOnline;
                 }
+            }
+
+            if (TryGetPropertyCI(root, "autoSwitchDualBoot", out JsonElement asdbEl) &&
+                (asdbEl.ValueKind == JsonValueKind.True || asdbEl.ValueKind == JsonValueKind.False))
+            {
+                result.AutoSwitchDualBoot = asdbEl.GetBoolean();
             }
 
             if (TryGetPropertyCI(root, "display", out JsonElement dispEl) && dispEl.ValueKind == JsonValueKind.Object)
@@ -521,11 +531,19 @@ public sealed class ConfigService
                 h.Bridge.Forwards ??= [];
             h.Display ??= new DisplaySettings();
             h.KeepAwake ??= new KeepAwakeSettings();
+            h.Profile.Agent ??= new AgentConnectionConfig();
+            if (h.Profile.Agent.Port is <= 0 or > 65535) h.Profile.Agent.Port = ProtocolConstants.DefaultAgentPort;
+            if (!string.IsNullOrWhiteSpace(h.Profile.Agent.TlsThumbprint))
+                h.Profile.Agent.TlsThumbprint = AgentConnectionConfig.NormalizeThumbprint(h.Profile.Agent.TlsThumbprint);
             if (h.Profile.SshPort is <= 0 or > 65535) h.Profile.SshPort = 22;
             if (h.Profile.WolPort is <= 0 or > 65535) h.Profile.WolPort = 9;
             if (h.Profile.WakeTimeoutSeconds is < 10 or > 300) h.Profile.WakeTimeoutSeconds = 60;
         }
 
+        config.Profile.Agent ??= new AgentConnectionConfig();
+        if (config.Profile.Agent.Port is <= 0 or > 65535) config.Profile.Agent.Port = ProtocolConstants.DefaultAgentPort;
+        if (!string.IsNullOrWhiteSpace(config.Profile.Agent.TlsThumbprint))
+            config.Profile.Agent.TlsThumbprint = AgentConnectionConfig.NormalizeThumbprint(config.Profile.Agent.TlsThumbprint);
         if (config.Profile.SshPort is <= 0 or > 65535) config.Profile.SshPort = 22;
         if (config.Profile.WolPort is <= 0 or > 65535) config.Profile.WolPort = 9;
         if (config.Profile.WakeTimeoutSeconds is < 10 or > 300) config.Profile.WakeTimeoutSeconds = 60;

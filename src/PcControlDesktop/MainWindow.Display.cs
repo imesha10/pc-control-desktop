@@ -72,7 +72,7 @@ public partial class MainWindow
             && _activeTab == 1
             && IsVisible
             && WindowState != WindowState.Minimized
-            && _config.Profile.IsSshConfigured;
+            && _config.Profile.IsControlConfigured;
 
         bool useTimer5s = eligible && _displayLiveMode == DisplayLivePollMode.Every5Seconds;
         bool useStream = eligible && _displayLiveMode is DisplayLivePollMode.Every1Second or DisplayLivePollMode.Every100Ms;
@@ -236,7 +236,7 @@ public partial class MainWindow
     {
         if (_demoMode || _displayLiveMode != DisplayLivePollMode.Every5Seconds || _activeTab != 1 || !IsVisible || WindowState == WindowState.Minimized)
             return;
-        if (_isDisplayBusy || _isDisplayLivePolling || _pcState != PcState.Online || !_config.Profile.IsSshConfigured)
+        if (_isDisplayBusy || _isDisplayLivePolling || _pcState != PcState.Online || !_config.Profile.IsControlConfigured)
             return;
 
         // First scan does full display topology + GPU info; subsequent 5s ticks use ultra-fast VRAM poll
@@ -268,9 +268,9 @@ public partial class MainWindow
     private async Task RefreshDisplayStatusAsync(bool quiet)
     {
         if (_isDisplayBusy || _demoMode) return;
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            if (!quiet) ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH Host Alias in Settings first.");
+            if (!quiet) ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings first.");
             return;
         }
 
@@ -316,9 +316,9 @@ public partial class MainWindow
     private async Task ExecuteSwitchDisplayModeAsync(DisplayModePreset target)
     {
         if (_isDisplayBusy || _demoMode) return;
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH Host Alias in Settings first.");
+            ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings first.");
             return;
         }
 
@@ -377,9 +377,9 @@ public partial class MainWindow
     private async Task ExecuteDisplayQuickToolAsync(string busyMsg, Func<CancellationToken, Task<CommandResult>> action)
     {
         if (_isDisplayBusy || _demoMode) return;
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH Host Alias in Settings first.");
+            ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings first.");
             return;
         }
 
@@ -506,7 +506,9 @@ public partial class MainWindow
         if (snap is null)
         {
             DisplayGpuNameText.Text = "Click Refresh to inspect GPU & displays";
-            DisplayVramSummaryText.Text = "Reads live VRAM usage, Virtual Display Driver, Explorer & Sunshine over SSH";
+            DisplayVramSummaryText.Text = _config.Profile.UseAgent
+                ? "Reads live VRAM usage, display topology & Sunshine via Agent TLS 1.3"
+                : "Reads live VRAM usage, Virtual Display Driver, Explorer & Sunshine over SSH";
             DisplayVramPctText.Text = "—";
             DisplayVramBar.Value = 0;
             DisplayVramUpdatedText.Text = "Dedicated · Sorted";
@@ -785,7 +787,7 @@ public partial class MainWindow
 
     private async void OnLinuxHeadlessBootToggleClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressInputEvents || _demoMode || _isDisplayBusy || !_config.Profile.IsSshConfigured) return;
+        if (_suppressInputEvents || _demoMode || _isDisplayBusy || !_config.Profile.IsControlConfigured) return;
         bool wantHeadless = DispLinuxHeadlessBootCheck.IsChecked == true;
         await ExecuteDisplayQuickToolAsync(
             wantHeadless ? "Setting default boot to multi-user.target…" : "Setting default boot to graphical.target…",

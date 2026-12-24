@@ -11,6 +11,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using PcControl.Protocol;
 using PcControlDesktop.Interop;
 using PcControlDesktop.Models;
 using PcControlDesktop.Services;
@@ -25,7 +26,8 @@ public partial class MainWindow : Window
     private readonly RemoteConsoleStreamService _consoleStreamService = new();
     private readonly RemoteDisplayController _displayController = new();
     private readonly RemoteKeepAwakeService _keepAwake = new();
-    private readonly SshTunnelService _tunnel = new();
+    private readonly BridgeTunnelRouter _tunnel = new();
+    private readonly AgentDiscoveryService _discovery = new();
     private readonly TrayIconManager _tray;
     private readonly DispatcherTimer _pollTimer;
     private readonly DispatcherTimer _displayPollTimer;
@@ -126,6 +128,8 @@ public partial class MainWindow : Window
         _tunnel.LogAdded += entry => Dispatcher.Invoke(() => AppendLog(entry));
         _keepAwake.StateChanged += () => Dispatcher.Invoke(RenderSleepGuardUi);
         _keepAwake.LogAdded += entry => Dispatcher.Invoke(() => AppendLog(entry));
+        _discovery.AgentDiscovered += OnLanAgentDiscovered;
+        _discovery.AgentsChanged += OnLanAgentsChanged;
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _pollTimer.Tick += async (_, _) =>
@@ -161,6 +165,7 @@ public partial class MainWindow : Window
 
         ApplyProfileToUi();
         RefreshHostSwitcherButton();
+        RenderDualBootSwitcherUi();
         SwitchTab(0);
         SwitchServicesSubTab(0);
         UpdateThemeSwatchSelection();
@@ -181,6 +186,7 @@ public partial class MainWindow : Window
                 return;
             }
 
+            _discovery.Start();
             await RefreshPowerStatusAsync(quiet: false, alsoRefreshServices: true);
             _pollTimer.Start();
 
@@ -231,6 +237,7 @@ public partial class MainWindow : Window
         UpdateServicesSubTabStyles();
         UpdateThemeSwatchSelection();
         ApplyPowerStateVisuals();
+        RenderDualBootSwitcherUi();
         RenderPinnedServicesOnHome();
         RenderWindowsServiceCards();
         RenderRemoteBrowserResults();
@@ -265,6 +272,12 @@ public partial class MainWindow : Window
         {
             if (_config.Profile.ConfirmShutdown && !IsVisible) RestoreFromTray();
             await ExecuteShutdownAsync();
+        });
+        _tray.SwitchDualBootRequested += targetOs => Dispatcher.BeginInvoke(async () =>
+        {
+            if (!IsVisible) RestoreFromTray();
+            SwitchTab(0);
+            await ExecuteDualBootSwitchAsync(targetOs, reboot: true);
         });
         _tray.ToggleBridgeRequested += () => Dispatcher.BeginInvoke(async () => await ToggleBridgeMasterAsync());
         _tray.CopyApiUrlRequested += () => Dispatcher.BeginInvoke(() => CopyToClipboard(GetPrimaryOpenAiUrl(), null));
@@ -328,6 +341,10 @@ public partial class MainWindow : Window
         _isQuitting = true;
 
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        _discovery.AgentDiscovered -= OnLanAgentDiscovered;
+        _discovery.AgentsChanged -= OnLanAgentsChanged;
+        _discovery.Stop();
+        _discovery.Dispose();
         _pollTimer.Stop();
         _displayPollTimer.Stop();
         StopDisplayStream();
@@ -402,11 +419,11 @@ public partial class MainWindow : Window
         UpdateNavTabStyles();
         UpdateDisplayPollingState();
 
-        if (index == 1 && !_displayLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsSshConfigured)
+        if (index == 1 && !_displayLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsControlConfigured && _bootedSiblingOs == RemoteOsKind.Auto)
         {
             _ = RefreshDisplayStatusAsync(quiet: true);
         }
-        else if (index == 2 && !_servicesLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsSshConfigured)
+        else if (index == 2 && !_servicesLoadedOnce && !_demoMode && _pcState == PcState.Online && _config.Profile.IsControlConfigured && _bootedSiblingOs == RemoteOsKind.Auto)
         {
             _ = RefreshAllServicesAsync(quiet: true);
         }
@@ -449,16 +466,18 @@ public partial class MainWindow : Window
         if (!p.IsNetworkConfigured)
         {
             SetupCalloutCard.Visibility = Visibility.Visible;
-            SetupCalloutTitle.Text = "Configure Your Target PC";
-            SetupCalloutBody.Text = "Add your PC's LAN IP and SSH host alias (or import a JSON config) in Settings.";
-            SetupCalloutBtn.Content = "Open Settings";
-            SetupCalloutBtn.Tag = "settings";
+            SetupCalloutTitle.Text = "Pair or Configure Your Target PC";
+            SetupCalloutBody.Text = "Pair a PC Control Agent on your LAN with a 6-digit code, or configure an SSH host in Settings.";
+            SetupCalloutBtn.Content = "Pair Agent on LAN";
+            SetupCalloutBtn.Tag = "pairagent";
         }
-        else if (!p.IsWakeConfigured && p.IsSshConfigured)
+        else if (!p.IsWakeConfigured && p.IsControlConfigured)
         {
             SetupCalloutCard.Visibility = Visibility.Visible;
             SetupCalloutTitle.Text = "Auto-Detect Wake-on-LAN MAC";
-            SetupCalloutBody.Text = "Detect your PC's Ethernet MAC & subnet broadcast automatically over SSH while it's online.";
+            SetupCalloutBody.Text = p.UseAgent
+                ? "Detect your PC's Ethernet MAC & subnet broadcast automatically via PC Control Agent."
+                : "Detect your PC's Ethernet MAC & subnet broadcast automatically over SSH while it's online.";
             SetupCalloutBtn.Content = "Auto-Detect MAC";
             SetupCalloutBtn.Tag = "detectmac";
         }
@@ -467,6 +486,7 @@ public partial class MainWindow : Window
             SetupCalloutCard.Visibility = Visibility.Collapsed;
         }
 
+        RenderDualBootSwitcherUi();
         RenderPinnedServicesOnHome();
         RefreshHostSwitcherButton();
         UpdateTraySnapshot();
@@ -477,13 +497,8 @@ public partial class MainWindow : Window
         string tag = SetupCalloutBtn.Tag as string ?? string.Empty;
         if (tag == "detectmac")
             await ExecuteAutoDetectMacAsync();
-        else if (tag == "switchdualboot")
-        {
-            if (!string.IsNullOrWhiteSpace(_dualBootOfferHostId))
-                await SwitchActiveHostAsync(_dualBootOfferHostId);
-            else if (_dualBootOfferEntry is not null)
-                await SwitchToSshConfigEntryAsync(_dualBootOfferEntry);
-        }
+        else if (tag == "pairagent")
+            await OpenPairAgentDialogAsync(prefillProfile: null);
         else
             SwitchTab(4);
     }
@@ -494,10 +509,13 @@ public partial class MainWindow : Window
         {
             _pcState = PcState.NotConfigured;
             _lastLatencyMs = null;
+            ClearDualBootRibbonState();
             ApplyPowerStateVisuals();
+            RenderDualBootSwitcherUi();
             return;
         }
 
+        PcState prevState = _pcState;
         if (!quiet)
         {
             _pcState = PcState.Checking;
@@ -507,12 +525,16 @@ public partial class MainWindow : Window
         try
         {
             ProbeResult probe = await _powerController.CheckStatusAsync(_config.Profile, _windowCts.Token);
-            _pcState = probe.State;
-            _lastLatencyMs = probe.LatencyMs;
-            ApplyPowerStateVisuals();
 
-            if (probe.State == PcState.Online && _config.Profile.IsSshConfigured)
+            if (probe.State == PcState.Online)
             {
+                // CRITICAL: Check OS/Agent identity mismatch BEFORE updating state or firing KeepAwake, SleepPolicy, Services, or Display!
+                if (await HandleDetectedOtherOsAsync(probe, allowAutoSwitch: true))
+                    return;
+
+                _pcState = PcState.Online;
+                _lastLatencyMs = probe.LatencyMs;
+
                 if (probe.BannerOs != RemoteOsKind.Auto && _config.Profile.OsKind == RemoteOsKind.Auto && _config.Profile.RuntimeDetectedOs != probe.BannerOs)
                 {
                     _config.Profile.RuntimeDetectedOs = probe.BannerOs;
@@ -522,32 +544,75 @@ public partial class MainWindow : Window
                     UpdateServicesSubTabStyles();
                 }
 
-                if (HandleDualBootMismatchIfDetected(probe))
+                if (probe.BootState is not null)
                 {
-                    StopDisplayStream();
-                    RefreshHostSwitcherButton();
-                    return;
+                    _bootState = probe.BootState;
+                    _bootStateLoadedOnce = true;
+                    var activeHost = _config.GetActiveHost();
+                    if (activeHost is not null)
+                    {
+                        RemoteOsKind prevSticky = activeHost.Profile.LastKnownStickyOs;
+                        string prevLbl = activeHost.Profile.LastKnownStickyLabel;
+                        _config.PropagateStickyBootState(activeHost, probe.BootState);
+                        if (activeHost.Profile.LastKnownStickyOs != prevSticky ||
+                            !string.Equals(activeHost.Profile.LastKnownStickyLabel, prevLbl, StringComparison.Ordinal))
+                        {
+                            SaveConfigSafe();
+                        }
+                    }
                 }
 
-                if (!_config.Profile.IsWakeConfigured)
-                    _ = TryAutoFillMacSilentAsync();
+                ApplyPowerStateVisuals();
+                RenderDualBootSwitcherUi();
 
-                if (!_sleepPolicyLoadedOnce || !quiet)
-                    _ = RefreshSleepPolicyAsync(quiet: true);
+                if (_config.Profile.IsControlConfigured)
+                {
+                    if (!_config.Profile.IsWakeConfigured)
+                        _ = TryAutoFillMacSilentAsync();
 
-                if (alsoRefreshServices && !_isServicesBusy)
-                    _ = RefreshAllServicesAsync(quiet: true);
+                    if (probe.BootState is null && (!_bootStateLoadedOnce || !quiet))
+                        _ = RefreshBootStateAsync(quiet: true);
 
-                UpdateDisplayPollingState();
+                    if (!_sleepPolicyLoadedOnce || !quiet)
+                        _ = RefreshSleepPolicyAsync(quiet: true);
+
+                    if (alsoRefreshServices && !_isServicesBusy)
+                        _ = RefreshAllServicesAsync(quiet: true);
+
+                    UpdateDisplayPollingState();
+                }
+
+                // Auto-connect enabled Bridge tunnels when transitioning from Offline/Booting -> Online
+                if (prevState is PcState.Offline or PcState.Booting &&
+                    _config.Bridge.AutoConnectOnOnline &&
+                    !_tunnel.AnyRunningOrBusy)
+                {
+                    _ = AutoConnectBridgeIfDesiredAsync(forceBecauseWasActive: false);
+                }
             }
             else if (probe.State == PcState.Offline)
             {
+                _pcState = PcState.Offline;
+                _lastLatencyMs = null;
+                _peekingOfflineHostId = null;
+                ClearDualBootRibbonState();
                 StopDisplayStream();
                 _wakeKeepAwake = false;
                 _sleepPolicyLoadedOnce = false;
+                _bootStateLoadedOnce = false;
                 if (_keepAwake.IsRequested)
                     _ = _keepAwake.StopAsync("Remote PC went offline.", releaseRemote: false);
+                ApplyPowerStateVisuals();
+                RenderDualBootSwitcherUi();
             }
+            else
+            {
+                _pcState = probe.State;
+                _lastLatencyMs = probe.LatencyMs;
+                ApplyPowerStateVisuals();
+                RenderDualBootSwitcherUi();
+            }
+
             RefreshHostSwitcherButton();
             RenderSleepGuardUi();
         }
@@ -601,28 +666,52 @@ public partial class MainWindow : Window
                 int elapsed = (int)sw.Elapsed.TotalSeconds;
 
                 ProbeResult probe = await _powerController.CheckStatusAsync(_config.Profile, ct);
-                _pcState = probe.State;
-                _lastLatencyMs = probe.LatencyMs;
-                ApplyPowerStateVisuals();
 
                 if (probe.State == PcState.Online)
                 {
                     UpdateBootTracker(stage: 3, elapsedSec: elapsed, totalSec: timeoutSec);
+
+                    // Check OS/Agent identity BEFORE firing KeepAwake, SleepPolicy, or Services!
+                    if (await HandleDetectedOtherOsAsync(
+                        probe,
+                        allowAutoSwitch: true,
+                        keepAwakeFromWake: _config.KeepAwake.AutoKeepAwakeOnWake,
+                        customToastDetail: $"Woke in {elapsed}s ({probe.LatencyMs} ms)."))
+                    {
+                        return;
+                    }
+
+                    _pcState = PcState.Online;
+                    _lastLatencyMs = probe.LatencyMs;
+                    if (probe.BootState is not null)
+                        ApplyUpdatedStickyState(RemoteOsKind.Auto, string.Empty, probe.BootState);
+                    ApplyPowerStateVisuals();
+                    RenderDualBootSwitcherUi();
+
                     if (_config.KeepAwake.AutoKeepAwakeOnWake)
                     {
                         _wakeKeepAwake = true;
                         _bridgeKeepAwakeMuted = false;
                         _ = _keepAwake.StartAsync(_config.Profile, "auto after Wake-on-LAN");
                     }
+                    string readyVia = probe.ViaAgent ? "Agent" : "SSH";
                     string keepNote = _config.KeepAwake.AutoKeepAwakeOnWake
-                        ? $"SSH responded in {elapsed}s ({probe.LatencyMs} ms) · Keep-Awake armed."
-                        : $"SSH responded in {elapsed}s ({probe.LatencyMs} ms).";
+                        ? $"{readyVia} responded in {elapsed}s ({probe.LatencyMs} ms) · Keep-Awake armed."
+                        : $"{readyVia} responded in {elapsed}s ({probe.LatencyMs} ms).";
                     ShowBanner(BannerKind.Success, $"{_config.Profile.DisplayName} is Online!", keepNote);
-                    AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Power", $"PC awake & SSH ready in {elapsed}s."));
+                    AppendLog(new LogEntry(DateTime.Now, LogLevel.Success, "Power", $"PC awake & {readyVia} ready in {elapsed}s."));
+                    if (probe.BootState is null)
+                        _ = RefreshBootStateAsync(quiet: true);
                     _ = RefreshSleepPolicyAsync(quiet: true);
                     _ = RefreshAllServicesAsync(quiet: true);
+                    if (_config.Bridge.AutoConnectOnOnline && !_tunnel.AnyRunningOrBusy)
+                        _ = AutoConnectBridgeIfDesiredAsync(forceBecauseWasActive: false);
                     return;
                 }
+
+                _pcState = probe.State;
+                _lastLatencyMs = probe.LatencyMs;
+                ApplyPowerStateVisuals();
 
                 int stage = probe.State == PcState.Booting ? 2 : 1;
                 UpdateBootTracker(stage: stage, elapsedSec: elapsed, totalSec: timeoutSec);
@@ -636,30 +725,28 @@ public partial class MainWindow : Window
 
     private async Task ExecuteSleepAsync()
     {
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "SSH not configured", "Add your SSH Host Alias or IP + Username in Settings.");
+            ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings.");
             return;
         }
 
         await RunBusyPowerActionAsync("Sleeping…", showBootTracker: false, async ct =>
         {
             bool isLinux = _config.Profile.EffectiveOsKind == RemoteOsKind.Linux;
+            string via = _config.Profile.UseAgent ? "PC Control Agent" : $"SSH ({_config.Profile.EffectiveSshTarget})";
 
-            // On Linux, SleepAsync releases any remote systemd-inhibit keep-awake lock in-band
-            // inside the same SSH command (saving an entire SSH round-trip). Run local tunnel
-            // teardown in parallel with stopping the Keep-Awake loop for both Linux and Windows.
             Task keepAwakeTask = ReleaseKeepAwakeForPowerTransitionAsync(
                 "Released Keep-Awake before remote Sleep.",
-                releaseRemote: !isLinux);
+                releaseRemote: !isLinux || _config.Profile.UseAgent);
             Task tunnelTask = _tunnel.AnyRunningOrBusy
-                ? _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Sleep.")
+                ? _tunnel.DisconnectAllAsync("Closed Port Bridge tunnels before remote Sleep.")
                 : Task.CompletedTask;
             await Task.WhenAll(keepAwakeTask, tunnelTask);
 
             PowerBusyText.Text = isLinux && _config.KeepAwake.UnloadVramBeforeLinuxSleep
-                ? $"Freeing GPU VRAM & sending Linux suspend over SSH ({_config.Profile.EffectiveSshTarget})…"
-                : $"Sending true S3 Sleep command over SSH ({_config.Profile.EffectiveSshTarget})…";
+                ? $"Freeing GPU VRAM & sending Linux suspend via {via}…"
+                : $"Sending true S3 Sleep command via {via}…";
 
             CommandResult res = await _powerController.SleepAsync(
                 _config.Profile,
@@ -698,9 +785,9 @@ public partial class MainWindow : Window
 
     private async Task ExecuteShutdownAsync()
     {
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "SSH not configured", "Add your SSH Host Alias or IP + Username in Settings.");
+            ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings.");
             return;
         }
 
@@ -708,7 +795,7 @@ public partial class MainWindow : Window
         {
             MessageBoxResult answer = MessageBox.Show(
                 this,
-                $"Shut down {_config.Profile.DisplayName} ({_config.Profile.HostIp})?\n\nRuns full S5 shutdown (shutdown /s /t 2), bypassing Fast Startup so Wake-on-LAN stays armed. Unsaved work will be closed.",
+                $"Shut down {_config.Profile.DisplayName} ({_config.Profile.HostIp})?\n\nRuns full S5 shutdown, keeping Wake-on-LAN armed. Unsaved work will be closed.",
                 "Confirm Shut Down",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning,
@@ -719,15 +806,16 @@ public partial class MainWindow : Window
         await RunBusyPowerActionAsync("Shutting down…", showBootTracker: false, async ct =>
         {
             bool isLinux = _config.Profile.EffectiveOsKind == RemoteOsKind.Linux;
+            string via = _config.Profile.UseAgent ? "PC Control Agent" : $"SSH ({_config.Profile.EffectiveSshTarget})";
             Task keepAwakeTask = ReleaseKeepAwakeForPowerTransitionAsync(
                 "Released Keep-Awake before remote Shut Down.",
-                releaseRemote: !isLinux);
+                releaseRemote: !isLinux || _config.Profile.UseAgent);
             Task tunnelTask = _tunnel.AnyRunningOrBusy
-                ? _tunnel.DisconnectAllAsync("Closed SSH tunnels before remote Shut Down.")
+                ? _tunnel.DisconnectAllAsync("Closed Port Bridge tunnels before remote Shut Down.")
                 : Task.CompletedTask;
             await Task.WhenAll(keepAwakeTask, tunnelTask);
 
-            PowerBusyText.Text = $"Sending full S5 shutdown over SSH ({_config.Profile.EffectiveSshTarget})…";
+            PowerBusyText.Text = $"Sending full S5 shutdown via {via}…";
             CommandResult res = await _powerController.ShutdownAsync(_config.Profile, ct);
             if (!res.Success)
             {
@@ -755,9 +843,9 @@ public partial class MainWindow : Window
 
     private async Task ExecuteRestartAsync()
     {
-        if (!_config.Profile.IsSshConfigured)
+        if (!_config.Profile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "SSH not configured", "Add your SSH Host Alias or IP + Username in Settings.");
+            ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings.");
             return;
         }
 
@@ -776,11 +864,18 @@ public partial class MainWindow : Window
         await RunBusyPowerActionAsync("Restarting…", showBootTracker: false, async ct =>
         {
             bool isLinux = _config.Profile.EffectiveOsKind == RemoteOsKind.Linux;
-            await ReleaseKeepAwakeForPowerTransitionAsync(
-                "Released Keep-Awake before remote Restart.",
-                releaseRemote: !isLinux);
+            bool bridgeWasActive = _tunnel.AnyRunningOrBusy;
+            string via = _config.Profile.UseAgent ? "PC Control Agent" : $"SSH ({_config.Profile.EffectiveSshTarget})";
 
-            PowerBusyText.Text = $"Sending clean reboot over SSH ({_config.Profile.EffectiveSshTarget})…";
+            Task keepAwakeTask = ReleaseKeepAwakeForPowerTransitionAsync(
+                "Released Keep-Awake before remote Restart.",
+                releaseRemote: !isLinux || _config.Profile.UseAgent);
+            Task tunnelTask = bridgeWasActive
+                ? _tunnel.DisconnectAllAsync("Closed Port Bridge tunnels before remote Restart.")
+                : Task.CompletedTask;
+            await Task.WhenAll(keepAwakeTask, tunnelTask);
+
+            PowerBusyText.Text = $"Sending clean reboot via {via}…";
             CommandResult res = await _powerController.RestartAsync(_config.Profile, ct);
             if (!res.Success)
             {
@@ -805,18 +900,35 @@ public partial class MainWindow : Window
                 ProbeResult probe = await _powerController.CheckStatusAsync(_config.Profile, ct);
                 if (probe.State == PcState.Online)
                 {
+                    // Check OS/Agent identity BEFORE firing SleepPolicy, Services, or Bridge!
+                    if (await HandleDetectedOtherOsAsync(
+                        probe,
+                        allowAutoSwitch: true,
+                        bridgeWasActiveOverride: bridgeWasActive,
+                        customToastDetail: $"Back online in {(int)sw.Elapsed.TotalSeconds}s."))
+                    {
+                        return;
+                    }
+
                     _pcState = PcState.Online;
                     _lastLatencyMs = probe.LatencyMs;
+                    if (probe.BootState is not null)
+                        ApplyUpdatedStickyState(RemoteOsKind.Auto, string.Empty, probe.BootState);
                     ApplyPowerStateVisuals();
+                    RenderDualBootSwitcherUi();
                     ShowBanner(BannerKind.Success, $"{_config.Profile.DisplayName} restarted!", $"Back online in {(int)sw.Elapsed.TotalSeconds}s.");
+                    if (probe.BootState is null)
+                        _ = RefreshBootStateAsync(quiet: true);
                     _ = RefreshSleepPolicyAsync(quiet: true);
                     _ = RefreshAllServicesAsync(quiet: true);
+                    if (bridgeWasActive || _config.Bridge.AutoConnectOnOnline)
+                        _ = AutoConnectBridgeIfDesiredAsync(forceBecauseWasActive: bridgeWasActive);
                     return;
                 }
                 PowerBusyText.Text = $"Waiting for PC to come back online… {(int)sw.Elapsed.TotalSeconds}s";
             }
 
-            ShowBanner(BannerKind.Info, "Restart command sent", "Still waiting for SSH to come back online.");
+            ShowBanner(BannerKind.Info, "Restart command sent", "Still waiting for host to come back online.");
         });
     }
 
@@ -843,7 +955,8 @@ public partial class MainWindow : Window
 
         bool bridgeWants = _config.KeepAwake.AutoKeepAwakeWithBridge && bridgeActive && !_bridgeKeepAwakeMuted;
         bool shouldHold = _pcState == PcState.Online
-            && _config.Profile.IsSshConfigured
+            && _config.Profile.IsControlConfigured
+            && _bootedSiblingOs == RemoteOsKind.Auto
             && !_isPowerBusy
             && (_manualKeepAwake || _wakeKeepAwake || bridgeWants);
 
@@ -868,13 +981,13 @@ public partial class MainWindow : Window
 
         if (turnOn)
         {
-            if (!_config.Profile.IsSshConfigured)
+            if (!_config.Profile.IsControlConfigured)
             {
-                ShowBanner(BannerKind.Warning, "SSH not configured", "Configure your SSH host in Settings first.");
+                ShowBanner(BannerKind.Warning, "Host not configured", "Pair with PC Control Agent or configure SSH in Settings first.");
                 RenderSleepGuardUi();
                 return;
             }
-            if (_pcState != PcState.Online)
+            if (_pcState != PcState.Online || _bootedSiblingOs != RemoteOsKind.Auto)
             {
                 ShowBanner(BannerKind.Info, "Remote PC is offline", "Wake the PC first to hold a live Keep-Awake session.");
                 RenderSleepGuardUi();
@@ -904,7 +1017,7 @@ public partial class MainWindow : Window
         UnattendTimerPopup.IsOpen = false;
         if (_demoMode || _isSleepPolicyBusy) return;
         if (sender is not Button { Tag: string tag } || !int.TryParse(tag, out int seconds)) return;
-        if (!_config.Profile.IsSshConfigured || _pcState != PcState.Online)
+        if (!_config.Profile.IsControlConfigured || _pcState != PcState.Online || _bootedSiblingOs != RemoteOsKind.Auto)
         {
             ShowBanner(BannerKind.Warning, "Remote PC must be online", "Wake your remote PC to update its Windows unattended sleep timer.");
             return;
@@ -941,7 +1054,7 @@ public partial class MainWindow : Window
 
     private async Task RefreshSleepPolicyAsync(bool quiet)
     {
-        if (_demoMode || _isSleepPolicyBusy || !_config.Profile.IsSshConfigured) return;
+        if (_demoMode || _isSleepPolicyBusy || !_config.Profile.IsControlConfigured || _bootedSiblingOs != RemoteOsKind.Auto) return;
         _isSleepPolicyBusy = true;
         try
         {
@@ -974,7 +1087,7 @@ public partial class MainWindow : Window
 
         _suppressKeepAwakeToggle = true;
         KeepAwakeToggle.IsChecked = _demoMode ? true : _keepAwake.IsRequested;
-        KeepAwakeToggle.IsEnabled = !_demoMode && online && !_isPowerBusy && _config.Profile.IsSshConfigured;
+        KeepAwakeToggle.IsEnabled = !_demoMode && online && !_isPowerBusy && _config.Profile.IsControlConfigured && _bootedSiblingOs == RemoteOsKind.Auto;
         _suppressKeepAwakeToggle = false;
 
         if (isActive)
@@ -1055,30 +1168,17 @@ public partial class MainWindow : Window
                 UnattendTimerMetaText.Foreground = !_sleepPolicy.WakeOnLanEnabled
                     ? GetBrush("BootingAccentBrush")
                     : GetBrush("TextSecondaryBrush");
-
-                if (!string.IsNullOrWhiteSpace(_sleepPolicy.DualBootTargetEntry))
-                {
-                    DualBootActionRow.Visibility = Visibility.Visible;
-                    DualBootMetaText.Text = $"GRUB: {_sleepPolicy.DualBootTargetEntry}";
-                    RebootToWindowsBtn.IsEnabled = !_demoMode && online && !_isPowerBusy;
-                }
-                else
-                {
-                    DualBootActionRow.Visibility = Visibility.Collapsed;
-                }
             }
             else
             {
                 UnattendTimerMetaText.Text = online ? "Linux Power & WoL: Querying…" : "Linux Power & WoL: Available when online";
                 UnattendTimerMetaText.Foreground = GetBrush("TextSecondaryBrush");
-                DualBootActionRow.Visibility = Visibility.Collapsed;
             }
         }
         else
         {
-            DualBootActionRow.Visibility = Visibility.Collapsed;
             UnattendTimerBtn.Visibility = Visibility.Visible;
-            UnattendTimerBtn.IsEnabled = !_demoMode && online && !_isSleepPolicyBusy && !_isPowerBusy && _config.Profile.IsSshConfigured;
+            UnattendTimerBtn.IsEnabled = !_demoMode && online && !_isSleepPolicyBusy && !_isPowerBusy && _config.Profile.IsControlConfigured && _bootedSiblingOs == RemoteOsKind.Auto;
             if (_sleepPolicy is not null)
             {
                 string unattendLabel = RemoteKeepAwakeService.FormatSleepDuration(_sleepPolicy.UnattendedSleepSeconds);
@@ -1126,6 +1226,7 @@ public partial class MainWindow : Window
         BootTrackerCard.Visibility = showBootTracker ? Visibility.Visible : Visibility.Collapsed;
         PowerBusyStrip.Visibility = showBootTracker ? Visibility.Collapsed : Visibility.Visible;
         ApplyPowerStateVisuals();
+        RenderDualBootSwitcherUi();
         RenderSleepGuardUi();
 
         try
@@ -1152,14 +1253,28 @@ public partial class MainWindow : Window
             BootTrackerCard.Visibility = Visibility.Collapsed;
             PowerBusyStrip.Visibility = Visibility.Collapsed;
             ApplyPowerStateVisuals();
+            RenderDualBootSwitcherUi();
             RenderSleepGuardUi();
         }
     }
 
-    private void UpdateBootTracker(int stage, int elapsedSec, int totalSec)
+    private void UpdateBootTracker(
+        int stage,
+        int elapsedSec,
+        int totalSec,
+        string? headlineOverride = null,
+        string? stage1Label = null,
+        string? stage2Label = null,
+        string? stage3Label = null)
     {
-        BootTrackerHeadline.Text = $"Waking {_config.Profile.DisplayName}  •  {elapsedSec}s / {totalSec}s";
-        BootTrackerProgress.Value = totalSec > 0 ? Math.Clamp(elapsedSec * 100.0 / totalSec, 6, 100) : 10;
+        Stage1Text.Text = stage1Label ?? "Packet Sent";
+        Stage2Text.Text = stage2Label ?? "LAN Ping";
+        Stage3Text.Text = stage3Label ?? (_config.Profile.UseAgent ? "Agent Ready" : "SSH Ready");
+
+        BootTrackerHeadline.Text = headlineOverride ?? $"Waking {_config.Profile.DisplayName}  •  {elapsedSec}s / {totalSec}s";
+        BootTrackerProgress.Value = stage >= 3
+            ? 100
+            : (totalSec > 0 ? Math.Clamp(elapsedSec * 100.0 / totalSec, 6, 96) : 10);
 
         Brush active = GetBrush("BootingAccentBrush");
         Brush online = GetBrush("OnlineAccentBrush");
@@ -1167,10 +1282,10 @@ public partial class MainWindow : Window
         Brush textPrimary = GetBrush("TextPrimaryBrush");
         Brush textSecondary = GetBrush("TextSecondaryBrush");
 
-        Stage1Dot.Fill = stage >= 1 ? active : muted;
+        Stage1Dot.Fill = stage >= 2 ? online : (stage >= 1 ? active : muted);
         Stage1Text.Foreground = stage >= 1 ? textPrimary : textSecondary;
 
-        Stage2Dot.Fill = stage >= 2 ? active : muted;
+        Stage2Dot.Fill = stage >= 3 ? online : (stage >= 2 ? active : muted);
         Stage2Text.Foreground = stage >= 2 ? textPrimary : textSecondary;
         Stage2Text.FontWeight = stage >= 2 ? FontWeights.SemiBold : FontWeights.Normal;
 
@@ -1311,10 +1426,10 @@ public partial class MainWindow : Window
         WakePrimaryButton.IsEnabled = !_isPowerBusy && _config.Profile.IsWakeConfigured;
         PowerRefreshBtn.IsEnabled = !_isPowerBusy;
 
-        bool sshPowerEnabled = !_isPowerBusy && _config.Profile.IsSshConfigured && _pcState != PcState.Offline;
-        SleepBtn.IsEnabled = sshPowerEnabled;
-        RestartBtn.IsEnabled = sshPowerEnabled;
-        ShutdownBtn.IsEnabled = sshPowerEnabled;
+        bool controlPowerEnabled = !_isPowerBusy && _config.Profile.IsControlConfigured && _pcState != PcState.Offline && _bootedSiblingOs == RemoteOsKind.Auto;
+        SleepBtn.IsEnabled = controlPowerEnabled;
+        RestartBtn.IsEnabled = controlPowerEnabled;
+        ShutdownBtn.IsEnabled = controlPowerEnabled;
         RemoteDesktopBtn.IsEnabled = !_isPowerBusy && _config.Profile.IsNetworkConfigured;
 
         UpdateTraySnapshot();
@@ -1324,6 +1439,12 @@ public partial class MainWindow : Window
 
     private void LaunchRemoteDesktop()
     {
+        if (ShouldLaunchSshTerminalForActiveHost())
+        {
+            LaunchSshTerminal();
+            return;
+        }
+
         try
         {
             string cmd = string.IsNullOrWhiteSpace(_config.Profile.RemoteDesktopCommand)
@@ -1344,6 +1465,57 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             ShowBanner(BannerKind.Error, "Could not launch Remote Desktop", ex.Message);
+        }
+    }
+
+    private void LaunchSshTerminal()
+    {
+        string target = (_config.Profile.EffectiveSshTarget ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            ShowBanner(BannerKind.Warning, "SSH host not configured",
+                "Run 'Auto-Setup SSH' in Settings (or configure an SSH alias) to open a terminal.");
+            return;
+        }
+
+        if (!System.Text.RegularExpressions.Regex.IsMatch(target, @"^[A-Za-z0-9_\[][A-Za-z0-9._:@\[\]-]*$"))
+        {
+            ShowBanner(BannerKind.Warning, "Invalid SSH host target",
+                "SSH host alias/address must not start with '-' or contain spaces or shell characters.");
+            return;
+        }
+
+        string portArg = string.IsNullOrWhiteSpace(_config.Profile.SshHost) && _config.Profile.SshPort is > 0 and not 22
+            ? $"-p {_config.Profile.SshPort} "
+            : string.Empty;
+        string sshCmd = $"ssh {portArg}-- {target}";
+
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "wt.exe",
+                Arguments = sshCmd,
+                UseShellExecute = true
+            });
+            AppendLog(new LogEntry(DateTime.Now, LogLevel.Info, "SSH", $"Opened Windows Terminal: {sshCmd}"));
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoExit -Command \"& ssh {portArg}-- '{target}'\"",
+                    UseShellExecute = true
+                });
+                AppendLog(new LogEntry(DateTime.Now, LogLevel.Info, "SSH", $"Opened PowerShell SSH: {sshCmd}"));
+            }
+            catch (Exception ex)
+            {
+                ShowBanner(BannerKind.Error, "Could not open SSH terminal", ex.Message);
+            }
         }
     }
 
@@ -1514,6 +1686,15 @@ public partial class MainWindow : Window
             };
 
         var (aggState, headline, subtitle, anyRunning) = GetBridgeSummaryForTray();
+        var (canSwitchDualBoot, dualBootLabel, dualBootTarget) = GetDualBootTrayInfo();
+
+        string osShort = _config.Profile.EffectiveOsKind switch
+        {
+            RemoteOsKind.Linux => "Linux",
+            RemoteOsKind.Windows => "Win",
+            _ => "LAN"
+        };
+        string osTransportBadge = $"{osShort} · {(_config.Profile.UseAgent ? "Agent" : "SSH")}";
 
         _tray.UpdateSnapshot(new TraySnapshot(
             DisplayName: _config.Profile.DisplayName,
@@ -1524,7 +1705,13 @@ public partial class MainWindow : Window
             BridgeState: aggState,
             BridgeHeadline: headline,
             BridgeSubtitle: subtitle,
-            BridgeAnyRunning: anyRunning));
+            BridgeAnyRunning: anyRunning,
+            OsTransportBadge: osTransportBadge,
+            UsingAgent: _config.Profile.UseAgent,
+            CanSwitchDualBoot: canSwitchDualBoot,
+            DualBootSwitchLabel: dualBootLabel,
+            DualBootTargetOs: dualBootTarget,
+            QuickLaunchIsSshTerminal: ShouldLaunchSshTerminalForActiveHost()));
     }
 
     private void AppendLog(LogEntry entry)
@@ -1614,6 +1801,7 @@ public partial class MainWindow : Window
         var cfg = new AppConfig
         {
             ThemeMode = AppThemeMode.Midnight,
+            AutoSwitchDualBoot = true,
             Profile = new PcProfile
             {
                 DisplayName = "Workstation PC",
@@ -1622,6 +1810,20 @@ public partial class MainWindow : Window
                 SshUsername = "admin",
                 SshPort = 22,
                 OsKind = RemoteOsKind.Windows,
+                ConnectionMode = HostConnectionMode.Auto,
+                Agent = new AgentConnectionConfig
+                {
+                    Enabled = true,
+                    Port = ProtocolConstants.DefaultAgentPort,
+                    MachineId = "demo-machine-001122334455",
+                    OsId = "demo-os-win-01",
+                    TlsThumbprint = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90",
+                    ClientId = "demo-desktop",
+                    AuthToken = "demo-token-placeholder",
+                    PairedAtUtc = DateTime.UtcNow.AddDays(-5)
+                },
+                LastKnownStickyOs = RemoteOsKind.Windows,
+                LastKnownStickyLabel = "Windows Boot Manager",
                 MacAddress = "00-11-22-33-44-55",
                 BroadcastAddress = "192.168.1.255",
                 WolPort = 9,
@@ -1696,7 +1898,8 @@ public partial class MainWindow : Window
                     new PortForwardRule { Id = "fwd-comfy", Name = "ComfyUI", LocalPort = 3000, RemotePort = 8188, Enabled = false }
                 ],
                 AutoReconnect = true,
-                AutoConnectOnLaunch = false
+                AutoConnectOnLaunch = false,
+                AutoConnectOnOnline = true
             }
         };
 
@@ -1708,11 +1911,25 @@ public partial class MainWindow : Window
             {
                 DisplayName = "AI Server (Ubuntu)",
                 SshHost = "ai-server",
-                HostIp = "192.168.1.51",
+                HostIp = "192.168.1.50",
                 SshUsername = "ubuntu",
                 SshPort = 22,
                 OsKind = RemoteOsKind.Linux,
-                MacAddress = "00-11-22-33-44-66",
+                ConnectionMode = HostConnectionMode.Auto,
+                Agent = new AgentConnectionConfig
+                {
+                    Enabled = true,
+                    Port = ProtocolConstants.DefaultAgentPort,
+                    MachineId = "demo-machine-001122334455",
+                    OsId = "demo-os-linux-01",
+                    TlsThumbprint = "F9E8D7C6B5A493827160F9E8D7C6B5A493827160F9E8D7C6B5A493827160F9E8",
+                    ClientId = "demo-desktop",
+                    AuthToken = "demo-token-placeholder",
+                    PairedAtUtc = DateTime.UtcNow.AddDays(-5)
+                },
+                LastKnownStickyOs = RemoteOsKind.Windows,
+                LastKnownStickyLabel = "Windows Boot Manager",
+                MacAddress = "00-11-22-33-44-55",
                 BroadcastAddress = "192.168.1.255"
             },
             WindowsServices =
@@ -1732,16 +1949,53 @@ public partial class MainWindow : Window
                     new PortForwardRule { Id = "fwd-xedeek-ui", Name = "XeDeek WebUI", LocalPort = 8090, RemotePort = 8090, Enabled = true },
                     new PortForwardRule { Id = "fwd-xedeek-api", Name = "XeDeek API", LocalPort = 8080, RemotePort = 8080, Enabled = true }
                 ],
-                AutoReconnect = true
+                AutoReconnect = true,
+                AutoConnectOnOnline = true
             }
         });
         return cfg;
     }
 
+    private static BootStateInfo BuildDemoBootState(string currentOs = ProtocolConstants.OsWindows) => new()
+    {
+        IsUefi = true,
+        CurrentOs = currentOs,
+        StickyDefaultOs = ProtocolConstants.OsWindows,
+        StickyDefaultId = "{bootmgr}",
+        StickyDefaultLabel = "Windows Boot Manager",
+        CanModifyBootOrder = true,
+        BootOrder = ["{bootmgr}", "{ubuntu-efi}"],
+        Entries =
+        [
+            new UefiBootEntry
+            {
+                Id = "{bootmgr}",
+                Label = "Windows Boot Manager",
+                OsKind = ProtocolConstants.OsWindows,
+                Path = @"\EFI\Microsoft\Boot\bootmgfw.efi",
+                IsActive = true,
+                IsCurrent = currentOs.Equals(ProtocolConstants.OsWindows, StringComparison.OrdinalIgnoreCase),
+                IsDefault = true
+            },
+            new UefiBootEntry
+            {
+                Id = "{ubuntu-efi}",
+                Label = "ubuntu",
+                OsKind = ProtocolConstants.OsLinux,
+                Path = @"\EFI\ubuntu\shimx64.efi",
+                IsActive = true,
+                IsCurrent = currentOs.Equals(ProtocolConstants.OsLinux, StringComparison.OrdinalIgnoreCase),
+                IsDefault = false
+            }
+        ]
+    };
+
     private async Task ApplyDemoShowcaseAsync()
     {
         _pcState = PcState.Online;
         _lastLatencyMs = 2;
+        _bootState = BuildDemoBootState(ProtocolConstants.OsWindows);
+        _bootStateLoadedOnce = true;
 
         _winStatuses = new Dictionary<string, RemoteServiceStatus>(StringComparer.OrdinalIgnoreCase)
         {
@@ -1864,6 +2118,7 @@ public partial class MainWindow : Window
 
         ApplyProfileToUi();
         ApplyPowerStateVisuals();
+        RenderDualBootSwitcherUi();
         RenderPinnedServicesOnHome();
         RenderWindowsServiceCards();
         RenderRemoteBrowserResults();

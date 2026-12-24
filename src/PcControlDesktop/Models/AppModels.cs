@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using PcControl.Protocol;
 
 namespace PcControlDesktop.Models;
 
@@ -19,6 +20,48 @@ public enum RemoteOsKind
     Linux
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum HostConnectionMode
+{
+    Auto,
+    Agent,
+    Ssh
+}
+
+public sealed class AgentConnectionConfig
+{
+    public bool Enabled { get; set; }
+    public int Port { get; set; } = ProtocolConstants.DefaultAgentPort;
+    public string MachineId { get; set; } = string.Empty;
+    public string OsId { get; set; } = string.Empty;
+    public string TlsThumbprint { get; set; } = string.Empty;
+    public string ClientId { get; set; } = string.Empty;
+    public string AuthToken { get; set; } = string.Empty;
+    public DateTime? PairedAtUtc { get; set; }
+
+    [JsonIgnore]
+    public string NormalizedThumbprint => NormalizeThumbprint(TlsThumbprint);
+
+    [JsonIgnore]
+    public bool HasCredentials =>
+        !string.IsNullOrWhiteSpace(ClientId) &&
+        !string.IsNullOrWhiteSpace(AuthToken) &&
+        !string.IsNullOrWhiteSpace(NormalizedThumbprint);
+
+    public static string NormalizeThumbprint(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+
+        return raw
+            .Replace(":", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .Replace(" ", string.Empty, StringComparison.Ordinal)
+            .Trim()
+            .ToUpperInvariant();
+    }
+}
+
 public sealed class PcProfile
 {
     public string DisplayName { get; set; } = "Desktop PC";
@@ -27,6 +70,10 @@ public sealed class PcProfile
     public string SshUsername { get; set; } = string.Empty;
     public int SshPort { get; set; } = 22;
     public RemoteOsKind OsKind { get; set; } = RemoteOsKind.Auto;
+    public HostConnectionMode ConnectionMode { get; set; } = HostConnectionMode.Auto;
+    public AgentConnectionConfig Agent { get; set; } = new();
+    public RemoteOsKind LastKnownStickyOs { get; set; } = RemoteOsKind.Auto;
+    public string LastKnownStickyLabel { get; set; } = string.Empty;
     public string MacAddress { get; set; } = string.Empty;
     public string BroadcastAddress { get; set; } = string.Empty;
     public int WolPort { get; set; } = 9;
@@ -43,6 +90,27 @@ public sealed class PcProfile
 
     [JsonIgnore]
     public bool IsLinux => EffectiveOsKind == RemoteOsKind.Linux;
+
+    [JsonIgnore]
+    public bool IsAgentPaired =>
+        Agent is { Enabled: true, HasCredentials: true } &&
+        !string.IsNullOrWhiteSpace(HostIp);
+
+    [JsonIgnore]
+    public HostConnectionMode EffectiveConnectionMode => ConnectionMode switch
+    {
+        HostConnectionMode.Ssh => HostConnectionMode.Ssh,
+        HostConnectionMode.Agent => HostConnectionMode.Agent,
+        _ => IsAgentPaired ? HostConnectionMode.Agent : HostConnectionMode.Ssh
+    };
+
+    [JsonIgnore]
+    public bool UseAgent => EffectiveConnectionMode == HostConnectionMode.Agent && IsAgentPaired;
+
+    [JsonIgnore]
+    public int EffectiveAgentPort => Agent is { Port: >= 1 and <= 65535 }
+        ? Agent.Port
+        : ProtocolConstants.DefaultAgentPort;
 
     [JsonIgnore]
     public string EffectiveSshTarget
@@ -66,6 +134,27 @@ public sealed class PcProfile
 
     [JsonIgnore]
     public bool IsSshConfigured => !string.IsNullOrWhiteSpace(EffectiveSshTarget);
+
+    [JsonIgnore]
+    public bool IsControlConfigured => IsAgentPaired || IsSshConfigured;
+
+    public static RemoteOsKind ParseOsKind(string? osKind)
+    {
+        string norm = DualBootMatcher.NormalizeOsKind(osKind);
+        if (norm.Equals(ProtocolConstants.OsWindows, StringComparison.OrdinalIgnoreCase))
+            return RemoteOsKind.Windows;
+        if (norm.Equals(ProtocolConstants.OsLinux, StringComparison.OrdinalIgnoreCase))
+            return RemoteOsKind.Linux;
+        return RemoteOsKind.Auto;
+    }
+
+    public HostIdentity ToHostIdentity(string? workspaceId = null) => new(
+        Id: workspaceId,
+        MachineId: Agent?.MachineId,
+        MacAddress: MacAddress,
+        HostIp: HostIp,
+        OsKind: EffectiveOsKind == RemoteOsKind.Auto ? string.Empty : EffectiveOsKind.ToString(),
+        OsId: Agent?.OsId);
 }
 
 public sealed class ManagedWindowsService
@@ -185,6 +274,7 @@ public sealed class BridgeSettings
     public List<PortForwardRule> Forwards { get; set; } = [];
     public bool AutoReconnect { get; set; } = true;
     public bool AutoConnectOnLaunch { get; set; } = false;
+    public bool AutoConnectOnOnline { get; set; } = false;
     public bool HasShownTrayHint { get; set; } = false;
 
     // Legacy single-port fields kept for seamless automatic migration from v1.0 / LoopBridge
@@ -386,6 +476,7 @@ public sealed class AppConfig
     public PcProfile Profile { get; set; } = new();
     public AppThemeMode ThemeMode { get; set; } = AppThemeMode.Auto;
     public bool StartWithWindows { get; set; } = false;
+    public bool AutoSwitchDualBoot { get; set; } = true;
     public List<ManagedWindowsService> WindowsServices { get; set; } = DefaultWindowsServices();
     public List<ManagedScriptService> ScriptServices { get; set; } = [];
     public BridgeSettings Bridge { get; set; } = new();
@@ -589,6 +680,317 @@ public sealed class AppConfig
         return true;
     }
 
+    public HostWorkspace? GetActiveHost()
+    {
+        EnsureHostsMigrated();
+        return Hosts.FirstOrDefault(h => h.Id.Equals(ActiveHostId, StringComparison.OrdinalIgnoreCase))
+            ?? Hosts.FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Finds the highest-confidence dual-boot sibling workspace (distinct OS on the same physical PC)
+    /// matching by non-empty <c>MachineId</c>, normalized <c>MacAddress</c>, or shared <c>HostIp</c>.
+    /// </summary>
+    public HostWorkspace? FindDualBootSibling(HostWorkspace target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        SyncActiveHostToCollection();
+
+        var targetIdentity = target.Profile.ToHostIdentity(target.Id);
+        var candidates = Hosts.Select(h => h.Profile.ToHostIdentity(h.Id)).ToList();
+        var matched = DualBootMatcher.FindDualBootSibling(targetIdentity, candidates);
+        if (matched is null || string.IsNullOrWhiteSpace(matched.Id))
+            return null;
+
+        return Hosts.FirstOrDefault(h => h.Id.Equals(matched.Id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Finds all sibling host workspaces belonging to the same physical machine as <paramref name="target"/>,
+    /// ordered from strongest match (<c>MachineId</c> -> <c>MacAddress</c> -> <c>HostIp</c>) to weakest.
+    /// </summary>
+    public List<HostWorkspace> FindAllSiblingsOnSameMachine(HostWorkspace target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        SyncActiveHostToCollection();
+
+        var targetIdentity = target.Profile.ToHostIdentity(target.Id);
+        var candidates = Hosts.Select(h => h.Profile.ToHostIdentity(h.Id)).ToList();
+        var matched = DualBootMatcher.FindAllSiblingsOnSameMachine(targetIdentity, candidates);
+        var byId = Hosts.ToDictionary(h => h.Id, h => h, StringComparer.OrdinalIgnoreCase);
+
+        var result = new List<HostWorkspace>(matched.Count);
+        foreach (var item in matched)
+        {
+            if (!string.IsNullOrWhiteSpace(item.Id) && byId.TryGetValue(item.Id, out var ws))
+                result.Add(ws);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Adds or updates a paired Agent host workspace, automatically inheriting WoL MAC/Broadcast/Port
+    /// and linking dual-boot siblings sharing the same physical machine.
+    /// </summary>
+    public HostWorkspace AddOrUpdatePairedAgentHost(
+        string hostIp,
+        PairingCompleteResponse pairingResponse,
+        bool makeActive = true)
+    {
+        ArgumentNullException.ThrowIfNull(pairingResponse);
+        if (pairingResponse.AgentInfo is null)
+            throw new ArgumentException("Pairing response does not include AgentInfo.", nameof(pairingResponse));
+
+        return AddOrUpdatePairedAgentHost(
+            hostIp,
+            pairingResponse.AgentInfo,
+            pairingResponse.ClientId,
+            pairingResponse.AuthToken,
+            makeActive);
+    }
+
+    /// <summary>
+    /// Adds or updates a paired Agent host workspace, automatically inheriting WoL MAC/Broadcast/Port
+    /// and linking dual-boot siblings sharing the same physical machine.
+    /// </summary>
+    public HostWorkspace AddOrUpdatePairedAgentHost(
+        string hostIp,
+        AgentInfoResponse info,
+        string clientId,
+        string authToken,
+        bool makeActive = true)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        SyncActiveHostToCollection();
+
+        string effectiveIp = !string.IsNullOrWhiteSpace(hostIp)
+            ? hostIp.Trim()
+            : (info.PrimaryIp?.Trim() ?? string.Empty);
+        RemoteOsKind osKind = PcProfile.ParseOsKind(info.OsKind);
+        string normThumb = AgentConnectionConfig.NormalizeThumbprint(info.TlsThumbprint);
+        string osId = (info.OsId ?? string.Empty).Trim();
+        string machineId = (info.MachineId ?? string.Empty).Trim();
+        string formattedMac = string.IsNullOrWhiteSpace(info.MacAddress)
+            ? string.Empty
+            : Services.WakeOnLanMath.FormatMacAddress(info.MacAddress);
+
+        var incomingIdentity = new HostIdentity(
+            Id: null,
+            MachineId: machineId,
+            MacAddress: formattedMac,
+            HostIp: effectiveIp,
+            OsKind: osKind == RemoteOsKind.Auto ? string.Empty : osKind.ToString(),
+            OsId: osId);
+
+        // 1. Exact OsId match
+        HostWorkspace? existing = !string.IsNullOrWhiteSpace(osId)
+            ? Hosts.FirstOrDefault(h =>
+                !string.IsNullOrWhiteSpace(h.Profile.Agent?.OsId) &&
+                h.Profile.Agent.OsId.Equals(osId, StringComparison.OrdinalIgnoreCase))
+            : null;
+
+        // 2. Exact TlsThumbprint match
+        existing ??= !string.IsNullOrWhiteSpace(normThumb)
+            ? Hosts.FirstOrDefault(h =>
+                !string.IsNullOrWhiteSpace(h.Profile.Agent?.NormalizedThumbprint) &&
+                h.Profile.Agent.NormalizedThumbprint.Equals(normThumb, StringComparison.OrdinalIgnoreCase))
+            : null;
+
+        // 3. Upgrade an existing unpaired (or same-OS) workspace on the same physical machine
+        if (existing is null)
+        {
+            existing = Hosts
+                .Where(h =>
+                {
+                    if (!string.IsNullOrWhiteSpace(h.Profile.Agent?.OsId) &&
+                        !string.IsNullOrWhiteSpace(osId) &&
+                        !h.Profile.Agent.OsId.Equals(osId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+
+                    var hId = h.Profile.ToHostIdentity(h.Id);
+                    if (!DualBootMatcher.IsSamePhysicalMachine(incomingIdentity, hId))
+                        return false;
+
+                    RemoteOsKind hOs = h.Profile.EffectiveOsKind;
+                    return hOs == RemoteOsKind.Auto || osKind == RemoteOsKind.Auto || hOs == osKind;
+                })
+                .OrderByDescending(h => DualBootMatcher.GetPhysicalMachineMatchScore(incomingIdentity, h.Profile.ToHostIdentity(h.Id)))
+                .FirstOrDefault();
+        }
+
+        // 4. Reuse blank unconfigured default workspace if it's the only host and totally empty
+        if (existing is null &&
+            Hosts.Count == 1 &&
+            !Hosts[0].Profile.IsNetworkConfigured &&
+            !Hosts[0].Profile.IsSshConfigured &&
+            !Hosts[0].Profile.IsAgentPaired)
+        {
+            existing = Hosts[0];
+        }
+
+        HostWorkspace ws;
+        if (existing is not null)
+        {
+            ws = existing;
+        }
+        else
+        {
+            ws = new HostWorkspace
+            {
+                Id = $"host-{Guid.NewGuid():N}"[..13],
+                Profile = new PcProfile(),
+                WindowsServices = osKind == RemoteOsKind.Windows ? DefaultWindowsServices() : [],
+                ScriptServices = [],
+                Bridge = new BridgeSettings
+                {
+                    Forwards = [],
+                    AutoReconnect = true,
+                    AutoConnectOnLaunch = false
+                },
+                Display = new DisplaySettings(),
+                KeepAwake = new KeepAwakeSettings()
+            };
+            Hosts.Add(ws);
+        }
+
+        var profile = ws.Profile;
+        profile.Agent ??= new AgentConnectionConfig();
+
+        string suggestedName = !string.IsNullOrWhiteSpace(info.DisplayName)
+            ? info.DisplayName.Trim()
+            : (!string.IsNullOrWhiteSpace(info.Hostname) ? info.Hostname.Trim() : effectiveIp);
+        if (string.IsNullOrWhiteSpace(profile.DisplayName) ||
+            profile.DisplayName.Equals("Desktop PC", StringComparison.OrdinalIgnoreCase) ||
+            profile.DisplayName.Equals("New Host", StringComparison.OrdinalIgnoreCase))
+        {
+            profile.DisplayName = suggestedName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveIp))
+            profile.HostIp = effectiveIp;
+
+        if (osKind != RemoteOsKind.Auto)
+        {
+            profile.OsKind = osKind;
+            profile.RuntimeDetectedOs = osKind;
+        }
+
+        if (!string.IsNullOrWhiteSpace(formattedMac))
+            profile.MacAddress = formattedMac;
+
+        if (!string.IsNullOrWhiteSpace(info.BroadcastAddress))
+        {
+            profile.BroadcastAddress = info.BroadcastAddress.Trim();
+        }
+        else if (string.IsNullOrWhiteSpace(profile.BroadcastAddress) && !string.IsNullOrWhiteSpace(effectiveIp))
+        {
+            int prefix = info.PrefixLength is >= 0 and <= 32 ? info.PrefixLength : 24;
+            profile.BroadcastAddress = Services.WakeOnLanMath.CalculateBroadcastAddress(effectiveIp, prefix) ?? string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(profile.SshUsername) && !string.IsNullOrWhiteSpace(info.SshUser))
+            profile.SshUsername = info.SshUser.Trim();
+        if (info.SshPort is >= 1 and <= 65535 && (profile.SshPort is <= 0 or 22))
+            profile.SshPort = info.SshPort;
+
+        profile.Agent.Enabled = true;
+        profile.Agent.Port = info.AgentPort is >= 1 and <= 65535 ? info.AgentPort : ProtocolConstants.DefaultAgentPort;
+        if (!string.IsNullOrWhiteSpace(machineId))
+            profile.Agent.MachineId = machineId;
+        if (!string.IsNullOrWhiteSpace(osId))
+            profile.Agent.OsId = osId;
+        if (!string.IsNullOrWhiteSpace(normThumb))
+            profile.Agent.TlsThumbprint = normThumb;
+        if (!string.IsNullOrWhiteSpace(clientId))
+            profile.Agent.ClientId = clientId.Trim();
+        if (!string.IsNullOrWhiteSpace(authToken))
+            profile.Agent.AuthToken = authToken.Trim();
+        profile.Agent.PairedAtUtc = DateTime.UtcNow;
+
+        if (profile.ConnectionMode == HostConnectionMode.Ssh)
+            profile.ConnectionMode = HostConnectionMode.Auto;
+
+        if (info.BootState is not null)
+        {
+            RemoteOsKind stickyOs = PcProfile.ParseOsKind(info.BootState.StickyDefaultOs);
+            if (stickyOs != RemoteOsKind.Auto)
+                profile.LastKnownStickyOs = stickyOs;
+            if (!string.IsNullOrWhiteSpace(info.BootState.StickyDefaultLabel))
+                profile.LastKnownStickyLabel = info.BootState.StickyDefaultLabel.Trim();
+        }
+
+        // Link dual-boot siblings on the same physical machine (share WoL MAC/Broadcast/MachineId/Sticky Boot)
+        var siblings = FindAllSiblingsOnSameMachine(ws);
+        foreach (var sib in siblings)
+        {
+            sib.Profile.Agent ??= new AgentConnectionConfig();
+
+            if (!profile.IsWakeConfigured && sib.Profile.IsWakeConfigured)
+            {
+                profile.MacAddress = sib.Profile.MacAddress;
+                if (string.IsNullOrWhiteSpace(profile.BroadcastAddress))
+                    profile.BroadcastAddress = sib.Profile.BroadcastAddress;
+                profile.WolPort = sib.Profile.WolPort;
+                profile.WakeTimeoutSeconds = sib.Profile.WakeTimeoutSeconds;
+                profile.ConfirmShutdown = sib.Profile.ConfirmShutdown;
+            }
+            else if (profile.IsWakeConfigured && !sib.Profile.IsWakeConfigured)
+            {
+                sib.Profile.MacAddress = profile.MacAddress;
+                if (string.IsNullOrWhiteSpace(sib.Profile.BroadcastAddress))
+                    sib.Profile.BroadcastAddress = profile.BroadcastAddress;
+                sib.Profile.WolPort = profile.WolPort;
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.Agent.MachineId) && string.IsNullOrWhiteSpace(sib.Profile.Agent.MachineId))
+                sib.Profile.Agent.MachineId = profile.Agent.MachineId;
+            else if (string.IsNullOrWhiteSpace(profile.Agent.MachineId) && !string.IsNullOrWhiteSpace(sib.Profile.Agent.MachineId))
+                profile.Agent.MachineId = sib.Profile.Agent.MachineId;
+
+            if (profile.LastKnownStickyOs != RemoteOsKind.Auto)
+            {
+                sib.Profile.LastKnownStickyOs = profile.LastKnownStickyOs;
+                if (!string.IsNullOrWhiteSpace(profile.LastKnownStickyLabel))
+                    sib.Profile.LastKnownStickyLabel = profile.LastKnownStickyLabel;
+            }
+        }
+
+        if (makeActive)
+        {
+            ActiveHostId = ws.Id;
+            LoadWorkspaceIntoTopLevel(ws);
+        }
+
+        return ws;
+    }
+
+    /// <summary>
+    /// Updates sticky UEFI boot metadata across <paramref name="host"/> and all siblings on the same physical machine.
+    /// </summary>
+    public void PropagateStickyBootState(HostWorkspace host, BootStateInfo? bootState)
+    {
+        if (bootState is null) return;
+        RemoteOsKind stickyOs = PcProfile.ParseOsKind(bootState.StickyDefaultOs);
+        string stickyLabel = (bootState.StickyDefaultLabel ?? string.Empty).Trim();
+        if (stickyOs == RemoteOsKind.Auto && string.IsNullOrWhiteSpace(stickyLabel))
+            return;
+
+        if (stickyOs != RemoteOsKind.Auto)
+            host.Profile.LastKnownStickyOs = stickyOs;
+        if (!string.IsNullOrWhiteSpace(stickyLabel))
+            host.Profile.LastKnownStickyLabel = stickyLabel;
+
+        foreach (var sib in FindAllSiblingsOnSameMachine(host))
+        {
+            if (stickyOs != RemoteOsKind.Auto)
+                sib.Profile.LastKnownStickyOs = stickyOs;
+            if (!string.IsNullOrWhiteSpace(stickyLabel))
+                sib.Profile.LastKnownStickyLabel = stickyLabel;
+        }
+    }
+
     private void LoadWorkspaceIntoTopLevel(HostWorkspace ws)
     {
         Profile = ws.Profile;
@@ -613,9 +1015,17 @@ public sealed record ProbeResult(
     PcState State,
     long? LatencyMs = null,
     RemoteOsKind BannerOs = RemoteOsKind.Auto,
-    string SshBanner = "");
+    string SshBanner = "",
+    bool ViaAgent = false,
+    BootStateInfo? BootState = null,
+    string AgentOsId = "",
+    string AgentMachineId = "");
 
 public sealed record CommandResult(bool Success, string Message, string Detail = "");
+
+public sealed record BootQueryResult(bool Success, string Message, BootStateInfo? BootState);
+
+public sealed record BootSwitchResult(bool Success, string Message, BootStateInfo? BootState);
 
 public sealed class RemoteNetworkInfo
 {
@@ -840,4 +1250,7 @@ public sealed class RemoteConsoleSource
     public ConsoleSourceKind Kind => Enum.TryParse<ConsoleSourceKind>(SourceKind, ignoreCase: true, out var parsed)
         ? parsed
         : ConsoleSourceKind.Unavailable;
+
+    [JsonIgnore]
+    internal ConsoleResolveRequestDto? AgentResolveRequest { get; set; }
 }

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>PcControlAgent</AssemblyName>
+    <RootNamespace>PcControlAgent</RootNamespace>
+    <Product>PC Control Agent</Product>
+    <Company>imesha10</Company>
+    <Description>Cross-platform (Windows and Linux) LAN control agent for PC Control Desktop with pinned TLS, pairing, UEFI boot control, power/display management, service/script control, and loopback TCP tunneling.</Description>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+    <PublishSingleFile Condition="'$(PublishSingleFile)' == ''">false</PublishSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PcControl.Protocol\PcControl.Protocol.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="PcControlDesktop.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -1,10 +1,198 @@
 {
+  "ActiveHostId": "host-workstation-win",
+  "ThemeMode": "Auto",
+  "StartWithWindows": false,
+  "AutoSwitchDualBoot": true,
+  "Hosts": [
+    {
+      "Id": "host-workstation-win",
+      "Profile": {
+        "DisplayName": "Workstation PC (Windows)",
+        "SshHost": "WORKSTATION",
+        "HostIp": "192.168.1.50",
+        "SshUsername": "",
+        "SshPort": 22,
+        "OsKind": "Windows",
+        "ConnectionMode": "Auto",
+        "Agent": {
+          "Enabled": false,
+          "Port": 47820
+        },
+        "MacAddress": "00-11-22-33-44-55",
+        "BroadcastAddress": "192.168.1.255",
+        "WolPort": 9,
+        "WakeTimeoutSeconds": 60,
+        "ConfirmShutdown": true,
+        "RemoteDesktopCommand": "mstsc.exe",
+        "RemoteDesktopArgs": "/v:{HostIp}"
+      },
+      "WindowsServices": [
+        {
+          "ServiceName": "SunshineService",
+          "DisplayName": "Sunshine",
+          "Scope": "",
+          "PinnedToHome": true
+        }
+      ],
+      "ScriptServices": [
+        {
+          "Id": "inferzero-default",
+          "DisplayName": "InferZero LLM",
+          "WorkingDirectory": "~/apps/inferzero",
+          "StartCommand": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+          "ScriptGlob": "start-*.ps1",
+          "SelectedScript": "",
+          "ProcessName": "serverz",
+          "ProcessCommandMatch": "",
+          "StopCommand": "",
+          "LocalHealthUrl": "http://127.0.0.1:18080/health",
+          "LocalPropsUrl": "http://127.0.0.1:18080/props",
+          "PinnedToHome": true
+        }
+      ],
+      "Bridge": {
+        "SshHost": "WORKSTATION",
+        "Forwards": [
+          {
+            "Id": "fwd-llm",
+            "Name": "InferZero LLM",
+            "LocalPort": 18080,
+            "RemotePort": 18080,
+            "UseHttps": false,
+            "Enabled": true
+          },
+          {
+            "Id": "fwd-sunshine",
+            "Name": "Sunshine",
+            "LocalPort": 47990,
+            "RemotePort": 47990,
+            "UseHttps": true,
+            "Enabled": false
+          },
+          {
+            "Id": "fwd-webui",
+            "Name": "Web UI Redirect",
+            "LocalPort": 3000,
+            "RemotePort": 8188,
+            "UseHttps": false,
+            "Enabled": false
+          }
+        ],
+        "AutoReconnect": true,
+        "AutoConnectOnLaunch": false,
+        "AutoConnectOnOnline": true
+      },
+      "Display": {
+        "ManageSunshine": true,
+        "SyncSunshineOutput": true,
+        "SuspendShellInServerMode": true,
+        "TrimOverlaysInServerMode": true,
+        "RecycleDwmInServerMode": true,
+        "PreferredVddInstanceId": ""
+      },
+      "KeepAwake": {
+        "AutoKeepAwakeOnWake": true,
+        "AutoKeepAwakeWithBridge": true,
+        "UnloadVramBeforeLinuxSleep": true
+      }
+    },
+    {
+      "Id": "host-ai-server-ubuntu",
+      "Profile": {
+        "DisplayName": "AI Server (Ubuntu)",
+        "SshHost": "ai-server",
+        "HostIp": "192.168.1.50",
+        "SshUsername": "",
+        "SshPort": 22,
+        "OsKind": "Linux",
+        "ConnectionMode": "Auto",
+        "Agent": {
+          "Enabled": false,
+          "Port": 47820
+        },
+        "MacAddress": "00-11-22-33-44-55",
+        "BroadcastAddress": "192.168.1.255",
+        "WolPort": 9,
+        "WakeTimeoutSeconds": 60,
+        "ConfirmShutdown": true,
+        "RemoteDesktopCommand": "mstsc.exe",
+        "RemoteDesktopArgs": "/v:{HostIp}"
+      },
+      "WindowsServices": [
+        {
+          "ServiceName": "sunshine.service",
+          "DisplayName": "Sunshine",
+          "Scope": "user",
+          "PinnedToHome": true
+        }
+      ],
+      "ScriptServices": [
+        {
+          "Id": "linux-llm-default",
+          "DisplayName": "Local LLM Server",
+          "WorkingDirectory": "~/apps/llm-server",
+          "StartCommand": "bash \"{script}\"",
+          "ScriptGlob": "start-*.sh",
+          "SelectedScript": "",
+          "ProcessName": "python3",
+          "ProcessCommandMatch": "server.py",
+          "StopCommand": "",
+          "LocalHealthUrl": "http://127.0.0.1:8090/health",
+          "LocalPropsUrl": "http://127.0.0.1:8090/props",
+          "PinnedToHome": true
+        }
+      ],
+      "Bridge": {
+        "SshHost": "ai-server",
+        "Forwards": [
+          {
+            "Id": "fwd-linux-llm",
+            "Name": "Local LLM Server",
+            "LocalPort": 8090,
+            "RemotePort": 8090,
+            "UseHttps": false,
+            "Enabled": true
+          },
+          {
+            "Id": "fwd-linux-sunshine",
+            "Name": "Sunshine",
+            "LocalPort": 47990,
+            "RemotePort": 47990,
+            "UseHttps": true,
+            "Enabled": false
+          }
+        ],
+        "AutoReconnect": true,
+        "AutoConnectOnLaunch": false,
+        "AutoConnectOnOnline": true
+      },
+      "Display": {
+        "ManageSunshine": true,
+        "SyncSunshineOutput": false,
+        "SuspendShellInServerMode": false,
+        "TrimOverlaysInServerMode": false,
+        "RecycleDwmInServerMode": false,
+        "PreferredVddInstanceId": ""
+      },
+      "KeepAwake": {
+        "AutoKeepAwakeOnWake": true,
+        "AutoKeepAwakeWithBridge": true,
+        "UnloadVramBeforeLinuxSleep": true
+      }
+    }
+  ],
   "Profile": {
-    "DisplayName": "Desktop PC",
-    "SshHost": "MY-PC",
+    "DisplayName": "Workstation PC (Windows)",
+    "SshHost": "WORKSTATION",
     "HostIp": "192.168.1.50",
     "SshUsername": "",
     "SshPort": 22,
+    "OsKind": "Windows",
+    "ConnectionMode": "Auto",
+    "Agent": {
+      "Enabled": false,
+      "Port": 47820
+    },
     "MacAddress": "00-11-22-33-44-55",
     "BroadcastAddress": "192.168.1.255",
     "WolPort": 9,
@@ -13,12 +201,11 @@
     "RemoteDesktopCommand": "mstsc.exe",
     "RemoteDesktopArgs": "/v:{HostIp}"
   },
-  "ThemeMode": "Auto",
-  "StartWithWindows": false,
   "WindowsServices": [
     {
       "ServiceName": "SunshineService",
       "DisplayName": "Sunshine",
+      "Scope": "",
       "PinnedToHome": true
     }
   ],
@@ -39,24 +226,48 @@
     }
   ],
   "Bridge": {
-    "SshHost": "MY-PC",
+    "SshHost": "WORKSTATION",
     "Forwards": [
       {
         "Id": "fwd-llm",
         "Name": "InferZero LLM",
         "LocalPort": 18080,
         "RemotePort": 18080,
+        "UseHttps": false,
         "Enabled": true
+      },
+      {
+        "Id": "fwd-sunshine",
+        "Name": "Sunshine",
+        "LocalPort": 47990,
+        "RemotePort": 47990,
+        "UseHttps": true,
+        "Enabled": false
       },
       {
         "Id": "fwd-webui",
         "Name": "Web UI Redirect",
         "LocalPort": 3000,
         "RemotePort": 8188,
+        "UseHttps": false,
         "Enabled": false
       }
     ],
     "AutoReconnect": true,
-    "AutoConnectOnLaunch": false
+    "AutoConnectOnLaunch": false,
+    "AutoConnectOnOnline": true
+  },
+  "Display": {
+    "ManageSunshine": true,
+    "SyncSunshineOutput": true,
+    "SuspendShellInServerMode": true,
+    "TrimOverlaysInServerMode": true,
+    "RecycleDwmInServerMode": true,
+    "PreferredVddInstanceId": ""
+  },
+  "KeepAwake": {
+    "AutoKeepAwakeOnWake": true,
+    "AutoKeepAwakeWithBridge": true,
+    "UnloadVramBeforeLinuxSleep": true
   }
 }

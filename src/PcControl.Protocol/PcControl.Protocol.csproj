@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>PcControl.Protocol</RootNamespace>
+    <AssemblyName>PcControl.Protocol</AssemblyName>
+    <Product>PC Control Protocol</Product>
+    <Company>imesha10</Company>
+    <Description>Shared zero-dependency protocol DTOs, routes, discovery packets, UEFI boot order parsers, dual-boot matcher, and SSH config helpers for PC Control Desktop and PC Control Agent.</Description>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="PcControlDesktop.Tests" />
+  </ItemGroup>
+
+</Project>

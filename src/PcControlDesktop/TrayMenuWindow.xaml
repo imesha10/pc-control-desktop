@@ -27,15 +27,35 @@
             <!-- PC Status Header -->
             <Border Padding="9,7,9,8">
                 <StackPanel>
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse x:Name="PcStatusDot" Width="8" Height="8" Fill="#94A3B8" VerticalAlignment="Center" Margin="0,0,7,0" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Ellipse x:Name="PcStatusDot" Grid.Column="0" Width="8" Height="8" Fill="#94A3B8" VerticalAlignment="Center" Margin="0,0,7,0" />
                         <TextBlock x:Name="PcTitleText"
+                                   Grid.Column="1"
                                    Text="Desktop PC · Checking…"
                                    FontSize="12.5"
                                    FontWeight="SemiBold"
                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                   TextTrimming="CharacterEllipsis" />
-                    </StackPanel>
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <Border x:Name="PcTransportBadge"
+                                Grid.Column="2"
+                                Margin="6,0,0,0"
+                                Padding="6,1.5"
+                                CornerRadius="7"
+                                Background="{DynamicResource ChipFillBrush}"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="PcTransportBadgeText"
+                                       Text="Win · SSH"
+                                       FontSize="9.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource ChipTextBrush}" />
+                        </Border>
+                    </Grid>
                     <TextBlock x:Name="PcMetaText"
                                Text="192.168.1.50"
                                FontFamily="Cascadia Mono, Consolas"
@@ -77,6 +97,23 @@
                     </StackPanel>
                 </Button>
             </Grid>
+
+            <!-- 1-Click Sticky Dual-Boot Switch Button (shown when online with a dual-boot target) -->
+            <Button x:Name="DualBootSwitchBtn"
+                    Visibility="Collapsed"
+                    Margin="4,0,4,5"
+                    Style="{StaticResource ChipButton}"
+                    BorderBrush="{DynamicResource NavPillActiveBorderBrush}"
+                    BorderThickness="1"
+                    Padding="9,6"
+                    HorizontalContentAlignment="Center"
+                    Click="OnSwitchDualBootClick"
+                    ToolTip="Set sticky UEFI BootOrder and reboot into the other OS">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="DualBootSwitchIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE756;" FontSize="11.5" Margin="0,0,6,0" VerticalAlignment="Center" />
+                    <TextBlock x:Name="DualBootSwitchLabel" Text="Switch to Ubuntu (Sticky)" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
 
             <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,4" />
 
@@ -139,8 +176,8 @@
 
             <Button Style="{StaticResource TrayMenuItemStyle}" Click="OnRemoteDesktopClick">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8AF;" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center" />
-                    <TextBlock Text="Launch Remote Desktop" VerticalAlignment="Center" />
+                    <TextBlock x:Name="RemoteDesktopMenuIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8AF;" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center" />
+                    <TextBlock x:Name="RemoteDesktopMenuLabel" Text="Launch Remote Desktop" VerticalAlignment="Center" />
                 </StackPanel>
             </Button>
 

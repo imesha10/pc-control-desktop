@@ -59,7 +59,8 @@
                            FontWeight="SemiBold"
                            Foreground="{DynamicResource TextPrimaryBrush}"
                            VerticalAlignment="Center" />
-                <Border Margin="9,0,0,0"
+                <Border x:Name="TitleBarOsBadgeBorder"
+                        Margin="9,0,0,0"
                         Padding="7,2"
                         CornerRadius="9"
                         Background="{DynamicResource ChipFillBrush}"
@@ -116,7 +117,7 @@
                     </StackPanel>
                 </Button>
 
-                <Button x:Name="TabBridgeBtn" Grid.Column="6" Style="{StaticResource NavTabButton}" Padding="6,6" Click="OnNavTabClick" Tag="3" ToolTip="SSH Loopback Port Forwarding (Ctrl+4)">
+                <Button x:Name="TabBridgeBtn" Grid.Column="6" Style="{StaticResource NavTabButton}" Padding="6,6" Click="OnNavTabClick" Tag="3" ToolTip="Encrypted Loopback Port Bridge (Agent TLS 1.3 / OpenSSH) (Ctrl+4)">
                     <StackPanel Orientation="Horizontal">
                         <Ellipse x:Name="NavBridgeDot" Width="6" Height="6" Fill="#64748B" VerticalAlignment="Center" Margin="0,0,5,0" />
                         <TextBlock Text="Bridge" FontSize="12" VerticalAlignment="Center" />
@@ -132,8 +133,51 @@
             </Grid>
         </Border>
 
-        <!-- ROW 2: Reserved spacer (notifications now float over content with zero layout shift) -->
-        <Grid Grid.Row="2" Visibility="Collapsed" />
+        <!-- ROW 2: Global Dual-Boot Status Ribbon (visible across ALL 5 tabs when peeking offline OS while sibling is running) -->
+        <Border x:Name="GlobalDualBootRibbon"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                Margin="16,0,16,8"
+                Padding="11,7"
+                CornerRadius="10"
+                Background="{DynamicResource BootingBgBrush}"
+                BorderBrush="{DynamicResource BootingBorderBrush}"
+                BorderThickness="1">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Ellipse Grid.Column="0"
+                         Width="7" Height="7"
+                         Fill="{DynamicResource OnlineAccentBrush}"
+                         VerticalAlignment="Center"
+                         Margin="0,0,8,0" />
+                <TextBlock x:Name="GlobalDualBootRibbonText"
+                           Grid.Column="1"
+                           Text="AI Server (Linux) is currently running on 192.168.1.50"
+                           FontSize="11.2"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimaryBrush}"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="0,0,8,0" />
+                <Button x:Name="GlobalDualBootSwitchBtn"
+                        Grid.Column="2"
+                        Style="{StaticResource ChipButton}"
+                        BorderBrush="{DynamicResource NavPillActiveBorderBrush}"
+                        BorderThickness="1"
+                        Padding="9,4"
+                        VerticalAlignment="Center"
+                        Click="OnGlobalDualBootSwitchClick">
+                    <TextBlock x:Name="GlobalDualBootSwitchBtnText"
+                               Text="Switch to AI Server"
+                               FontSize="10.8"
+                               FontWeight="SemiBold" />
+                </Button>
+            </Grid>
+        </Border>
 
         <!-- ROW 3: Page Content Host -->
         <ScrollViewer x:Name="MainScrollViewer"
@@ -284,6 +328,151 @@
                                 </Button>
                             </Grid>
 
+                            <!-- Unified 2-Segment Dual-Boot Sticky UEFI OS Switcher -->
+                            <StackPanel x:Name="DualBootSwitcherPanel" Visibility="Collapsed" Margin="0,11,0,0">
+                                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,8" />
+                                <Grid Margin="1,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DualBootHeaderLabel"
+                                                   Text="DUAL-BOOT UEFI"
+                                                   FontSize="10"
+                                                   FontWeight="Bold"
+                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="DualBootHeaderHintText"
+                                                   Text=""
+                                                   FontSize="10.2"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource BootingAccentBrush}"
+                                                   Margin="8,0,0,0"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+
+                                    <Grid Grid.Column="1" VerticalAlignment="Center">
+                                        <Button x:Name="DualBootMenuBtn"
+                                                Style="{StaticResource SubtleButton}"
+                                                Padding="6,2.5"
+                                                Click="OnDualBootMenuClick"
+                                                ToolTip="Dual-boot sticky default &amp; workspace options">
+                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE712;" FontSize="12" VerticalAlignment="Center" />
+                                        </Button>
+
+                                        <Popup x:Name="DualBootMenuPopup"
+                                               PlacementTarget="{Binding ElementName=DualBootMenuBtn}"
+                                               Placement="Bottom"
+                                               StaysOpen="False"
+                                               AllowsTransparency="True">
+                                            <Border Background="{DynamicResource MenuBackgroundBrush}"
+                                                    BorderBrush="{DynamicResource MenuBorderBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="10"
+                                                    Padding="5"
+                                                    MinWidth="236"
+                                                    Margin="0,4,0,0">
+                                                <Border.Effect>
+                                                    <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="4" Opacity="0.45" Direction="270" />
+                                                </Border.Effect>
+                                                <StackPanel>
+                                                    <TextBlock Text="UEFI STICKY BOOT OPTIONS"
+                                                               FontSize="9.5"
+                                                               FontWeight="Bold"
+                                                               Foreground="{DynamicResource TextMutedBrush}"
+                                                               Margin="8,3,8,4" />
+                                                    <Button x:Name="DualBootMenuSetStickyBtn" Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnDualBootSetStickyOnlyClick">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE734;" FontSize="11.5" Foreground="{DynamicResource BootingAccentBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                            <TextBlock x:Name="DualBootMenuSetStickyText" Text="Set Sticky Default Only (no reboot)" FontSize="11.5" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button x:Name="DualBootMenuRestoreStickyBtn" Visibility="Collapsed" Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnDualBootRestoreCurrentStickyClick">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE735;" FontSize="11.5" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                            <TextBlock x:Name="DualBootMenuRestoreStickyText" Text="Make Current OS Sticky Default" FontSize="11.5" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button x:Name="DualBootMenuPeekBtn" Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnDualBootPeekOtherWorkspaceClick">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE890;" FontSize="11.5" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                            <TextBlock x:Name="DualBootMenuPeekText" Text="Peek Other OS Workspace" FontSize="11.5" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,3,6,3" />
+                                                    <Button x:Name="DualBootMenuRefreshBtn" Style="{StaticResource TrayMenuItemStyle}" Padding="9,6" Click="OnDualBootRefreshBootOrderClick">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE72C;" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                                            <TextBlock Text="Refresh UEFI Boot Order" FontSize="11.5" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                </StackPanel>
+                                            </Border>
+                                        </Popup>
+                                    </Grid>
+                                </Grid>
+
+                                <Border Padding="3"
+                                        CornerRadius="10"
+                                        Background="{DynamicResource NavBarBgBrush}"
+                                        BorderBrush="{DynamicResource CardBorderBrush}"
+                                        BorderThickness="1">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="4" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Button x:Name="DualBootWinBtn"
+                                                Grid.Column="0"
+                                                Style="{StaticResource NavTabButton}"
+                                                Padding="8,7"
+                                                Tag="Windows"
+                                                Click="OnDualBootSegmentClick">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Ellipse x:Name="DualBootWinLiveDot" Width="6.5" Height="6.5" Fill="{DynamicResource OnlineAccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" Visibility="Collapsed" />
+                                                <TextBlock x:Name="DualBootWinGlyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7F4;" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="DualBootWinLabel" Text="Windows" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                <Border x:Name="DualBootWinDefaultBadge"
+                                                        Visibility="Collapsed"
+                                                        Margin="6,0,0,0"
+                                                        Padding="5.5,1"
+                                                        CornerRadius="6"
+                                                        Background="{DynamicResource BootingBgBrush}"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="★ Default" FontSize="9.2" FontWeight="Bold" Foreground="{DynamicResource BootingAccentBrush}" />
+                                                </Border>
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Button x:Name="DualBootLinuxBtn"
+                                                Grid.Column="2"
+                                                Style="{StaticResource NavTabButton}"
+                                                Padding="8,7"
+                                                Tag="Linux"
+                                                Click="OnDualBootSegmentClick">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Ellipse x:Name="DualBootLinuxLiveDot" Width="6.5" Height="6.5" Fill="{DynamicResource OnlineAccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" Visibility="Collapsed" />
+                                                <TextBlock x:Name="DualBootLinuxGlyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE756;" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="DualBootLinuxLabel" Text="Ubuntu" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                <Border x:Name="DualBootLinuxDefaultBadge"
+                                                        Visibility="Collapsed"
+                                                        Margin="6,0,0,0"
+                                                        Padding="5.5,1"
+                                                        CornerRadius="6"
+                                                        Background="{DynamicResource BootingBgBrush}"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="★ Default" FontSize="9.2" FontWeight="Bold" Foreground="{DynamicResource BootingAccentBrush}" />
+                                                </Border>
+                                            </StackPanel>
+                                        </Button>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+
                             <!-- Primary Wake CTA (hidden while 3-Stage Boot Tracker is active) -->
                             <Button x:Name="WakePrimaryButton"
                                     Margin="0,14,0,0"
@@ -356,8 +545,8 @@
                     <!-- Tactile 3-Column Power Controls -->
                     <Grid Margin="2,12,2,6">
                         <TextBlock Text="POWER CONTROLS" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
-                        <Border HorizontalAlignment="Right" Padding="8,2.5" CornerRadius="8" Background="{DynamicResource OnlineBgBrush}" BorderBrush="{DynamicResource OnlineBorderBrush}" BorderThickness="1">
-                            <TextBlock Text="Encrypted SSH" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource OnlineAccentBrush}" />
+                        <Border x:Name="PowerControlsTransportBadge" HorizontalAlignment="Right" Padding="8,2.5" CornerRadius="8" Background="{DynamicResource OnlineBgBrush}" BorderBrush="{DynamicResource OnlineBorderBrush}" BorderThickness="1">
+                            <TextBlock x:Name="PowerControlsTransportText" Text="Encrypted SSH" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource OnlineAccentBrush}" />
                         </Border>
                     </Grid>
 
@@ -528,21 +717,6 @@
                                     </Popup>
                                 </Grid>
                             </Grid>
-
-                            <!-- Dual-Boot Remote Switch Row (shown on Linux when GRUB Windows entry is detected) -->
-                            <Grid x:Name="DualBootActionRow" Visibility="Collapsed" Margin="0,8,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE7F4;" FontSize="11.5" Foreground="{DynamicResource ChipTextBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                    <TextBlock x:Name="DualBootMetaText" Text="Dual-Boot: Windows Boot Manager" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                </StackPanel>
-                                <Button x:Name="RebootToWindowsBtn" Grid.Column="1" Style="{StaticResource ChipButton}" BorderBrush="{DynamicResource NavPillActiveBorderBrush}" BorderThickness="1" Padding="9,4" Click="OnRebootToWindowsClick" ToolTip="Run grub-reboot and reboot this PC into Windows">
-                                    <TextBlock Text="Reboot to Windows" FontSize="11" FontWeight="SemiBold" />
-                                </Button>
-                            </Grid>
                         </StackPanel>
                     </Border>
 
@@ -567,9 +741,9 @@
                         </Border>
                     </StackPanel>
 
-                    <!-- SSH Loopback Bridge Quick Bar -->
+                    <!-- Loopback Port Bridge Quick Bar -->
                     <Grid Margin="2,12,2,5">
-                        <TextBlock Text="SSH PORT BRIDGE" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock x:Name="HomeBridgeSectionTitle" Text="PORT BRIDGE" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
                         <Button Style="{StaticResource SubtleButton}" Padding="6,2" HorizontalAlignment="Right" Click="OnJumpToBridgeClick">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="Open Bridge" FontSize="11" Foreground="{DynamicResource ChipTextBrush}" VerticalAlignment="Center" />
@@ -594,12 +768,15 @@
                                 <TextBlock x:Name="HomeBridgeIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE71B;" FontSize="14" Foreground="{DynamicResource OfflineAccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Border>
                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="Loopback Tunnel" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
-                                    <Border x:Name="HomeBridgeBadge" Margin="7,0,0,0" Padding="6,1.5" CornerRadius="8" Background="{DynamicResource OfflineBgBrush}">
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="Loopback Bridge" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                    <Border x:Name="HomeBridgeBadge" Margin="6,0,0,0" Padding="6,1.5" CornerRadius="8" Background="{DynamicResource OfflineBgBrush}" VerticalAlignment="Center">
                                         <TextBlock x:Name="HomeBridgeBadgeText" Text="Off" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource OfflineAccentBrush}" />
                                     </Border>
-                                </StackPanel>
+                                    <Border x:Name="HomeBridgeTransportBadge" Margin="5,0,0,0" Padding="6,1.5" CornerRadius="8" Background="{DynamicResource ChipFillBrush}" VerticalAlignment="Center">
+                                        <TextBlock x:Name="HomeBridgeTransportText" Text="Encrypted OpenSSH" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipTextBrush}" />
+                                    </Border>
+                                </WrapPanel>
                                 <TextBlock x:Name="HomeBridgeSubText" Text="127.0.0.1:18080 → host:18080" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                             <Button x:Name="HomeBridgeToggleBtn" Grid.Column="2" Content="Connect All" Style="{StaticResource SecondaryButton}" Padding="11,6" VerticalAlignment="Center" Click="OnBridgeMasterActionClick" />
@@ -834,7 +1011,7 @@
                     <Grid Margin="2,0,2,10">
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="Services &amp; Background Apps" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            <TextBlock Text="Manage Windows services and local AI/app servers over SSH" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,1,0,0" />
+                            <TextBlock x:Name="ServicesSubtitleText" Text="Manage Windows services and local AI/app servers via Agent" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,1,0,0" />
                         </StackPanel>
                         <Button x:Name="RefreshServicesBtn" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource SecondaryButton}" Padding="10,6" Click="OnRefreshServicesClick">
                             <StackPanel Orientation="Horizontal">
@@ -1053,7 +1230,7 @@
                                         </Button>
                                     </StackPanel>
                                 </Grid>
-                                <TextBlock Text="Live non-OS processes &amp; servers over SSH — click + Add to pre-fill launcher" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
+                                <TextBlock Text="Live non-OS processes &amp; servers — click + Add to pre-fill launcher" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,8" />
                                 <StackPanel x:Name="RunningAppsResultsPanel" />
                             </StackPanel>
                         </Border>
@@ -1113,7 +1290,12 @@
                                 </Grid>
 
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
-                                    <TextBlock x:Name="BridgeHeadlineText" Text="Bridge Off" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock x:Name="BridgeHeadlineText" Text="Bridge Off" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <Border x:Name="BridgeTransportPill" Margin="7,0,0,0" Padding="6.5,1.5" CornerRadius="8" Background="{DynamicResource ChipFillBrush}" VerticalAlignment="Center">
+                                            <TextBlock x:Name="BridgeTransportPillText" Text="Encrypted OpenSSH" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource ChipTextBrush}" />
+                                        </Border>
+                                    </WrapPanel>
                                     <TextBlock x:Name="BridgeRouteSummaryText" Text="127.0.0.1 loopback only • Never exposed on LAN" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                                     <TextBlock x:Name="BridgeMetaText" Text="Encrypted OpenSSH • Toggle rules below or Connect All" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,1,0,0" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
@@ -1224,8 +1406,13 @@
                     <Border Margin="0,4,0,0" Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="13,11">
                         <StackPanel>
                             <Grid Margin="0,0,0,9">
-                                <TextBlock Text="Auto-reconnect if an SSH tunnel drops" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="Auto-reconnect if a bridge tunnel drops" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <CheckBox x:Name="AutoReconnectCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnBridgeOptionChanged" Unchecked="OnBridgeOptionChanged" />
+                            </Grid>
+
+                            <Grid Margin="0,0,0,9">
+                                <TextBlock Text="Connect enabled tunnels automatically when PC comes online" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <CheckBox x:Name="AutoConnectOnOnlineCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnBridgeOptionChanged" Unchecked="OnBridgeOptionChanged" />
                             </Grid>
 
                             <Grid>
@@ -1404,6 +1591,56 @@
                                     <Button x:Name="OsLinuxBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Content="Linux" Tag="Linux" Click="OnOsPlatformSelectClick" />
                                 </StackPanel>
                             </Grid>
+
+                            <Grid Margin="0,0,0,9">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Connection Mode" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                                    <Button x:Name="ConnModeAutoBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Margin="0,0,5,0" Content="Auto" Tag="Auto" Click="OnConnectionModeSelectClick" ToolTip="Prefer paired PC Control Agent (TLS 1.3), fall back to SSH automatically" />
+                                    <Button x:Name="ConnModeAgentBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Margin="0,0,5,0" Content="Agent" Tag="Agent" Click="OnConnectionModeSelectClick" ToolTip="Always use paired PC Control Agent (pinned TLS 1.3)" />
+                                    <Button x:Name="ConnModeSshBtn" Style="{StaticResource SecondaryButton}" Padding="9,3.5" Content="SSH" Tag="Ssh" Click="OnConnectionModeSelectClick" ToolTip="Always use OpenSSH transport" />
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- Agent Pairing Status & 1-Click Pair Strip -->
+                            <Border x:Name="AgentPairingStatusCard"
+                                    Margin="0,0,0,10"
+                                    Padding="10,8"
+                                    CornerRadius="9"
+                                    Background="{DynamicResource SubtleSurfaceBrush}"
+                                    BorderBrush="{DynamicResource DividerBrush}"
+                                    BorderThickness="1">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse x:Name="AgentSettingsStatusDot" Width="6.5" Height="6.5" Fill="{DynamicResource OfflineAccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="AgentSettingsStatusTitle" Text="Not Paired · SSH Mode" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="AgentSettingsStatusMeta" Text="Pair via 6-digit code for zero-config Agent control &amp; TLS 1.3 bridge" FontFamily="Cascadia Mono, Consolas" FontSize="9.8" Foreground="{DynamicResource TextSecondaryBrush}" Margin="12.5,2,0,0" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                    <Button x:Name="PairAgentSettingsBtn"
+                                            Grid.Column="1"
+                                            Style="{StaticResource ChipButton}"
+                                            BorderBrush="{DynamicResource NavPillActiveBorderBrush}"
+                                            BorderThickness="1"
+                                            Padding="9,5.5"
+                                            VerticalAlignment="Center"
+                                            Click="OnPairAgentClick"
+                                            ToolTip="Discover PC Control Agents on LAN and pair with a 6-digit code">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE83D;" FontSize="11" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="PairAgentSettingsBtnText" Text="Pair / Re-Pair Agent" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+                            </Border>
                             <Grid Margin="0,0,0,9">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -1514,6 +1751,18 @@
                             <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,2,0,10" />
 
                             <Grid Margin="0,0,0,9">
+                                <TextBlock Text="Auto-switch dual-boot OS workspace when detected" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}"
+                                           ToolTip="Automatically switch active workspace &amp; Bridge tunnels when the other OS on a dual-boot PC comes online" />
+                                <CheckBox x:Name="AutoSwitchDualBootCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDualBootAndBridgePrefsChanged" Unchecked="OnDualBootAndBridgePrefsChanged" />
+                            </Grid>
+
+                            <Grid Margin="0,0,0,9">
+                                <TextBlock Text="Auto-connect Bridge tunnels when PC comes online" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}"
+                                           ToolTip="Automatically start enabled Port Bridge tunnels whenever the target PC transitions from Offline to Online" />
+                                <CheckBox x:Name="SettingsAutoConnectOnOnlineCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnDualBootAndBridgePrefsChanged" Unchecked="OnDualBootAndBridgePrefsChanged" />
+                            </Grid>
+
+                            <Grid Margin="0,0,0,9">
                                 <TextBlock Text="Auto Keep-Awake after Wake-on-LAN" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                                 <CheckBox x:Name="AutoKeepAwakeOnWakeCheck" Style="{StaticResource ToggleSwitchStyle}" HorizontalAlignment="Right" Checked="OnKeepAwakePrefsChanged" Unchecked="OnKeepAwakePrefsChanged" />
                             </Grid>
@@ -1549,10 +1798,30 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- 3. SSH Security & Remote Authorized Keys -->
-                    <TextBlock Text="SSH SECURITY &amp; REMOTE KEYS" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" Margin="2,0,2,6" />
+                    <!-- 3. Agent & SSH Security / Remote Authorized Keys -->
+                    <TextBlock Text="AGENT &amp; SSH SECURITY" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}" Margin="2,0,2,6" />
                     <Border Background="{DynamicResource CardFillBrush}" BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
                         <StackPanel>
+                            <Grid x:Name="AgentSecurityActionsRow" Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="8" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button x:Name="TestAgentBtn" Grid.Column="0" Style="{StaticResource SecondaryButton}" Padding="10,7" Click="OnTestAgentClick" ToolTip="Verify pinned TLS 1.3 connection to PC Control Agent">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE83D;" FontSize="12.5" Foreground="{DynamicResource OnlineAccentBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="Test Agent" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="AutoSetupSshSettingsBtn" Grid.Column="2" Style="{StaticResource ChipButton}" BorderBrush="{DynamicResource NavPillActiveBorderBrush}" BorderThickness="1" Padding="10,7" Click="OnAutoSetupSshFromSettingsClick" ToolTip="Deploy local Ed25519 key &amp; write dual-boot-safe ~/.ssh/config entry over Agent">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE756;" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="AutoSetupSshSettingsBtnText" Text="Auto-Setup SSH" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
                             <Grid Margin="0,0,0,9">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -1778,7 +2047,19 @@
                                             <TextBlock x:Name="HostSwitcherToggleShortcutsText" Text="Show shortcut aliases" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" />
                                         </Button>
                                     </StackPanel>
-                                    <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,5,6,4" />
+                                    <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="6,5,6,5" />
+                                    <Button Style="{StaticResource ChipButton}"
+                                            BorderBrush="{DynamicResource NavPillActiveBorderBrush}"
+                                            BorderThickness="1"
+                                            Padding="10,6"
+                                            Margin="2,0,2,4"
+                                            HorizontalContentAlignment="Center"
+                                            Click="OnPairAgentFromPopupClick">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE83D;" FontSize="11.5" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="+ Pair Agent on LAN" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
@@ -1802,7 +2083,7 @@
                             Margin="2,0,0,0"
                             Click="OnRemoteDesktopClick"
                             ToolTip="Launch Remote Desktop connection">
-                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8AF;" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock x:Name="RemoteDesktopIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8AF;" FontSize="12" VerticalAlignment="Center" />
                     </Button>
                 </StackPanel>
 

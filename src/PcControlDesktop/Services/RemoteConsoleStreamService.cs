@@ -53,6 +53,13 @@ public sealed partial class RemoteConsoleStreamService
         PropertyNameCaseInsensitive = true
     };
 
+    private readonly AgentClient _agentClient;
+
+    public RemoteConsoleStreamService(AgentClient? agentClient = null)
+    {
+        _agentClient = agentClient ?? AgentClient.Shared;
+    }
+
     // Strips non-SGR CSI sequences (cursor moves, erase, private modes) and OSC sequences (window title)
     [GeneratedRegex(@"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\[[0-9;?]*[A-LN-Za-ln-z~]|\x1B[@-Z\\-_]")]
     private static partial Regex NonColorAnsiRegex();
@@ -69,6 +76,9 @@ public sealed partial class RemoteConsoleStreamService
         ConsoleTargetRequest target,
         CancellationToken ct)
     {
+        if (profile.UseAgent)
+            return await _agentClient.ResolveConsoleAsync(profile, target, ct);
+
         string safeId = target.ScriptService is not null
             ? RemoteServicesController.SanitizeSafeFileToken(target.ScriptService.Id)
             : string.Empty;
@@ -753,7 +763,13 @@ except Exception as exc:
         Action<ConsoleStreamEvent> onEvent,
         CancellationToken ct)
     {
-        bool isLinux = await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux;
+        if (profile.UseAgent)
+        {
+            await _agentClient.StreamConsoleAsync(profile, source, onEvent, ct);
+            return;
+        }
+
+        bool isLinux = await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux;
         ProcessStartInfo? psi;
         string? stdInLine = null;
         string err;

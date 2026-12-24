@@ -33,12 +33,19 @@ public sealed partial class RemoteKeepAwakeService : IDisposable
         PropertyNameCaseInsensitive = true
     };
 
+    private readonly AgentClient _agentClient;
     private readonly object _gate = new();
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
     private PcProfile? _activeProfile;
     private string _activeTarget = string.Empty;
+    private string _activeReason = string.Empty;
     private bool _disposed;
+
+    public RemoteKeepAwakeService(AgentClient? agentClient = null)
+    {
+        _agentClient = agentClient ?? AgentClient.Shared;
+    }
 
     public KeepAwakeState State { get; private set; } = KeepAwakeState.Off;
     public string Detail { get; private set; } = "Off";
@@ -285,10 +292,17 @@ rm -f "$pidFile"
 echo 'RELEASED'
 """;
 
+    private static string ResolveLeaseTargetKey(PcProfile profile)
+        => profile.UseAgent
+            ? $"agent:{profile.HostIp.Trim()}:{profile.EffectiveAgentPort}"
+            : profile.EffectiveSshTarget;
+
     public Task StartAsync(PcProfile profile, string reason)
     {
         if (_disposed) return Task.CompletedTask;
-        string target = profile.EffectiveSshTarget;
+        if (!profile.UseAgent && !profile.IsSshConfigured) return Task.CompletedTask;
+
+        string target = ResolveLeaseTargetKey(profile);
         if (string.IsNullOrWhiteSpace(target)) return Task.CompletedTask;
 
         lock (_gate)
@@ -314,12 +328,13 @@ echo 'RELEASED'
             cts = new CancellationTokenSource();
             _runCts = cts;
             _activeProfile = profile;
-            _activeTarget = profile.EffectiveSshTarget;
+            _activeTarget = ResolveLeaseTargetKey(profile);
+            _activeReason = reason;
             SetStateLocked(KeepAwakeState.Connecting, "Acquiring remote sleep lock…", null);
         }
 
         EmitLog(LogLevel.Info, $"Keep-Awake starting ({reason})…");
-        Task loopTask = Task.Run(() => RunLeaseLoopAsync(profile, cts.Token), CancellationToken.None);
+        Task loopTask = Task.Run(() => RunLeaseLoopAsync(profile, reason, cts.Token), CancellationToken.None);
         lock (_gate)
         {
             if (ReferenceEquals(_runCts, cts))
@@ -344,6 +359,7 @@ echo 'RELEASED'
             profileToRelease = _activeProfile;
             _activeProfile = null;
             _activeTarget = string.Empty;
+            _activeReason = string.Empty;
             SetStateLocked(KeepAwakeState.Off, "Off", null);
         }
 
@@ -360,27 +376,34 @@ echo 'RELEASED'
         if (cts is not null)
             cts.Dispose();
 
-        if (releaseRemote && wasActive && profileToRelease is { IsSshConfigured: true })
+        if (releaseRemote && wasActive && profileToRelease is not null)
         {
             try
             {
                 using var relCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-                var os = await new PowerController().ResolveRemoteOsAsync(profileToRelease, relCts.Token);
-                if (os == RemoteOsKind.Linux)
+                if (profileToRelease.UseAgent)
                 {
-                    await PowerController.RunRemoteBashAsync(
-                        profileToRelease,
-                        BuildLinuxReleaseLeaseScript(),
-                        8,
-                        relCts.Token);
+                    await _agentClient.ReleaseKeepAwakeAsync(profileToRelease, relCts.Token);
                 }
-                else
+                else if (profileToRelease.IsSshConfigured)
                 {
-                    await PowerController.RunRemotePowerShellAsync(
-                        profileToRelease,
-                        BuildReleaseLeaseScript(),
-                        8,
-                        relCts.Token);
+                    var os = await new PowerController(_agentClient).ResolveRemoteOsAsync(profileToRelease, relCts.Token);
+                    if (os == RemoteOsKind.Linux)
+                    {
+                        await PowerController.RunRemoteBashAsync(
+                            profileToRelease,
+                            BuildLinuxReleaseLeaseScript(),
+                            8,
+                            relCts.Token);
+                    }
+                    else
+                    {
+                        await PowerController.RunRemotePowerShellAsync(
+                            profileToRelease,
+                            BuildReleaseLeaseScript(),
+                            8,
+                            relCts.Token);
+                    }
                 }
             }
             catch
@@ -393,9 +416,15 @@ echo 'RELEASED'
             EmitLog(LogLevel.Info, reason);
     }
 
-    private async Task RunLeaseLoopAsync(PcProfile profile, CancellationToken ct)
+    private async Task RunLeaseLoopAsync(PcProfile profile, string reason, CancellationToken ct)
     {
-        var os = await new PowerController().ResolveRemoteOsAsync(profile, ct);
+        if (profile.UseAgent)
+        {
+            await RunAgentLeaseLoopAsync(profile, reason, ct);
+            return;
+        }
+
+        var os = await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct);
         bool isLinux = os == RemoteOsKind.Linux;
         string acquireScript = isLinux
             ? BuildLinuxAcquireOrRenewLeaseScript(LeaseTtlSeconds)
@@ -437,13 +466,56 @@ echo 'RELEASED'
         }
     }
 
+    private async Task RunAgentLeaseLoopAsync(PcProfile profile, string reason, CancellationToken ct)
+    {
+        bool isLinux = profile.IsLinux;
+        int failures = 0;
+
+        while (!ct.IsCancellationRequested && IsStillCurrentRun(ct))
+        {
+            var res = await _agentClient.AcquireOrRenewKeepAwakeAsync(profile, LeaseTtlSeconds, reason, ct);
+            if (ct.IsCancellationRequested || !IsStillCurrentRun(ct)) break;
+
+            if (res.Success && res.Active)
+            {
+                bool firstAcquire = State != KeepAwakeState.Active;
+                failures = 0;
+                SetState(KeepAwakeState.Active,
+                    isLinux
+                        ? "Holding Agent systemd-inhibit lock (no display/GPU wake)"
+                        : "Holding Agent SYSTEM power request (no display/GPU wake)",
+                    ActiveSince ?? DateTime.Now);
+                if (firstAcquire)
+                    EmitLog(LogLevel.Success, isLinux
+                        ? "Keep-Awake active via PC Control Agent (systemd-inhibit)."
+                        : "Keep-Awake active via PC Control Agent (PowerRequestSystemRequired).");
+
+                try { await Task.Delay(TimeSpan.FromSeconds(LeaseRenewIntervalSeconds), ct); }
+                catch (OperationCanceledException) { break; }
+            }
+            else
+            {
+                failures++;
+                int retrySec = Math.Min(15, failures * 4);
+                SetState(KeepAwakeState.Connecting,
+                    $"Retrying Agent lease ({(string.IsNullOrWhiteSpace(res.Message) ? "Agent unavailable" : res.Message)})…",
+                    null);
+                try { await Task.Delay(TimeSpan.FromSeconds(retrySec), ct); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 2. Remote Sleep Policy Query (Windows powercfg / Linux logind + WoL + GRUB)
     // -------------------------------------------------------------------------
 
     public async Task<SleepPolicyQueryResult> QuerySleepPolicyAsync(PcProfile profile, CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.QuerySleepPolicyAsync(profile, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             const string bash = """
 python3 - <<'PYEOF'
@@ -605,6 +677,9 @@ foreach ($line in ($reqRaw -split ""`r?`n"")) {{
     {
         if (seconds is < 0 or > 86400)
             return new SleepPolicyQueryResult(false, "Unattended sleep timeout must be between 0 (Never) and 86400 seconds.", null);
+
+        if (profile.UseAgent)
+            return await _agentClient.SetUnattendedSleepAsync(profile, seconds, ct);
 
         string ps = $@"
 $ErrorActionPreference = 'Stop'

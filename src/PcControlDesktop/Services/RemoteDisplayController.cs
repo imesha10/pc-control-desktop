@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using PcControl.Protocol;
 using PcControlDesktop.Models;
 
 namespace PcControlDesktop.Services;
@@ -18,6 +19,13 @@ public sealed class RemoteDisplayController
     {
         PropertyNameCaseInsensitive = true
     };
+
+    private readonly AgentClient _agentClient;
+
+    public RemoteDisplayController(AgentClient? agentClient = null)
+    {
+        _agentClient = agentClient ?? AgentClient.Shared;
+    }
 
     // Compact Session 1 interactive helper script (base64-embedded into remote PowerShell)
     // Supports actions: query, isolate-vdd, isolate-physical, monitor-off, monitor-on
@@ -1025,7 +1033,10 @@ while not stop_flag:
         DisplaySettings settings,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.QueryDisplaySnapshotAsync(profile, settings, fast: false, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string py = BuildLinuxDisplaySnapshotPython(fastOnly: false);
             string pyB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(py));
@@ -1078,7 +1089,15 @@ ConvertTo-Json -InputObject $snap -Depth 5 -Compress
         RemoteDisplaySnapshot? previous,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var agentRes = await _agentClient.QueryDisplaySnapshotAsync(profile, settings, fast: true, ct);
+            if (agentRes.Success && agentRes.Snapshot is not null && previous is not null)
+                MergeStaticFields(agentRes.Snapshot, previous);
+            return agentRes;
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string py = BuildLinuxDisplaySnapshotPython(fastOnly: true);
             string pyB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(py));
@@ -1207,7 +1226,7 @@ $expRunning = (@(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)).Co
         }
     }
 
-    private static void MergeStaticFields(RemoteDisplaySnapshot fast, RemoteDisplaySnapshot previous)
+    internal static void MergeStaticFields(RemoteDisplaySnapshot fast, RemoteDisplaySnapshot previous)
     {
         fast.GpuName = previous.GpuName;
         fast.TotalVramMb = previous.TotalVramMb;
@@ -1560,10 +1579,16 @@ Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess' -Lan
         Action<RemoteDisplaySnapshot> onSample,
         CancellationToken ct)
     {
+        if (profile.UseAgent)
+        {
+            await _agentClient.StreamVramAsync(profile, settings, intervalMs, getBaseline, onSample, ct);
+            return;
+        }
+
         string target = profile.EffectiveSshTarget;
         if (string.IsNullOrWhiteSpace(target)) return;
 
-        bool isLinux = await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux;
+        bool isLinux = await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux;
         if (isLinux)
         {
             await StreamLinuxGpuVramLiveAsync(profile, intervalMs, getBaseline, onSample, ct);
@@ -1795,6 +1820,16 @@ Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess' -Lan
 
     public async Task<CommandResult> SetLinuxBootTargetAsync(PcProfile profile, bool headlessBoot, CancellationToken ct)
     {
+        if (profile.UseAgent)
+        {
+            var res = await _agentClient.ApplyDisplayModeAsync(profile, new DisplayModeRequestDto
+            {
+                Mode = "SetBootTarget",
+                HeadlessBoot = headlessBoot
+            }, ct);
+            return new CommandResult(res.Success, res.Message);
+        }
+
         string target = headlessBoot ? "multi-user.target" : "graphical.target";
         string script = $"set -euo pipefail; sudo -n /usr/bin/systemctl set-default {target}; echo 'Default boot target set to {target}.'";
         return await PowerController.RunRemoteBashOutcomeAsync(profile, script, 14, $"Default boot target set to {target}.", ct);
@@ -1806,7 +1841,22 @@ Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess' -Lan
         DisplaySettings settings,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var req = new DisplayModeRequestDto
+            {
+                Mode = targetMode.ToString(),
+                ManageSunshine = settings.ManageSunshine,
+                SyncSunshineOutput = settings.SyncSunshineOutput,
+                SuspendShellInServerMode = settings.SuspendShellInServerMode,
+                TrimOverlaysInServerMode = settings.TrimOverlaysInServerMode,
+                RecycleDwmInServerMode = settings.RecycleDwmInServerMode,
+                PreferredVddInstanceId = settings.PreferredVddInstanceId ?? string.Empty
+            };
+            return await _agentClient.ApplyDisplayModeAsync(profile, req, ct);
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string modeKey = targetMode switch
             {
@@ -2077,7 +2127,16 @@ ConvertTo-Json -InputObject $snap -Depth 5 -Compress
 
     public async Task<CommandResult> SendMonitorPowerAsync(PcProfile profile, bool turnOn, CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var res = await _agentClient.ApplyDisplayModeAsync(profile, new DisplayModeRequestDto
+            {
+                Mode = turnOn ? "MonitorOn" : "MonitorOff"
+            }, ct);
+            return new CommandResult(res.Success, res.Message);
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             string act = turnOn ? "start" : "stop";
             string script = $@"
@@ -2117,7 +2176,16 @@ Write-Output 'OK'
 
     public async Task<CommandResult> RestartExplorerAsync(PcProfile profile, CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var res = await _agentClient.ApplyDisplayModeAsync(profile, new DisplayModeRequestDto
+            {
+                Mode = "RestartShell"
+            }, ct);
+            return new CommandResult(res.Success, res.Message);
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
         {
             const string script = """
 set -euo pipefail

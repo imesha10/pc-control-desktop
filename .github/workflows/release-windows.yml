@@ -1,4 +1,4 @@
-name: Build & Release Windows 11
+name: Build & Release (Desktop + Cross-Platform Agent)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional version tag (e.g. v1.1.0). Leave blank to auto-derive from .csproj Version.'
+        description: 'Optional version tag (e.g. v2.0.0). Leave blank to auto-derive from .csproj Version.'
         required: false
         default: ''
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Test, Package & Release (Windows 11 x64)
+    name: Test, Package & Release (Desktop + Win/Linux Agent)
     runs-on: windows-latest
 
     steps:
@@ -43,7 +43,7 @@ jobs:
         run: |
           [xml]$csproj = Get-Content "src/PcControlDesktop/PcControlDesktop.csproj"
           $version = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
-          if (-not $version) { $version = "1.0.0" }
+          if (-not $version) { $version = "2.0.0" }
 
           $ref = "${{ github.ref }}"
           $manualTag = "${{ github.event.inputs.release_tag }}".Trim()
@@ -94,6 +94,7 @@ jobs:
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -o $portableStage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item config.example.json $portableStage
           Copy-Item Manage-Shortcuts.ps1 $portableStage
@@ -124,6 +125,7 @@ jobs:
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -o $standaloneStage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $exeName = "PC-Control-Desktop-$tag-win-x64-standalone.exe"
           Copy-Item (Join-Path $standaloneStage "PcControlDesktop.exe") (Join-Path $outDir $exeName)
@@ -149,6 +151,7 @@ jobs:
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -o $installerStage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $iscc = @(
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -176,23 +179,71 @@ jobs:
           "setup_name=$setupBase.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         id: installer
 
+      - name: Publish Cross-Platform Agent Binaries (win-x64 & linux-x64, Self-Contained)
+        id: agent
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $agentWinStage   = Join-Path $env:RUNNER_TEMP "stage-agent-win"
+          $agentLinuxStage = Join-Path $env:RUNNER_TEMP "stage-agent-linux"
+          $outDir          = Join-Path $env:RUNNER_TEMP "release-assets"
+          New-Item -ItemType Directory -Force -Path $agentWinStage, $agentLinuxStage, $outDir | Out-Null
+
+          dotnet publish src/PcControlAgent/PcControlAgent.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:Version=$ver `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $agentWinStage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          dotnet publish src/PcControlAgent/PcControlAgent.csproj `
+            -c Release `
+            -r linux-x64 `
+            --self-contained true `
+            -p:Version=$ver `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $agentLinuxStage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $agentWinName   = "PC-Control-Agent-$tag-win-x64.exe"
+          $agentLinuxName = "PC-Control-Agent-$tag-linux-x64"
+
+          Copy-Item (Join-Path $agentWinStage "PcControlAgent.exe") (Join-Path $outDir $agentWinName)
+          Copy-Item (Join-Path $agentLinuxStage "PcControlAgent") (Join-Path $outDir $agentLinuxName)
+
+          "agent_win_name=$agentWinName"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "agent_linux_name=$agentLinuxName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Generate SHA-256 Checksums & Release Notes
         id: notes
         shell: pwsh
         run: |
-          $tag        = "${{ steps.meta.outputs.tag }}"
-          $ver        = "${{ steps.meta.outputs.version }}"
-          $setupName  = "${{ steps.installer.outputs.setup_name }}"
-          $singleName = "${{ steps.standalone.outputs.standalone_name }}"
-          $zipName    = "${{ steps.portable.outputs.portable_name }}"
-          $outDir     = Join-Path $env:RUNNER_TEMP "release-assets"
+          $tag            = "${{ steps.meta.outputs.tag }}"
+          $ver            = "${{ steps.meta.outputs.version }}"
+          $setupName      = "${{ steps.installer.outputs.setup_name }}"
+          $singleName     = "${{ steps.standalone.outputs.standalone_name }}"
+          $zipName        = "${{ steps.portable.outputs.portable_name }}"
+          $agentWinName   = "${{ steps.agent.outputs.agent_win_name }}"
+          $agentLinuxName = "${{ steps.agent.outputs.agent_linux_name }}"
+          $outDir         = Join-Path $env:RUNNER_TEMP "release-assets"
 
           function Format-Size([long]$bytes) {
             if ($bytes -ge 1MB) { return "{0:N1} MB" -f ($bytes / 1MB) }
             return "{0:N0} KB" -f ($bytes / 1KB)
           }
 
-          $files = @($setupName, $singleName, $zipName)
+          $files = @($setupName, $singleName, $zipName, $agentWinName, $agentLinuxName)
           $checksumLines = foreach ($f in $files) {
             $hash = (Get-FileHash -Path (Join-Path $outDir $f) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $f"
@@ -201,9 +252,11 @@ jobs:
           $shaPath = Join-Path $outDir $shaName
           [System.IO.File]::WriteAllLines($shaPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
 
-          $setupSize  = Format-Size (Get-Item (Join-Path $outDir $setupName)).Length
-          $singleSize = Format-Size (Get-Item (Join-Path $outDir $singleName)).Length
-          $zipSize    = Format-Size (Get-Item (Join-Path $outDir $zipName)).Length
+          $setupSize      = Format-Size (Get-Item (Join-Path $outDir $setupName)).Length
+          $singleSize     = Format-Size (Get-Item (Join-Path $outDir $singleName)).Length
+          $zipSize        = Format-Size (Get-Item (Join-Path $outDir $zipName)).Length
+          $agentWinSize   = Format-Size (Get-Item (Join-Path $outDir $agentWinName)).Length
+          $agentLinuxSize = Format-Size (Get-Item (Join-Path $outDir $agentLinuxName)).Length
 
           $prevTag = (git tag --list "v*" --sort=-creatordate | Where-Object { $_ -ne $tag } | Select-Object -First 1)
           if ($prevTag) {
@@ -217,6 +270,7 @@ jobs:
           $commitBlock = ($commits -join "`n")
           $shaBlock    = ($checksumLines -join "`n")
           $shortSha    = "${{ github.sha }}".Substring(0, 7)
+          $fence       = '```'
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $md = @"
@@ -226,7 +280,9 @@ jobs:
 
           ---
 
-          ## 📦 Windows 11 Downloads (x64)
+          ## 📦 Downloads
+
+          ### 💻 PC Control Desktop (Windows 11 x64)
 
           | Package | Asset | Size | Best For |
           | :--- | :--- | :--- | :--- |
@@ -234,22 +290,45 @@ jobs:
           | ⚡ **Standalone Single-File** | ``$singleName`` | $singleSize | Portable single ``.exe`` — no install and no .NET runtime needed |
           | 🪶 **Lightweight Portable** | ``$zipName`` | $zipSize | Ultra-small bundle for PCs with .NET 9 Desktop Runtime installed |
 
-          > **Target Platform:** Windows 11 x64 (Windows 10 2004+ compatible) · **.NET 9 WPF** · **Version:** ``$tag`` (``$ver``) · **Commit:** ``$shortSha``
+          ### 🛡️ PC Control Agent (Cross-Platform Host Daemon)
+
+          | Platform | Asset | Size | Notes |
+          | :--- | :--- | :--- | :--- |
+          | 🪟 **Windows Agent (x64)** | ``$agentWinName`` | $agentWinSize | Self-contained single ``.exe`` — Windows Service + Session-1 helper, pinned TLS 1.3, UEFI boot control |
+          | 🐧 **Ubuntu / Linux Agent (x64)** | ``$agentLinuxName`` | $agentLinuxSize | Self-contained single binary — ``systemd`` service, pinned TLS 1.3, ``efibootmgr`` UEFI boot control |
+
+          > **Desktop:** Windows 11 x64 (Windows 10 2004+ compatible) · **.NET 9 WPF** · **Agent:** Windows x64 & Linux x64 (self-contained, zero NuGet deps) · **Version:** ``$tag`` (``$ver``) · **Commit:** ``$shortSha``
 
           ---
 
-          ## 🚀 Quick Install & Upgrade
+          ## 🚀 Quick Install & Pairing
 
+          ### 1. PC Control Desktop (Controller PC)
           1. Download **``$setupName``** (or the Standalone / Lightweight Portable package) from **Assets** below.
-          2. Run the installer — upgrading over a previous version preserves all your settings, services, and bridge ports in ``%LOCALAPPDATA%\PcControlDesktop\config.json``.
-          3. Pair or sync your config effortlessly with the **PC Control** Android companion app via **Settings → Copy JSON / Import JSON**.
+          2. Run the installer — upgrading over a previous version preserves all your hosts, services, and bridge ports in ``%LOCALAPPDATA%\PcControlDesktop\config.json``.
+
+          ### 2. PC Control Agent (Target PC — Optional, SSH Fallback Included)
+
+          **Windows Host** *(Administrator PowerShell — place in a permanent folder such as ``C:\Program Files\PcControlAgent\``)*:
+          ${fence}powershell
+          .\PcControlAgent.exe install
+          .\PcControlAgent.exe pair
+          ${fence}
+
+          **Ubuntu / Linux Host** *(place in a permanent folder or ``/usr/local/bin/pccontrol-agent``)*:
+          ${fence}bash
+          chmod +x ./pccontrol-agent && sudo ./pccontrol-agent install
+          sudo ./pccontrol-agent pair
+          ${fence}
+
+          3. In **PC Control Desktop**, open **Host Switcher → + Pair Agent on LAN** (or **Settings → Pair Agent**), click your discovered PC, enter the 6-digit code, and optionally click **Auto-Setup SSH** for 1-click terminal access.
 
           <details>
           <summary><strong>🔐 SHA-256 Verification Checksums</strong></summary>
 
-          ````text
+          ${fence}text
           $shaBlock
-          ````
+          ${fence}
 
           </details>
           "@
@@ -258,7 +337,7 @@ jobs:
           "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "sha_name=$shaName"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Upload Windows 11 Build Artifacts
+      - name: Upload Release Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: PC-Control-Desktop-${{ steps.meta.outputs.tag }}
@@ -278,6 +357,8 @@ jobs:
             (Join-Path $outDir "${{ steps.installer.outputs.setup_name }}"),
             (Join-Path $outDir "${{ steps.standalone.outputs.standalone_name }}"),
             (Join-Path $outDir "${{ steps.portable.outputs.portable_name }}"),
+            (Join-Path $outDir "${{ steps.agent.outputs.agent_win_name }}"),
+            (Join-Path $outDir "${{ steps.agent.outputs.agent_linux_name }}"),
             (Join-Path $outDir "${{ steps.notes.outputs.sha_name }}")
           )
 

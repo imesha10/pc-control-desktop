@@ -25,7 +25,38 @@ public partial class MainWindow
 
         BridgeHostBox.Text = host;
         AutoReconnectCheck.IsChecked = _config.Bridge.AutoReconnect;
+        AutoConnectOnOnlineCheck.IsChecked = _config.Bridge.AutoConnectOnOnline;
         AutoConnectCheck.IsChecked = _config.Bridge.AutoConnectOnLaunch;
+    }
+
+    private bool IsBridgeUsingAgentTransport()
+        => _demoMode ? _config.Profile.UseAgent : (_tunnel.AnyRunningOrBusy ? _tunnel.IsUsingAgentTunnel : _config.Profile.UseAgent);
+
+    private string GetBridgeTransportDisplayLabel()
+    {
+        if (_demoMode)
+            return _config.Profile.UseAgent ? "Agent TLS 1.3" : "Encrypted OpenSSH";
+
+        if (_tunnel.AnyRunningOrBusy)
+        {
+            string raw = _tunnel.ActiveTransportLabel;
+            return raw.Equals("OpenSSH", StringComparison.OrdinalIgnoreCase) ? "Encrypted OpenSSH" : raw;
+        }
+
+        return _config.Profile.UseAgent ? "Agent TLS 1.3" : "Encrypted OpenSSH";
+    }
+
+    private async Task AutoConnectBridgeIfDesiredAsync(bool forceBecauseWasActive)
+    {
+        if (_demoMode || _isQuitting || _tunnel.AnyRunningOrBusy) return;
+        if (!forceBecauseWasActive && !_config.Bridge.AutoConnectOnOnline) return;
+        if (!_config.Bridge.Forwards.Any(f => f.Enabled)) return;
+
+        string host = GetDisplayBridgeHost();
+        if (!_config.Profile.UseAgent && string.IsNullOrWhiteSpace(host)) return;
+
+        await _tunnel.ConnectAllEnabledAsync(_config.Profile, host, _config.Bridge.Forwards, _config.Bridge.AutoReconnect);
+        RefreshBridgeUi();
     }
 
     private IReadOnlyDictionary<string, TunnelRuntimeState> GetCurrentTunnelStates()
@@ -48,10 +79,11 @@ public partial class MainWindow
             : (busy > 0 ? BridgeState.Connecting
             : (errors > 0 ? BridgeState.Error : BridgeState.Disconnected)));
 
+        string transportPrefix = IsBridgeUsingAgentTransport() ? "Agent Bridge" : "SSH Bridge";
         string headline = active > 0
-            ? $"SSH Bridge · {active}/{total} Active" + (ready > 0 ? $" ({ready} Ready)" : "")
-            : (busy > 0 ? $"SSH Bridge · Connecting ({busy})…"
-            : (errors > 0 ? "SSH Bridge · Error" : "SSH Bridge · Off"));
+            ? $"{transportPrefix} · {active}/{total} Active" + (ready > 0 ? $" ({ready} Ready)" : "")
+            : (busy > 0 ? $"{transportPrefix} · Connecting ({busy})…"
+            : (errors > 0 ? $"{transportPrefix} · Error" : $"{transportPrefix} · Off"));
 
         var activePorts = _config.Bridge.Forwards
             .Where(f => states.TryGetValue(f.Id, out var st) && st.IsActive)
@@ -104,15 +136,15 @@ public partial class MainWindow
 
         if (_tunnel.AnyRunningOrBusy)
         {
-            await _tunnel.DisconnectAllAsync("Turned all SSH tunnels off.");
+            await _tunnel.DisconnectAllAsync("Turned all Port Bridge tunnels off.");
             RefreshBridgeUi();
             return;
         }
 
         string host = GetDisplayBridgeHost();
-        if (string.IsNullOrWhiteSpace(host))
+        if (!_config.Profile.UseAgent && string.IsNullOrWhiteSpace(host))
         {
-            ShowBanner(BannerKind.Warning, "SSH Host required", "Enter an SSH host alias from ~/.ssh/config first.");
+            ShowBanner(BannerKind.Warning, "Host required", "Pair with PC Control Agent or enter an SSH host alias first.");
             return;
         }
 
@@ -130,7 +162,7 @@ public partial class MainWindow
         }
 
         PersistBridgeSettings();
-        await _tunnel.ConnectAllEnabledAsync(host, _config.Bridge.Forwards, _config.Bridge.AutoReconnect);
+        await _tunnel.ConnectAllEnabledAsync(_config.Profile, host, _config.Bridge.Forwards, _config.Bridge.AutoReconnect);
         RefreshBridgeUi();
     }
 
@@ -239,11 +271,20 @@ public partial class MainWindow
                 break;
         }
 
+        bool usingAgent = IsBridgeUsingAgentTransport();
+        string transportLabel = GetBridgeTransportDisplayLabel();
+
         BridgeHeadlineText.Text = headline;
-        BridgeRouteSummaryText.Text = $"SSH: {hostDisplay}  •  127.0.0.1 loopback only";
+        BridgeTransportPillText.Text = transportLabel;
+        BridgeTransportPill.Background = GetBrush(usingAgent ? "OnlineBgBrush" : "ChipFillBrush");
+        BridgeTransportPillText.Foreground = GetBrush(usingAgent ? "OnlineAccentBrush" : "ChipTextBrush");
+
+        BridgeRouteSummaryText.Text = usingAgent
+            ? $"Agent: {_config.Profile.HostIp}:{_config.Profile.EffectiveAgentPort}  •  127.0.0.1 loopback only"
+            : $"SSH: {hostDisplay}  •  127.0.0.1 loopback only";
         BridgeMetaText.Text = active > 0
             ? $"{ready} service(s) ready  •  {enabledCount} enabled of {total} rule(s)"
-            : $"Encrypted OpenSSH  •  {enabledCount} of {total} rule(s) armed";
+            : $"{enabledCount} of {total} rule(s) armed  •  Toggle below or Connect All";
 
         BridgeEmblemGlowStop.Color = ColorFromHex(glowHex);
         BridgeEmblemGlow.Opacity = active > 0 ? 0.36 : (busy > 0 ? 0.30 : 0.10);
@@ -914,14 +955,14 @@ public partial class MainWindow
         if (enable)
         {
             string host = GetDisplayBridgeHost();
-            if (string.IsNullOrWhiteSpace(host))
+            if (!_config.Profile.UseAgent && string.IsNullOrWhiteSpace(host))
             {
-                ShowBanner(BannerKind.Warning, "SSH Host required", "Enter an SSH host alias before enabling tunnels.");
+                ShowBanner(BannerKind.Warning, "Host required", "Pair with PC Control Agent or enter an SSH host alias before enabling tunnels.");
                 RefreshBridgeUi();
                 return;
             }
             PersistBridgeSettings();
-            await _tunnel.ConnectRuleAsync(host, rule, _config.Bridge.AutoReconnect);
+            await _tunnel.ConnectRuleAsync(_config.Profile, host, rule, _config.Bridge.AutoReconnect);
         }
         else
         {
@@ -939,14 +980,14 @@ public partial class MainWindow
         if (enable)
         {
             string host = GetDisplayBridgeHost();
-            if (string.IsNullOrWhiteSpace(host))
+            if (!_config.Profile.UseAgent && string.IsNullOrWhiteSpace(host))
             {
-                ShowBanner(BannerKind.Warning, "SSH Host required", "Enter an SSH host alias before enabling tunnels.");
+                ShowBanner(BannerKind.Warning, "Host required", "Pair with PC Control Agent or enter an SSH host alias before enabling tunnels.");
                 RefreshBridgeUi();
                 return;
             }
             PersistBridgeSettings();
-            await Task.WhenAll(groupRules.Select(r => _tunnel.ConnectRuleAsync(host, r, _config.Bridge.AutoReconnect)));
+            await Task.WhenAll(groupRules.Select(r => _tunnel.ConnectRuleAsync(_config.Profile, host, r, _config.Bridge.AutoReconnect)));
         }
         else
         {
@@ -975,8 +1016,8 @@ public partial class MainWindow
         RefreshBridgeUi();
         RenderRemotePortScanResults();
 
-        if (added.Enabled && _tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
-            await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), added, _config.Bridge.AutoReconnect);
+        if (added.Enabled && _tunnel.AnyRunningOrBusy && (_config.Profile.UseAgent || !string.IsNullOrWhiteSpace(GetDisplayBridgeHost())))
+            await _tunnel.ConnectRuleAsync(_config.Profile, GetDisplayBridgeHost(), added, _config.Bridge.AutoReconnect);
 
         ShowBanner(BannerKind.Success, $"Added port forward '{added.Name}' ({added.RouteLabel}).");
     }
@@ -1001,8 +1042,8 @@ public partial class MainWindow
         if (wasRunning && (!rule.Enabled || mappingChanged))
             await _tunnel.DisconnectRuleAsync(rule.Id, "Reconfiguring rule…");
 
-        if (rule.Enabled && (wasRunning || _tunnel.AnyRunningOrBusy) && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
-            await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
+        if (rule.Enabled && (wasRunning || _tunnel.AnyRunningOrBusy) && (_config.Profile.UseAgent || !string.IsNullOrWhiteSpace(GetDisplayBridgeHost())))
+            await _tunnel.ConnectRuleAsync(_config.Profile, GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
 
         RefreshBridgeUi();
         RenderRemotePortScanResults();
@@ -1058,15 +1099,17 @@ public partial class MainWindow
     private async Task RunRemotePortScanAsync()
     {
         if (_isScanningPorts || _demoMode) return;
-        if (!_config.Profile.IsSshConfigured && string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
+        if (!_config.Profile.IsControlConfigured && string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
         {
-            ShowBanner(BannerKind.Warning, "SSH Host required", "Configure your SSH host before scanning remote ports.");
+            ShowBanner(BannerKind.Warning, "Host required", "Pair with PC Control Agent or configure an SSH host before scanning remote ports.");
             return;
         }
 
         _isScanningPorts = true;
         ScanRemotePortsBtn.IsEnabled = false;
-        RemotePortScanTitle.Text = "Scanning non-system ports over SSH…";
+        RemotePortScanTitle.Text = _config.Profile.UseAgent
+            ? "Scanning non-system ports via Agent…"
+            : "Scanning non-system ports over SSH…";
         RemotePortScanResultsPanel.Children.Clear();
         RemotePortScanResultsPanel.Children.Add(new TextBlock
         {
@@ -1078,13 +1121,19 @@ public partial class MainWindow
 
         try
         {
-            var scanProfile = new PcProfile
-            {
-                SshHost = !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()) ? GetDisplayBridgeHost() : _config.Profile.SshHost,
-                HostIp = _config.Profile.HostIp,
-                SshUsername = _config.Profile.SshUsername,
-                SshPort = _config.Profile.SshPort
-            };
+            PcProfile scanProfile = _config.Profile.UseAgent
+                ? _config.Profile
+                : new PcProfile
+                {
+                    SshHost = !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()) ? GetDisplayBridgeHost() : _config.Profile.SshHost,
+                    HostIp = _config.Profile.HostIp,
+                    SshUsername = _config.Profile.SshUsername,
+                    SshPort = _config.Profile.SshPort,
+                    OsKind = _config.Profile.OsKind,
+                    RuntimeDetectedOs = _config.Profile.RuntimeDetectedOs,
+                    ConnectionMode = _config.Profile.ConnectionMode,
+                    Agent = _config.Profile.Agent
+                };
 
             bool includeHigh = IncludeHighPortsCheck.IsChecked == true;
             var res = await _servicesController.ScanRemoteListeningPortsAsync(scanProfile, includeHigh, _windowCts.Token);
@@ -1232,8 +1281,8 @@ public partial class MainWindow
         RefreshBridgeUi();
         RenderRemotePortScanResults();
 
-        if (_tunnel.AnyRunningOrBusy && !string.IsNullOrWhiteSpace(GetDisplayBridgeHost()))
-            await _tunnel.ConnectRuleAsync(GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
+        if (_tunnel.AnyRunningOrBusy && (_config.Profile.UseAgent || !string.IsNullOrWhiteSpace(GetDisplayBridgeHost())))
+            await _tunnel.ConnectRuleAsync(_config.Profile, GetDisplayBridgeHost(), rule, _config.Bridge.AutoReconnect);
 
         string schemeTag = rule.UseHttps ? "HTTPS · " : "";
         ShowBanner(BannerKind.Success, $"Added '{rule.Name}' ({schemeTag}{rule.RouteLabel}).");
@@ -1265,6 +1314,11 @@ public partial class MainWindow
         HomeBridgeBadgeText.Foreground = GetBrush(fgKey);
         HomeBridgeBadgeText.Text = badgeText;
         HomeBridgeCard.BorderBrush = active > 0 ? GetBrush(borderKey) : GetBrush("CardBorderBrush");
+
+        bool usingAgent = IsBridgeUsingAgentTransport();
+        HomeBridgeTransportText.Text = GetBridgeTransportDisplayLabel();
+        HomeBridgeTransportBadge.Background = GetBrush(usingAgent ? "OnlineBgBrush" : "ChipFillBrush");
+        HomeBridgeTransportText.Foreground = GetBrush(usingAgent ? "OnlineAccentBrush" : "ChipTextBrush");
 
         var activeChips = _config.Bridge.Forwards
             .Where(f => states.TryGetValue(f.Id, out var st) && st.IsActive)
@@ -1300,7 +1354,7 @@ public partial class MainWindow
         string upStr = up.TotalHours >= 1
             ? $"{(int)up.TotalHours:D2}:{up.Minutes:D2}:{up.Seconds:D2}"
             : $"{up.Minutes:D2}:{up.Seconds:D2}";
-        BridgeMetaText.Text = $"Encrypted OpenSSH  •  {ready}/{active} ready  •  Uptime {upStr}";
+        BridgeMetaText.Text = $"{GetBridgeTransportDisplayLabel()}  •  {ready}/{active} ready  •  Uptime {upStr}";
     }
 
     private void StartBridgeSpin() => _bridgeSpinStoryboard.Begin(this, isControllable: true);
@@ -1315,7 +1369,13 @@ public partial class MainWindow
     {
         _config.Bridge.SshHost = GetDisplayBridgeHost();
         _config.Bridge.AutoReconnect = AutoReconnectCheck.IsChecked == true;
+        _config.Bridge.AutoConnectOnOnline = AutoConnectOnOnlineCheck.IsChecked == true;
         _config.Bridge.AutoConnectOnLaunch = AutoConnectCheck.IsChecked == true;
+
+        _suppressInputEvents = true;
+        SettingsAutoConnectOnOnlineCheck.IsChecked = _config.Bridge.AutoConnectOnOnline;
+        _suppressInputEvents = false;
+
         SaveConfigSafe();
     }
 
@@ -1397,11 +1457,26 @@ public partial class MainWindow
         SetWakeTimeoutBox.Text = p.WakeTimeoutSeconds.ToString();
         SetRdpCmdBox.Text = p.RemoteDesktopCommand;
         SetRdpArgsBox.Text = p.RemoteDesktopArgs;
+        AutoSwitchDualBootCheck.IsChecked = _config.AutoSwitchDualBoot;
+        SettingsAutoConnectOnOnlineCheck.IsChecked = _config.Bridge.AutoConnectOnOnline;
         AutoKeepAwakeOnWakeCheck.IsChecked = _config.KeepAwake.AutoKeepAwakeOnWake;
         AutoKeepAwakeWithBridgeCheck.IsChecked = _config.KeepAwake.AutoKeepAwakeWithBridge;
         UnloadVramBeforeLinuxSleepCheck.IsChecked = _config.KeepAwake.UnloadVramBeforeLinuxSleep;
         ConfirmShutdownCheck.IsChecked = p.ConfirmShutdown;
         StartWithWindowsCheck.IsChecked = _config.StartWithWindows;
+    }
+
+    private void OnDualBootAndBridgePrefsChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressInputEvents || _demoMode) return;
+        _config.AutoSwitchDualBoot = AutoSwitchDualBootCheck.IsChecked == true;
+        _config.Bridge.AutoConnectOnOnline = SettingsAutoConnectOnOnlineCheck.IsChecked == true;
+
+        _suppressInputEvents = true;
+        AutoConnectOnOnlineCheck.IsChecked = _config.Bridge.AutoConnectOnOnline;
+        _suppressInputEvents = false;
+
+        SaveConfigSafe();
     }
 
     private void OnKeepAwakePrefsChanged(object sender, RoutedEventArgs e)
@@ -1519,6 +1594,8 @@ public partial class MainWindow
         p.RemoteDesktopCommand = string.IsNullOrWhiteSpace(SetRdpCmdBox.Text) ? "mstsc.exe" : SetRdpCmdBox.Text.Trim();
         p.RemoteDesktopArgs = string.IsNullOrWhiteSpace(SetRdpArgsBox.Text) ? "/v:{HostIp}" : SetRdpArgsBox.Text.Trim();
         p.ConfirmShutdown = ConfirmShutdownCheck.IsChecked == true;
+        _config.AutoSwitchDualBoot = AutoSwitchDualBootCheck.IsChecked == true;
+        _config.Bridge.AutoConnectOnOnline = SettingsAutoConnectOnOnlineCheck.IsChecked == true;
         _config.KeepAwake.AutoKeepAwakeOnWake = AutoKeepAwakeOnWakeCheck.IsChecked == true;
         _config.KeepAwake.AutoKeepAwakeWithBridge = AutoKeepAwakeWithBridgeCheck.IsChecked == true;
 
@@ -1571,12 +1648,16 @@ public partial class MainWindow
             SshHost = string.IsNullOrWhiteSpace(SetSshHostBox.Text) ? _config.Profile.SshHost : SetSshHostBox.Text.Trim(),
             HostIp = string.IsNullOrWhiteSpace(SetHostIpBox.Text) ? _config.Profile.HostIp : SetHostIpBox.Text.Trim(),
             SshUsername = string.IsNullOrWhiteSpace(SetSshUserBox.Text) ? _config.Profile.SshUsername : SetSshUserBox.Text.Trim(),
-            SshPort = int.TryParse(SetSshPortBox.Text.Trim(), out int p) && p is > 0 and <= 65535 ? p : _config.Profile.SshPort
+            SshPort = int.TryParse(SetSshPortBox.Text.Trim(), out int p) && p is > 0 and <= 65535 ? p : _config.Profile.SshPort,
+            OsKind = _config.Profile.OsKind,
+            RuntimeDetectedOs = _config.Profile.RuntimeDetectedOs,
+            ConnectionMode = _config.Profile.ConnectionMode,
+            Agent = _config.Profile.Agent
         };
 
-        if (!probeProfile.IsSshConfigured)
+        if (!probeProfile.IsControlConfigured)
         {
-            ShowBanner(BannerKind.Warning, "Enter your SSH Host Alias (or IP + Username) first.");
+            ShowBanner(BannerKind.Warning, "Pair an Agent or enter your SSH Host Alias (or IP + Username) first.");
             return;
         }
 
@@ -1613,7 +1694,7 @@ public partial class MainWindow
 
     private async Task TryAutoFillMacSilentAsync()
     {
-        if (_config.Profile.IsWakeConfigured || !_config.Profile.IsSshConfigured) return;
+        if (_config.Profile.IsWakeConfigured || !_config.Profile.IsControlConfigured) return;
         var (ok, info, _) = await _powerController.DetectRemoteNetworkInfoAsync(_config.Profile, _windowCts.Token);
         if (!ok || info is null || string.IsNullOrWhiteSpace(info.MacAddress)) return;
 
@@ -1628,8 +1709,66 @@ public partial class MainWindow
     }
 
     // -------------------------------------------------------------------------
-    // Remote SSH Login Test & Authorized Keys Inspector / Revoker
+    // Agent Diagnostics, One-Click SSH Auto-Setup & Remote Authorized Keys
     // -------------------------------------------------------------------------
+
+    private async void OnTestAgentClick(object sender, RoutedEventArgs e)
+    {
+        if (_demoMode) return;
+        TestAgentBtn.IsEnabled = false;
+        try
+        {
+            CommandResult res = await _powerController.TestAgentConnectionAsync(_config.Profile, _windowCts.Token);
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message, res.Detail);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "Agent", res.Message));
+        }
+        finally
+        {
+            TestAgentBtn.IsEnabled = _config.Profile.IsAgentPaired;
+        }
+    }
+
+    private async void OnAutoSetupSshFromSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if (_demoMode) return;
+        if (!_config.Profile.IsAgentPaired)
+        {
+            ShowBanner(BannerKind.Warning, "Pair Agent first", "Pair this PC with PC Control Agent before running one-click SSH setup.");
+            return;
+        }
+
+        AutoSetupSshSettingsBtn.IsEnabled = false;
+        AutoSetupSshSettingsBtnText.Text = "Setting up SSH…";
+        try
+        {
+            CommandResult res = await AgentClient.Shared.AutoConfigureLocalSshAsync(
+                _config.Profile,
+                preferredAlias: string.IsNullOrWhiteSpace(SetSshHostBox.Text) ? null : SetSshHostBox.Text.Trim(),
+                ct: _windowCts.Token);
+
+            if (res.Success)
+            {
+                if (string.IsNullOrWhiteSpace(_config.Bridge.SshHost) && !string.IsNullOrWhiteSpace(_config.Profile.SshHost))
+                    _config.Bridge.SshHost = _config.Profile.SshHost;
+                SaveConfigSafe();
+                _suppressInputEvents = true;
+                PopulateSettingsInputs();
+                PopulateBridgeInputs();
+                _suppressInputEvents = false;
+                ApplyProfileToUi();
+                RefreshBridgeUi();
+            }
+
+            ShowBanner(res.Success ? BannerKind.Success : BannerKind.Error, res.Message, res.Detail);
+            AppendLog(new LogEntry(DateTime.Now, res.Success ? LogLevel.Success : LogLevel.Error, "SSH",
+                string.IsNullOrWhiteSpace(res.Detail) ? res.Message : $"{res.Message} {res.Detail}"));
+        }
+        finally
+        {
+            AutoSetupSshSettingsBtn.IsEnabled = _config.Profile.IsAgentPaired;
+            AutoSetupSshSettingsBtnText.Text = "Auto-Setup SSH";
+        }
+    }
 
     private async void OnTestSshClick(object sender, RoutedEventArgs e)
     {

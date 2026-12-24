@@ -20,6 +20,21 @@ public sealed partial class RemoteServicesController
         PropertyNameCaseInsensitive = true
     };
 
+    private readonly AgentClient _agentClient;
+
+    public RemoteServicesController(AgentClient? agentClient = null)
+    {
+        _agentClient = agentClient ?? AgentClient.Shared;
+    }
+
+    private static (string ServiceName, string Scope) ParseServiceScope(string rawName, string? explicitScope = null)
+    {
+        string trimmed = (rawName ?? string.Empty).Trim();
+        if (trimmed.StartsWith("user:", StringComparison.OrdinalIgnoreCase))
+            return (trimmed[5..].Trim(), "user");
+        return (trimmed, explicitScope?.Trim() ?? string.Empty);
+    }
+
     [GeneratedRegex(@"^[A-Za-z0-9._\-:$@ ]{1,128}$")]
     private static partial Regex SafeServiceNameRegex();
 
@@ -61,7 +76,10 @@ public sealed partial class RemoteServicesController
         if (entries.Count == 0)
             return new ServicesQueryResult(true, "No services configured.", []);
 
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.GetServicesStatusAsync(profile, entries, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await GetLinuxServicesStatusAsync(profile, entries, ct);
 
         string namesLiteral = string.Join(",",
@@ -122,7 +140,10 @@ ConvertTo-Json -InputObject @($results) -Compress
 
     public async Task<ServicesQueryResult> ListAllRemoteServicesAsync(PcProfile profile, CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.ListAllServicesAsync(profile, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await ListAllLinuxServicesAsync(profile, ct);
 
         const string script = @"
@@ -163,7 +184,13 @@ ConvertTo-Json -InputObject @($svcs) -Compress
         if (!IsSafeServiceName(serviceName))
             return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
 
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var (clean, scope) = ParseServiceScope(serviceName);
+            return await _agentClient.ControlServiceAsync(profile, clean, "enable", scope, ct);
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await ControlLinuxServiceAsync(profile, serviceName, "enable", ct);
 
         string esc = PowerController.EscapePsSingleQuoted(serviceName.Trim());
@@ -189,7 +216,13 @@ Write-Output ""$($svc.Name) enabled and running.""
         if (!IsSafeServiceName(serviceName))
             return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
 
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var (clean, scope) = ParseServiceScope(serviceName);
+            return await _agentClient.ControlServiceAsync(profile, clean, "disable", scope, ct);
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await ControlLinuxServiceAsync(profile, serviceName, "disable", ct);
 
         string esc = PowerController.EscapePsSingleQuoted(serviceName.Trim());
@@ -215,7 +248,13 @@ Write-Output ""$($svc.Name) stopped and disabled.""
         if (!IsSafeServiceName(serviceName))
             return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
 
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var (clean, scope) = ParseServiceScope(serviceName);
+            return await _agentClient.ControlServiceAsync(profile, clean, "restart", scope, ct);
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await ControlLinuxServiceAsync(profile, serviceName, "restart", ct);
 
         string esc = PowerController.EscapePsSingleQuoted(serviceName.Trim());
@@ -237,6 +276,46 @@ Write-Output ""$($svc.Name) restarted.""
         return await PowerController.RunRemotePowerShellOutcomeAsync(profile, script, 25, $"{serviceName} restarted.", ct);
     }
 
+    public async Task<CommandResult> SetServiceStartTypeAsync(
+        PcProfile profile,
+        string serviceName,
+        string startType,
+        string scope = "",
+        CancellationToken ct = default)
+    {
+        if (!IsSafeServiceName(serviceName))
+            return new CommandResult(false, $"Invalid service name: '{serviceName}'.");
+
+        var (clean, resolvedScope) = ParseServiceScope(serviceName, scope);
+        if (profile.UseAgent)
+            return await _agentClient.SetServiceStartTypeAsync(profile, clean, startType, resolvedScope, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        {
+            string ctl = resolvedScope.Equals("user", StringComparison.OrdinalIgnoreCase)
+                ? "systemctl --user"
+                : "sudo -n /usr/bin/systemctl";
+            string esc = PowerController.EscapeBashSingleQuoted(clean);
+            string verb = startType.Equals("Automatic", StringComparison.OrdinalIgnoreCase) ? "enable" : "disable";
+            return await PowerController.RunRemoteBashOutcomeAsync(
+                profile,
+                $"set -euo pipefail; {ctl} {verb} '{esc}'",
+                16,
+                $"{clean} startup type set to {startType}.",
+                ct);
+        }
+
+        string psStart = startType.Trim() switch
+        {
+            "Automatic" or "Auto" => "Automatic",
+            "Disabled" => "Disabled",
+            _ => "Manual"
+        };
+        string svcEsc = PowerController.EscapePsSingleQuoted(clean);
+        string ps = $"$ErrorActionPreference='Stop'; Set-Service -Name '{svcEsc}' -StartupType {psStart}; Write-Output '{svcEsc} startup type set to {psStart}.'";
+        return await PowerController.RunRemotePowerShellOutcomeAsync(profile, ps, 16, $"{clean} startup type set to {psStart}.", ct);
+    }
+
     // -------------------------------------------------------------------------
     // Apps & Background Script Servers (InferZero, SillyTavern, custom scripts)
     // -------------------------------------------------------------------------
@@ -249,7 +328,10 @@ Write-Output ""$($svc.Name) restarted.""
         if (scripts.Count == 0)
             return new ScriptServicesQueryResult(true, "No app/script launchers configured.", []);
 
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.GetScriptStatusesAsync(profile, scripts, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await GetLinuxScriptServicesStatusAsync(profile, scripts, ct);
 
         string specBlocks = string.Join(",\n", scripts.Select(s =>
@@ -455,7 +537,10 @@ ConvertTo-Json -InputObject @($results) -Depth 5 -Compress
         string? overrideScriptFile,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.StartScriptAsync(profile, service, overrideScriptFile, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await StartLinuxScriptServiceAsync(profile, service, overrideScriptFile, ct);
 
         var launchOptions = ScriptOptionParser.ResolveLaunchOptions(service);
@@ -562,7 +647,10 @@ Write-Output ""Started {labelEsc} in user session ($logonType).""
         ManagedScriptService service,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.StopScriptAsync(profile, service, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await StopLinuxScriptServiceAsync(profile, service, ct);
 
         string safeId = SanitizeSafeFileToken(service.Id);
@@ -659,7 +747,42 @@ if ($procs.Count -eq 0) {{
         int tailLines,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+        {
+            var target = new ConsoleTargetRequest(
+                Key: $"script:{service.Id}",
+                DisplayName: service.DisplayName,
+                ScriptService: service,
+                ProcessName: service.ProcessName,
+                ProcessCommandMatch: service.ProcessCommandMatch,
+                WorkingDirectory: service.WorkingDirectory);
+            var resolved = await _agentClient.ResolveConsoleAsync(profile, target, ct);
+            if (!resolved.Success || resolved.Source is null)
+                return new CommandResult(false, resolved.Message);
+            if (resolved.Source.Kind == ConsoleSourceKind.Unavailable)
+                return new CommandResult(true, "(No log output captured yet. Click Start on this launcher to capture stdout & stderr.)");
+
+            var captured = new List<string>();
+            using var burstCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            burstCts.CancelAfter(TimeSpan.FromMilliseconds(900));
+            try
+            {
+                await _agentClient.StreamConsoleAsync(profile, resolved.Source, evt =>
+                {
+                    if (evt.Kind == ConsoleStreamEventKind.AppendLine)
+                        captured.Add(evt.Text);
+                    else if (evt.Kind == ConsoleStreamEventKind.ReplaceLastLine && captured.Count > 0)
+                        captured[^1] = evt.Text;
+                }, burstCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+
+            int maxLines = Math.Clamp(tailLines, 10, 200);
+            var tail = captured.Count > maxLines ? captured.GetRange(captured.Count - maxLines, maxLines) : captured;
+            return new CommandResult(true, tail.Count == 0 ? "(Log file is currently empty.)" : string.Join(Environment.NewLine, tail));
+        }
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await GetLinuxScriptLogTailAsync(profile, service, tailLines, ct);
 
         string safeId = SanitizeSafeFileToken(service.Id);
@@ -693,7 +816,10 @@ if (-not (Test-Path -LiteralPath $logFile)) {{
 
     public async Task<AuthorizedKeysQueryResult> ListRemoteAuthorizedKeysAsync(PcProfile profile, CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.GetSshInfoAsync(profile, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await ListLinuxAuthorizedKeysAsync(profile, ct);
 
         const string ps = @"
@@ -763,7 +889,10 @@ if (Test-Path -LiteralPath $targetPath) {
         string keyBase64,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.RevokeSshKeyAsync(profile, keyBase64, null, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await RevokeLinuxAuthorizedKeyAsync(profile, keyBase64, ct);
 
         string b64Esc = PowerController.EscapePsSingleQuoted(keyBase64.Trim());
@@ -862,7 +991,10 @@ if ($removed -le 0) {{
         bool includeHighPorts,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.ScanListeningPortsAsync(profile, includeHighPorts, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await ScanLinuxListeningPortsAsync(profile, includeHighPorts, ct);
 
         string includeHighLiteral = includeHighPorts ? "$true" : "$false";
@@ -1154,7 +1286,10 @@ ConvertTo-Json -InputObject @($results) -Depth 3 -Compress
         string? targetPath,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.BrowseDirectoryAsync(profile, targetPath, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await BrowseLinuxDirectoryAsync(profile, targetPath, ct);
 
         string pathEsc = PowerController.EscapePsSingleQuoted(targetPath?.Trim() ?? "~");
@@ -1251,7 +1386,10 @@ foreach ($it in ($dirs + $files | Select-Object -First 320)) {{
         string selectedPath,
         CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.AnalyzeScriptAsync(profile, selectedPath, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await AnalyzeLinuxScriptAsync(profile, selectedPath, ct);
 
         string pathEsc = PowerController.EscapePsSingleQuoted(selectedPath.Trim());
@@ -1581,7 +1719,10 @@ if ($scriptGlob) {{ $parts += ""$matchCount scripts ($scriptGlob)"" }}
 
     public async Task<RunningAppsQueryResult> DetectRunningUserAppsAsync(PcProfile profile, CancellationToken ct)
     {
-        if (await new PowerController().ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
+        if (profile.UseAgent)
+            return await _agentClient.DiscoverRunningAppsAsync(profile, ct);
+
+        if (await new PowerController(_agentClient).ResolveRemoteOsAsync(profile, ct) == RemoteOsKind.Linux)
             return await DetectLinuxRunningUserAppsAsync(profile, ct);
 
         const string ps = """
